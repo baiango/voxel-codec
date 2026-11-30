@@ -122,7 +122,11 @@ section's local palette indices directly and gives the mixer real 3-D contexts:
 * left + back.
 
 That is sixteen contexts plus a bias input. A binary range coder codes each
-index; the mixer adapts per bit position. At the first y layer of a section the
+index as 8 bits, even when the local palette is smaller. Variable bit-width was
+tried and regressed by about 0.5 MB: with many different block ids and palette
+sizes, the meaning of each bit position keeps changing, so the bit-position
+models lose their shared statistics. The high zero bits of a small index are
+almost free, while changing the code width is not. At the first y layer of a section the
 below neighbour comes from the previous section's top y=15 layer when that
 section is directly below it in the chunk, and is zero otherwise. The default is
 one model per Minecraft chunk. Sections with palettes above 256 entries stay
