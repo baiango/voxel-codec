@@ -50,8 +50,8 @@ fn report(stats: &Stats, opts: Options) {
     println!("coder             {}", coder_name(opts));
     if let (EntropyCoder::Vpaq, Some(p)) = (opts.coder, stats.vpaq_params) {
         println!(
-            "vpaq model        table=2^{} ctx=0x{:04x} table_shift={} weight_shift={} init={}",
-            p.table_bits, p.ctx_mask, p.table_shift, p.weight_shift, p.weight_init
+            "vpaq model        table=2^{} ctx=0x{:04x} table_shift={} weight_shift={} init={} flags={}",
+            p.table_bits, p.ctx_mask, p.table_shift, p.weight_shift, p.weight_init, p.flags
         );
     }
     println!("regions           {}", stats.regions);
@@ -127,7 +127,7 @@ fn usage() {
          \x20 --gpus <n>                devices to use for --gpu-lib (default 1)\n\
          \x20 --vpaq-search <n>         configs per chunk (default 16, 0 off)\n\
          \x20 --vpaq-search-units <n>   limit chunks searched (default 0 = whole world)\n\
-         \x20 --vpaq-params <k=v,...>   set table_bits,ctx_mask,table_shift,weight_shift,weight_init"
+         \x20 --vpaq-params <k=v,...>   set table_bits,ctx_mask,table_shift,weight_shift,weight_init,flags"
     );
 }
 
@@ -146,6 +146,7 @@ fn parse_vpaq_params(
             "table_shift" => p.table_shift = n as u8,
             "weight_shift" => p.weight_shift = n as u8,
             "weight_init" => p.weight_init = n as i32,
+            "flags" => p.flags = n as u8,
             _ => return Err(format!("unknown vpaq param {k}")),
         }
     }
@@ -310,8 +311,8 @@ fn main() -> ExitCode {
                 println!("coder             {}", coder_name(opts));
                 if let (EntropyCoder::Vpaq, Some(p)) = (opts.coder, r.vpaq_params) {
                     println!(
-                        "vpaq model        table=2^{} ctx=0x{:04x} table_shift={} weight_shift={} init={}",
-                        p.table_bits, p.ctx_mask, p.table_shift, p.weight_shift, p.weight_init
+                        "vpaq model        table=2^{} ctx=0x{:04x} table_shift={} weight_shift={} init={} flags={}",
+                        p.table_bits, p.ctx_mask, p.table_shift, p.weight_shift, p.weight_init, p.flags
                     );
                 }
                 println!("files             {}", r.files);

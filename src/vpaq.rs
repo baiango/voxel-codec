@@ -17,6 +17,9 @@ use crate::paq::{squash, stretch, RangeEncoder};
 pub const NIN: usize = 16; // fifteen contexts + bias
 pub const MAX_TBITS: u8 = 18;
 const CTX_BITS: u16 = 0x7FFF;
+const MIX_SETS: usize = 8;
+const APM_CTX: usize = 8;
+const APM_NODES: usize = 33;
 
 /// Everything the decoder needs to reproduce the voxel model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +36,9 @@ pub struct VpaqParams {
     pub weight_shift: u8,
     /// Initial mixer weight for every context (the bias weight is zero).
     pub weight_init: i32,
+    /// Bit 0: SSE/APM stage after the mixer. Bit 1: mixer weights selected by
+    /// the left/below/run class instead of one shared set per bit position.
+    pub flags: u8,
 }
 
 impl Default for VpaqParams {
@@ -43,6 +49,7 @@ impl Default for VpaqParams {
             table_shift: 3,
             weight_shift: 13,
             weight_init: 8192,
+            flags: 0,
         }
     }
 }
@@ -55,6 +62,7 @@ impl VpaqParams {
             && (1..=12).contains(&self.table_shift)
             && (1..=20).contains(&self.weight_shift)
             && (1..=(1 << 22)).contains(&self.weight_init)
+            && self.flags <= 3
     }
 }
 
@@ -63,6 +71,7 @@ pub struct VoxelModel {
     tmask: u64,
     tables: Vec<Vec<u16>>,
     weights: Vec<[i32; NIN]>,
+    apm: Vec<u16>,
 }
 
 impl VoxelModel {
@@ -72,12 +81,26 @@ impl VoxelModel {
 
     pub fn with_params(params: VpaqParams) -> Self {
         let size = 1usize << params.table_bits;
-        VoxelModel {
+        let mut m = VoxelModel {
             params,
             tmask: (size - 1) as u64,
             tables: (0..NIN - 1).map(|_| vec![32768u16; size]).collect(),
-            weights: vec![[0; NIN]; 8],
+            weights: vec![[0; NIN]; 8 * MIX_SETS],
+            apm: Vec::new(),
+        };
+        if params.flags & 1 != 0 {
+            m.apm = vec![0u16; 8 * APM_CTX * APM_NODES];
+            for bitpos in 0..8 {
+                for cls in 0..APM_CTX {
+                    for j in 0..APM_NODES {
+                        let x = -2048 + (j as i32) * 128;
+                        let p = squash(x) as u16;
+                        m.apm[(bitpos * APM_CTX + cls) * APM_NODES + j] = p << 4;
+                    }
+                }
+            }
         }
+        m
     }
 
     pub fn params(&self) -> VpaqParams {
@@ -125,7 +148,14 @@ impl VoxelModel {
         ]
     }
 
-    fn predict(&self, ctx: &[u64; NIN - 1], bitpos: usize, prefix: u32) -> (i32, [i32; NIN]) {
+    fn predict(
+        &self,
+        ctx: &[u64; NIN - 1],
+        bitpos: usize,
+        prefix: u32,
+        mix_set: usize,
+        apm_cls: usize,
+    ) -> (i32, [i32; NIN], i32, usize, i32) {
         let mut st = [0i32; NIN];
         for k in 0..NIN - 1 {
             if self.params.ctx_mask & (1 << k) == 0 {
@@ -136,12 +166,24 @@ impl VoxelModel {
             st[k] = stretch(p);
         }
         st[NIN - 1] = 256;
-        let w = &self.weights[bitpos];
+        let w = &self.weights[bitpos * MIX_SETS + mix_set];
         let mut dot: i64 = 0;
         for i in 0..NIN {
             dot += w[i] as i64 * st[i] as i64;
         }
-        (squash((dot >> 16) as i32), st)
+        let p_mix = squash((dot >> 16) as i32);
+        if self.params.flags & 1 == 0 {
+            return (p_mix, st, p_mix, 0, 0);
+        }
+        let base = (bitpos * APM_CTX + apm_cls) * APM_NODES;
+        let s = stretch(p_mix);
+        let t = ((s + 2048) * 32) as usize;
+        let i = t >> 12;
+        let wt = (t & 4095) as i32;
+        let p0 = (self.apm[base + i] as i32) >> 4;
+        let p1 = (self.apm[base + i + 1] as i32) >> 4;
+        let p_final = ((p0 * (4096 - wt) + p1 * wt) >> 12).clamp(1, 4095);
+        (p_mix, st, p_final, i, wt)
     }
 
     fn update(
@@ -150,11 +192,14 @@ impl VoxelModel {
         bitpos: usize,
         prefix: u32,
         bit: u8,
-        p: i32,
+        p_mix: i32,
         st: [i32; NIN],
+        mix_set: usize,
+        apm_cls: usize,
+        apm_i: usize,
     ) {
-        let err = ((bit as i32) << 12) - p;
-        let w = &mut self.weights[bitpos];
+        let err = ((bit as i32) << 12) - p_mix;
+        let w = &mut self.weights[bitpos * MIX_SETS + mix_set];
         for i in 0..NIN {
             w[i] = (w[i] + ((err * st[i]) >> self.params.weight_shift)).clamp(-(1 << 22), 1 << 22);
         }
@@ -166,6 +211,16 @@ impl VoxelModel {
             let cur = self.tables[k][i] as i32;
             let target = if bit == 1 { 65535 } else { 0 };
             self.tables[k][i] = (cur + ((target - cur) >> self.params.table_shift)) as u16;
+        }
+        if self.params.flags & 1 != 0 {
+            let base = (bitpos * APM_CTX + apm_cls) * APM_NODES + apm_i;
+            let target = if bit == 1 { 65535 } else { 0 };
+            for j in 0..2 {
+                let idx = base + j;
+                let cur = self.apm[idx] as i32;
+                let shift = (self.params.table_shift + 4).min(10);
+                self.apm[idx] = (cur + ((target - cur) >> shift)) as u16;
+            }
         }
     }
 
@@ -205,14 +260,25 @@ impl VoxelModel {
                         y: y as u8,
                     };
                     let ctx = Self::contexts(&nb, palette_bucket);
+                    let apm_cls = (left == 0) as usize
+                        | ((below == 0) as usize) << 1
+                        | ((run > 0) as usize) << 2;
+                    let mix_set = if self.params.flags & 2 != 0 {
+                        apm_cls
+                    } else {
+                        0
+                    };
                     let sym = v as u8;
                     let mut prefix = 1u32;
                     for bitpos in 0..8 {
                         let bit = (sym >> (7 - bitpos)) & 1;
-                        let (p, st) = self.predict(&ctx, bitpos, prefix);
+                        let (p_mix, st, p, apm_i, _) =
+                            self.predict(&ctx, bitpos, prefix, mix_set, apm_cls);
                         // RangeEncoder takes P(bit=0).
                         enc.encode(bit, 4096 - p);
-                        self.update(&ctx, bitpos, prefix, bit, p, st);
+                        self.update(
+                            &ctx, bitpos, prefix, bit, p_mix, st, mix_set, apm_cls, apm_i,
+                        );
                         prefix = (prefix << 1) | bit as u32;
                     }
                     if v == left {
@@ -258,12 +324,23 @@ impl VoxelModel {
                         y: y as u8,
                     };
                     let ctx = Self::contexts(&nb, palette_bucket);
+                    let apm_cls = (left == 0) as usize
+                        | ((below == 0) as usize) << 1
+                        | ((run > 0) as usize) << 2;
+                    let mix_set = if self.params.flags & 2 != 0 {
+                        apm_cls
+                    } else {
+                        0
+                    };
                     let mut prefix = 1u32;
                     let mut sym = 0u8;
                     for bitpos in 0..8 {
-                        let (p, st) = self.predict(&ctx, bitpos, prefix);
+                        let (p_mix, st, p, apm_i, _) =
+                            self.predict(&ctx, bitpos, prefix, mix_set, apm_cls);
                         let bit = dec.decode(4096 - p);
-                        self.update(&ctx, bitpos, prefix, bit, p, st);
+                        self.update(
+                            &ctx, bitpos, prefix, bit, p_mix, st, mix_set, apm_cls, apm_i,
+                        );
                         sym = (sym << 1) | bit;
                         prefix = (prefix << 1) | bit as u32;
                     }
@@ -317,6 +394,7 @@ pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
             weight_init: [
                 512, 1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768, 49152,
             ][(next() % 10) as usize],
+            flags: (next() % 4) as u8,
         };
         if p.validate() && !out.contains(&p) {
             out.push(p);
@@ -365,6 +443,7 @@ mod tests {
                 table_shift: 5,
                 weight_shift: 11,
                 weight_init: 4096,
+                flags: 0,
             },
             VpaqParams {
                 table_bits: 18,
@@ -372,6 +451,7 @@ mod tests {
                 table_shift: 2,
                 weight_shift: 15,
                 weight_init: 16384,
+                flags: 3,
             },
         ] {
             let mut m = VoxelModel::with_params(params);

@@ -253,6 +253,7 @@ struct VpaqParamsC {
     table_shift: i32,
     weight_shift: i32,
     weight_init: i32,
+    flags: i32,
 }
 
 impl From<crate::vpaq::VpaqParams> for VpaqParamsC {
@@ -263,6 +264,7 @@ impl From<crate::vpaq::VpaqParams> for VpaqParamsC {
             table_shift: p.table_shift as i32,
             weight_shift: p.weight_shift as i32,
             weight_init: p.weight_init,
+            flags: p.flags as i32,
         }
     }
 }

@@ -45,7 +45,7 @@ use crate::region::{self, Header, OutChunk};
 use crate::vpaq::VpaqParams;
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 8;
+const VERSION: u8 = 9;
 const SENTINEL: &str = "__data_boxes";
 const RLE1: &str = "__data_rle1";
 const RLE2: &str = "__data_rle2";
@@ -2361,7 +2361,7 @@ fn write_vpaq_params(w: &mut impl Write, ps: &[VpaqParams]) -> io::Result<()> {
     };
     put_u32(w, ps.len() as u32)?;
     for p in ps {
-        w.write_all(&[p.table_bits, p.table_shift, p.weight_shift])?;
+        w.write_all(&[p.table_bits, p.table_shift, p.weight_shift, p.flags])?;
         w.write_all(&p.ctx_mask.to_le_bytes())?;
         w.write_all(&(p.weight_init as u16).to_le_bytes())?;
     }
@@ -2379,6 +2379,7 @@ fn read_vpaq_params(r: &mut Rd<'_>) -> io::Result<Vec<VpaqParams>> {
             table_bits: r.u8()?,
             table_shift: r.u8()?,
             weight_shift: r.u8()?,
+            flags: r.u8()?,
             ctx_mask: r.u16()?,
             weight_init: r.u16()? as i32,
         };

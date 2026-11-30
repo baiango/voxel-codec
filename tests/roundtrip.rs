@@ -179,6 +179,7 @@ fn whole_archive_round_trips_a_synthetic_region() {
             table_shift: 5,
             weight_shift: 11,
             weight_init: 4096,
+            flags: 0,
         },
         vpaq_search: 0,
         vpaq_search_chunks: 0,

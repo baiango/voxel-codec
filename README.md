@@ -9,7 +9,7 @@ with contexts taken from the actual 3-D neighbours (left, below, back), so
 stone next to stone is predicted as stone instead of being rediscovered from a
 byte history. The default scope is one model per Minecraft chunk; the remaining
 NBT skeleton is xz -9e. With the GPU per-chunk config search on `New World`
-that is **14.11 MB** against 32.49 MB of Minecraft zlib payloads and 52.59 MB
+that is **14.12 MB** against 32.49 MB of Minecraft zlib payloads and 52.59 MB
 of `.mca` files.
 
 Other modes remain available:
@@ -98,7 +98,7 @@ Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
 | zstd -19 on tar of `.mca` files | 35.26 MB | 1.49x | 0.92x |
 | Linear V1, zstd 6 (default) | 28.03 MB | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | 2.34x | 1.45x |
-| **default: voxel-aware PAQ, GPU config search + xz** | **14.11 MB** | **3.73x** | **2.30x** |
+| **default: voxel-aware PAQ, GPU config search + xz** | **14.12 MB** | **3.73x** | **2.30x** |
 | voxel-aware PAQ, fixed model + xz | 14.15 MB | 3.72x | 2.30x |
 | voxel-aware PAQ (region) + xz | 15.06 MB | 3.49x | 2.16x |
 | idxy index unpacking + xz | 17.50 MB | 3.01x | 1.86x |
@@ -169,6 +169,19 @@ That is fifteen contexts plus a bias input. A binary range coder codes each
 index; the mixer adapts per bit position. The default is one model per
 Minecraft chunk. Sections with palettes above 256 entries stay raw.
 
+Two more model variants are selectable through `flags` in `--vpaq-params`, and
+the CUDA search tests them:
+
+* `flags=1`: an SSE/APM stage after the mixer, conditioned on bit position and
+  the empty/left/below/run class;
+* `flags=2`: eight mixer weight sets selected by that same class;
+* `flags=3`: both.
+
+On the test region the APM variant tied the base model, the class-mixer variant
+was about 2% worse, and the search still selected `flags=0`. They remain in the
+search space so another world can choose them, but the 15-context base model is
+the one that wins on `New World`.
+
 Measured: **14.15 MB** with a fixed per-chunk model, full-world verification
 0 mismatches. The same model is ported to CUDA (`src/gpu.rs` +
 `gpu/paq_cuda.cu`) for both encode and decode.
@@ -185,9 +198,9 @@ once. The model family runs out of useful diversity well before 17k configs;
 to 2^15 tables; the fixed baseline keeps up to 2^17 and wins per chunk whenever
 the tuned stream is not smaller, so the search cannot regress.
 
-Measured with the search over the whole world: **14.11 MB**, 0 mismatches.
-Full-world encode was 367.0 s (search, tuned and baseline encodes, xz); GPU
-decode was 31.9 s.
+Measured with the search over the whole world: **14.12 MB**, 0 mismatches.
+Full-world encode was 372.7 s (search, tuned and baseline encodes, xz); GPU
+decode was 32.6 s.
 `--vpaq-search-units` selects how many chunks are searched; `--vpaq-search`
 selects how many configurations each of those chunks sees. Reducing either
 reduces total (config, chunk) jobs.
