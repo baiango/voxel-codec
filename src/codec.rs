@@ -116,6 +116,11 @@ pub struct Options {
     /// Distribute search jobs through one global atomic queue or with the old
     /// pre-assigned chunk ranges.
     pub vpaq_search_sched: SearchSched,
+    /// CPU worker threads for pack/unpack. Zero forces serial execution; the
+    /// default is the number of available cores. Independent chunks (chunk
+    /// scope) or regions (region scope) are processed in parallel and
+    /// reassembled in archive order, so the bytes do not depend on this.
+    pub threads: usize,
 }
 
 impl Default for Options {
@@ -128,6 +133,7 @@ impl Default for Options {
             vpaq_search: 16,
             vpaq_search_chunks: 0,
             vpaq_search_sched: SearchSched::Queue,
+            threads: crate::parallel::available(),
         }
     }
 }
@@ -446,6 +452,7 @@ fn plan_vpaq(
 }
 
 /// Validate a section and append its indices for the GPU voxel-PAQ path.
+#[cfg(feature = "cuda")]
 fn collect_vpaq(
     section: &mut Tag,
     indices_out: &mut Vec<u8>,
@@ -760,6 +767,142 @@ fn decode_multi(
     Ok(out)
 }
 
+/// Result of turning one raw chunk into a skeleton plus (optionally) its coded
+/// voxel stream or the indices the GPU path needs. Every field is produced
+/// independently of the other chunks, so a worker can own one of these.
+struct ChunkOut {
+    rec: ChunkRec,
+    skel: Vec<u8>,
+    /// Range-coded stream for the CPU chunk scope. A region-scope stream is
+    /// shared by all of a region's chunks and returned by `encode_region_cpu`.
+    stream: Option<Vec<u8>>,
+    vpaq_indices: Vec<u8>,
+    vpaq_palettes: Vec<u16>,
+    vpaq_below: Vec<u8>,
+}
+
+/// Parse one chunk, let `code` rewrite its section data, and serialise the
+/// byte-exact skeleton. Order inside the chunk is preserved; the callback is
+/// where a chunk-scope model or the GPU collector runs.
+fn rewrite_chunk<F>(chunk: &region::RawChunk, mut code: F) -> (ChunkRec, Vec<u8>)
+where
+    F: FnMut(&mut Vec<Tag>),
+{
+    let mut rec = ChunkRec {
+        index: chunk.index,
+        compression: chunk.compression,
+        raw: true,
+        nbt_len: chunk.nbt.len() as u32,
+        skel_len: 0,
+    };
+
+    let parsed = nbt::parse(&chunk.nbt).ok().filter(|doc| {
+        // Prove the tree is byte-exact before trusting it.
+        nbt::write(doc) == chunk.nbt
+    });
+
+    if let Some(mut doc) = parsed {
+        if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
+            code(sections);
+        }
+        let skel = nbt::write(&doc);
+        rec.raw = false;
+        rec.skel_len = skel.len() as u32;
+        (rec, skel)
+    } else {
+        rec.skel_len = chunk.nbt.len() as u32;
+        (rec, chunk.nbt.clone())
+    }
+}
+
+/// Encode one chunk with its own model and stream (chunk scope).
+fn encode_chunk_cpu(chunk: &region::RawChunk, params: VpaqParams) -> ChunkOut {
+    let mut model = crate::vpaq::VoxelModel::with_params(params);
+    let mut enc = RangeEncoder::new();
+    let (rec, skel) = rewrite_chunk(chunk, |sections| {
+        let mut below = BelowTracker::default();
+        for section in sections {
+            let y = section_y(section);
+            let layer = below.layer(y);
+            let top = plan_vpaq(section, &mut model, &mut enc, layer);
+            below.advance(y, top);
+        }
+    });
+    ChunkOut {
+        rec,
+        skel,
+        stream: Some(enc.finish()),
+        vpaq_indices: Vec::new(),
+        vpaq_palettes: Vec::new(),
+        vpaq_below: Vec::new(),
+    }
+}
+
+/// Encode every chunk of one region with one shared model and one stream
+/// (region scope). The region is the parallel unit because the model must see
+/// its chunks in order.
+fn encode_region_cpu(chunks: &[region::RawChunk], params: VpaqParams) -> (Vec<ChunkOut>, Vec<u8>) {
+    let mut model = crate::vpaq::VoxelModel::with_params(params);
+    let mut enc = RangeEncoder::new();
+    let out = chunks
+        .iter()
+        .map(|chunk| {
+            let (rec, skel) = rewrite_chunk(chunk, |sections| {
+                let mut below = BelowTracker::default();
+                for section in sections {
+                    let y = section_y(section);
+                    let layer = below.layer(y);
+                    let top = plan_vpaq(section, &mut model, &mut enc, layer);
+                    below.advance(y, top);
+                }
+            });
+            ChunkOut {
+                rec,
+                skel,
+                stream: None,
+                vpaq_indices: Vec::new(),
+                vpaq_palettes: Vec::new(),
+                vpaq_below: Vec::new(),
+            }
+        })
+        .collect();
+    (out, enc.finish())
+}
+
+/// Collect one chunk's section indices for the GPU search/encode path. This is
+/// still CPU work (NBT parse plus unpacking packed long arrays).
+#[cfg(feature = "cuda")]
+fn collect_chunk_gpu(chunk: &region::RawChunk) -> ChunkOut {
+    let mut indices = Vec::new();
+    let mut palettes = Vec::new();
+    let mut below_flags = Vec::new();
+    let (rec, skel) = rewrite_chunk(chunk, |sections| {
+        let mut prev_y = None;
+        let mut prev_coded = false;
+        for section in sections {
+            let y = section_y(section);
+            let below = prev_coded && matches!((prev_y, y), (Some(p), Some(c)) if p + 1 == c);
+            let coded = collect_vpaq(
+                section,
+                &mut indices,
+                &mut palettes,
+                &mut below_flags,
+                below,
+            );
+            prev_y = y;
+            prev_coded = coded;
+        }
+    });
+    ChunkOut {
+        rec,
+        skel,
+        stream: None,
+        vpaq_indices: indices,
+        vpaq_palettes: palettes,
+        vpaq_below: below_flags,
+    }
+}
+
 fn temp_path(kind: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
@@ -946,111 +1089,123 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         }
     }
 
-    let mut regions: Vec<RegionRec> = Vec::new();
-    let mut chunks: Vec<ChunkRec> = Vec::new();
+    // Reading and decompressing a region does not depend on any other region.
+    // Keep the sorted path order for the archive tables.
+    let mut targets: Vec<(i32, i32, PathBuf)> = Vec::new();
+    for path in &paths {
+        if let Some((x, z)) = region::region_coords(path) {
+            targets.push((x, z, path.clone()));
+        }
+    }
+    let raws = crate::parallel::try_map_indexed(targets.len(), opts.threads, |i| {
+        region::read_region(&targets[i].2)
+    })?;
+    let raw_regions: Vec<(i32, i32, region::RawRegion)> = targets
+        .into_iter()
+        .zip(raws)
+        .map(|((x, z, _), raw)| (x, z, raw))
+        .collect();
+
+    let gpu_chunk = opts.gpu && opts.paq_scope == PaqScope::Chunk;
+    #[cfg(not(feature = "cuda"))]
+    if gpu_chunk {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "GPU VPAQ needs a build with --features cuda",
+        ));
+    }
+
+    let mut stats = Stats::default();
+    for (_, _, raw) in &raw_regions {
+        stats.region_files += raw.file_bytes;
+        stats.regions += 1;
+        for chunk in &raw.chunks {
+            stats.chunks += 1;
+            stats.nbt_bytes += chunk.nbt.len();
+            stats.on_disk_payload += chunk.on_disk;
+        }
+    }
+
+    // Flatten chunks in archive order. A chunk-scope unit is one chunk; a
+    // region-scope unit is one whole region, because its model is shared.
+    let mut jobs: Vec<(usize, &region::RawChunk)> = Vec::with_capacity(stats.chunks);
+    for (ri, (_, _, raw)) in raw_regions.iter().enumerate() {
+        for chunk in &raw.chunks {
+            jobs.push((ri, chunk));
+        }
+    }
+
+    let mut region_chunk_outs: Vec<Vec<ChunkOut>> =
+        (0..raw_regions.len()).map(|_| Vec::new()).collect();
+    let mut region_streams: Vec<Vec<u8>> = Vec::new();
+
+    #[cfg(feature = "cuda")]
+    let gpu_outs = if gpu_chunk {
+        Some(crate::parallel::map_indexed(
+            jobs.len(),
+            opts.threads,
+            |i| collect_chunk_gpu(jobs[i].1),
+        ))
+    } else {
+        None
+    };
+    #[cfg(not(feature = "cuda"))]
+    let gpu_outs: Option<Vec<ChunkOut>> = None;
+
+    if let Some(outs) = gpu_outs {
+        for ((ri, _), out) in jobs.iter().zip(outs) {
+            region_chunk_outs[*ri].push(out);
+        }
+    } else if opts.paq_scope == PaqScope::Region {
+        let parts = crate::parallel::map_indexed(raw_regions.len(), opts.threads, |ri| {
+            encode_region_cpu(&raw_regions[ri].2.chunks, opts.vpaq_params)
+        });
+        for (ri, (outs, stream)) in parts.into_iter().enumerate() {
+            region_chunk_outs[ri] = outs;
+            region_streams.push(stream);
+        }
+    } else {
+        let outs = crate::parallel::map_indexed(jobs.len(), opts.threads, |i| {
+            encode_chunk_cpu(jobs[i].1, opts.vpaq_params)
+        });
+        for ((ri, _), out) in jobs.iter().zip(outs) {
+            region_chunk_outs[*ri].push(out);
+        }
+    }
+
+    let mut regions: Vec<RegionRec> = Vec::with_capacity(raw_regions.len());
+    let mut chunks: Vec<ChunkRec> = Vec::with_capacity(stats.chunks);
     let mut skeleton_blob: Vec<u8> = Vec::new();
     let mut vpaq_streams: Vec<Vec<u8>> = Vec::new();
     let mut vpaq_indices: Vec<u8> = Vec::new();
     let mut vpaq_palettes: Vec<u16> = Vec::new();
     let mut vpaq_below: Vec<u8> = Vec::new();
     let mut vpaq_chunk_sections: Vec<u32> = vec![0];
-    let mut stats = Stats::default();
 
-    for path in &paths {
-        let Some((x, z)) = region::region_coords(path) else {
-            continue;
-        };
-        let raw = region::read_region(path)?;
-        stats.region_files += raw.file_bytes;
-        stats.regions += 1;
+    for (ri, (x, z, raw)) in raw_regions.iter().enumerate() {
         let first_chunk = chunks.len() as u32;
-        let mut n_chunks = 0u32;
-
-        for chunk in raw.chunks {
-            let use_gpu_vpaq = opts.gpu && opts.paq_scope == PaqScope::Chunk;
-            let mut vpaq_model = if use_gpu_vpaq {
-                None
-            } else {
-                Some(crate::vpaq::VoxelModel::with_params(opts.vpaq_params))
-            };
-            let mut vpaq_enc = if use_gpu_vpaq {
-                None
-            } else {
-                Some(RangeEncoder::new())
-            };
-            stats.chunks += 1;
-            stats.nbt_bytes += chunk.nbt.len();
-            stats.on_disk_payload += chunk.on_disk;
-
-            let mut rec = ChunkRec {
-                index: chunk.index,
-                compression: chunk.compression,
-                raw: true,
-                nbt_len: chunk.nbt.len() as u32,
-                skel_len: 0,
-            };
-
-            let parsed = nbt::parse(&chunk.nbt).ok().filter(|doc| {
-                // Prove the tree is byte-exact before trusting it.
-                nbt::write(doc) == chunk.nbt
-            });
-
-            if let Some(mut doc) = parsed {
-                if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
-                    if opts.gpu {
-                        let mut prev_y = None;
-                        let mut prev_coded = false;
-                        for section in sections {
-                            let y = section_y(section);
-                            let below = prev_coded
-                                && matches!((prev_y, y), (Some(p), Some(c)) if p + 1 == c);
-                            let coded = collect_vpaq(
-                                section,
-                                &mut vpaq_indices,
-                                &mut vpaq_palettes,
-                                &mut vpaq_below,
-                                below,
-                            );
-                            prev_y = y;
-                            prev_coded = coded;
-                        }
-                    } else if let (Some(model), Some(enc)) =
-                        (vpaq_model.as_mut(), vpaq_enc.as_mut())
-                    {
-                        let mut below = BelowTracker::default();
-                        for section in sections {
-                            let y = section_y(section);
-                            let layer = below.layer(y);
-                            let top = plan_vpaq(section, model, enc, layer);
-                            below.advance(y, top);
-                        }
-                    }
-                }
-                let skel = nbt::write(&doc);
-                rec.raw = false;
-                rec.skel_len = skel.len() as u32;
-                skeleton_blob.extend_from_slice(&skel);
-            } else {
-                rec.skel_len = chunk.nbt.len() as u32;
-                skeleton_blob.extend_from_slice(&chunk.nbt);
-            }
-
-            if let Some(enc) = vpaq_enc.take() {
-                vpaq_streams.push(enc.finish());
-            }
+        for out in std::mem::take(&mut region_chunk_outs[ri]) {
+            skeleton_blob.extend_from_slice(&out.skel);
+            stats.skeleton_bytes += out.rec.skel_len as usize;
+            chunks.push(out.rec);
+            vpaq_indices.extend_from_slice(&out.vpaq_indices);
+            vpaq_palettes.extend_from_slice(&out.vpaq_palettes);
+            vpaq_below.extend_from_slice(&out.vpaq_below);
             vpaq_chunk_sections.push(vpaq_palettes.len() as u32);
-            stats.skeleton_bytes += rec.skel_len as usize;
-            chunks.push(rec);
-            n_chunks += 1;
+            if let Some(stream) = out.stream {
+                vpaq_streams.push(stream);
+            }
         }
-
         regions.push(RegionRec {
-            x,
-            z,
+            x: *x,
+            z: *z,
             timestamps: raw.header.timestamps,
             first_chunk,
-            n_chunks,
+            n_chunks: chunks.len() as u32 - first_chunk,
         });
+    }
+    if opts.paq_scope == PaqScope::Region {
+        vpaq_streams = region_streams;
     }
 
     // A voxel-PAQ stream is one unit: a Minecraft chunk or a whole region.
@@ -1524,8 +1679,64 @@ fn bad() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "truncated or corrupt archive")
 }
 
+struct ArchiveRegion {
+    x: i32,
+    z: i32,
+    timestamps: [u32; region::CHUNKS_PER_REGION],
+    first: usize,
+    n: usize,
+}
+
+struct ArchiveChunk {
+    index: u16,
+    compression: u8,
+    raw: bool,
+    nbt_len: u32,
+    skel_len: u32,
+}
+
+/// Restore one chunk's NBT from its skeleton and voxel source. The caller
+/// supplies the source because chunk scope gives every chunk its own model and
+/// region scope shares one across the region.
+fn restore_chunk(
+    rec: &ArchiveChunk,
+    skel: &[u8],
+    source: Option<&mut VoxelSource<'_>>,
+) -> Result<Vec<u8>, String> {
+    if rec.raw {
+        return Ok(skel.to_vec());
+    }
+    let mut doc = nbt::parse(skel).map_err(|e| e.to_string())?;
+    let source = source.ok_or("missing voxel stream")?;
+    if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
+        let mut below = BelowTracker::default();
+        for section in sections {
+            let y = section_y(section);
+            let layer = below.layer(y);
+            let top = restore_section(section, source, layer)?;
+            below.advance(y, top);
+        }
+    }
+    Ok(nbt::write(&doc))
+}
+
+fn checked_nbt_len(rec: &ArchiveChunk, nbt: Vec<u8>) -> io::Result<Vec<u8>> {
+    if nbt.len() != rec.nbt_len as usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "chunk {} decoded to {} bytes, expected {}",
+                rec.index,
+                nbt.len(),
+                rec.nbt_len
+            ),
+        ));
+    }
+    Ok(nbt)
+}
+
 /// Decompress one archive into a directory of `.mca` files.
-pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
+pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats> {
     let t0 = Instant::now();
     let buf = fs::read(archive)?;
     let mut r = Rd::new(&buf);
@@ -1555,13 +1766,6 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
     let vpaq_params = read_vpaq_params(&mut r)?;
 
     let n_regions = r.u32()? as usize;
-    struct R {
-        x: i32,
-        z: i32,
-        timestamps: [u32; region::CHUNKS_PER_REGION],
-        first: usize,
-        n: usize,
-    }
     let mut regions = Vec::with_capacity(n_regions);
     for _ in 0..n_regions {
         let x = r.i32()?;
@@ -1572,7 +1776,7 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
         }
         let first = r.u32()? as usize;
         let n = r.u32()? as usize;
-        regions.push(R {
+        regions.push(ArchiveRegion {
             x,
             z,
             timestamps: ts,
@@ -1582,13 +1786,6 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
     }
 
     let n_chunks = r.u32()? as usize;
-    struct C {
-        index: u16,
-        compression: u8,
-        raw: bool,
-        nbt_len: u32,
-        skel_len: u32,
-    }
     let mut chunks = Vec::with_capacity(n_chunks);
     for _ in 0..n_chunks {
         let index = r.u16()?;
@@ -1600,7 +1797,7 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
         };
         let nbt_len = r.u32()?;
         let skel_len = r.u32()?;
-        chunks.push(C {
+        chunks.push(ArchiveChunk {
             index,
             compression,
             raw,
@@ -1659,8 +1856,6 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
         chunks: n_chunks,
         ..Stats::default()
     };
-    let mut skel_pos = 0usize;
-
     // The GPU decoder needs every chunk's palette lengths before it can run.
     // This prepass only walks the sentinel sections; the real restoration below
     // still does its own parse.
@@ -1760,98 +1955,113 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
     {
         return Err(bad());
     }
+
+    // Slice every chunk's skeleton up front, so workers only read shared data.
+    let mut skel_offsets = Vec::with_capacity(n_chunks + 1);
+    skel_offsets.push(0usize);
+    for c in &chunks {
+        let end = skel_offsets
+            .last()
+            .copied()
+            .unwrap()
+            .checked_add(c.skel_len as usize)
+            .ok_or_else(bad)?;
+        if end > skeleton.len() {
+            return Err(bad());
+        }
+        skel_offsets.push(end);
+    }
+    stats.skeleton_bytes = skel_offsets[n_chunks];
+
     fs::create_dir_all(out_dir)?;
-    for (ri, reg) in regions.iter().enumerate() {
-        let region_params = if vpaq_params.len() == 1 {
-            vpaq_params[0]
-        } else {
-            vpaq_params[ri]
-        };
-        let mut region_source = if scope == PaqScope::Region && gpu_vpaq.is_none() {
-            Some(VoxelSource::Coded {
+    let threads = opts.threads;
+
+    let gpu_chunk_for = |gci: usize| -> Option<&[u8]> {
+        gpu_vpaq.as_ref().map(|(data, offs)| {
+            let a = offs[gci] as usize * 4096;
+            let b = offs[gci + 1] as usize * 4096;
+            &data[a..b]
+        })
+    };
+
+    if scope == PaqScope::Region {
+        // A region's model is sequential inside the region; independent regions
+        // decode and rebuild their `.mca` files concurrently.
+        crate::parallel::try_map_indexed(n_regions, threads, |ri| {
+            let reg = &regions[ri];
+            let region_params = if vpaq_params.len() == 1 {
+                vpaq_params[0]
+            } else {
+                vpaq_params[ri]
+            };
+            let mut source = VoxelSource::Coded {
                 model: crate::vpaq::VoxelModel::with_params(region_params),
                 decoder: RangeDecoder::new(stream_slices[ri]),
-            })
-        } else {
-            None
-        };
-
-        let mut out_chunks: Vec<(u16, u8, Vec<u8>)> = Vec::with_capacity(reg.n);
-        for (ci, c) in chunks[reg.first..reg.first + reg.n].iter().enumerate() {
-            let end = skel_pos + c.skel_len as usize;
-            if end > skeleton.len() {
-                return Err(bad());
+            };
+            let mut out_chunks: Vec<(u16, u8, Vec<u8>)> = Vec::with_capacity(reg.n);
+            for gci in reg.first..reg.first + reg.n {
+                let c = &chunks[gci];
+                let skel = &skeleton[skel_offsets[gci]..skel_offsets[gci + 1]];
+                let nbt = restore_chunk(c, skel, Some(&mut source))
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                let nbt = checked_nbt_len(c, nbt)?;
+                out_chunks.push((c.index, c.compression, nbt));
             }
-            let skel = &skeleton[skel_pos..end];
-            skel_pos = end;
-            stats.skeleton_bytes += skel.len();
-
-            let gci = reg.first + ci;
-            let gpu_chunk = gpu_vpaq.as_ref().map(|(data, offs)| {
-                let a = offs[gci] as usize * 4096;
-                let b = offs[gci + 1] as usize * 4096;
-                &data[a..b]
-            });
-            let mut chunk_source = if let Some(data) = gpu_chunk {
-                Some(VoxelSource::Predecoded { data, pos: 0 })
-            } else if scope == PaqScope::Chunk {
+            let outs: Vec<OutChunk<'_>> = out_chunks
+                .iter()
+                .map(|(index, compression, nbt)| OutChunk {
+                    index: *index,
+                    compression: *compression,
+                    nbt,
+                })
+                .collect();
+            let path = out_dir.join(region::region_filename(reg.x, reg.z));
+            region::write_region(&path, &header_for(reg.timestamps), &outs).map(|_| ())
+        })?;
+        // Every recorded length was checked above, so this matches the sum of
+        // the decoded buffers without keeping all regions alive at once.
+        stats.nbt_bytes = regions
+            .iter()
+            .flat_map(|r| &chunks[r.first..r.first + r.n])
+            .map(|c| c.nbt_len as usize)
+            .sum();
+    } else {
+        // Chunk scope: every chunk has its own model and stream, so chunks are
+        // independent even inside one region.
+        let decoded = crate::parallel::try_map_indexed(n_chunks, threads, |gci| {
+            let c = &chunks[gci];
+            let skel = &skeleton[skel_offsets[gci]..skel_offsets[gci + 1]];
+            let mut source = if let Some(data) = gpu_chunk_for(gci) {
+                VoxelSource::Predecoded { data, pos: 0 }
+            } else {
                 let chunk_params = if vpaq_params.len() == 1 {
                     vpaq_params[0]
                 } else {
                     vpaq_params[gci]
                 };
-                Some(VoxelSource::Coded {
+                VoxelSource::Coded {
                     model: crate::vpaq::VoxelModel::with_params(chunk_params),
                     decoder: RangeDecoder::new(stream_slices[gci]),
-                })
-            } else {
-                None
-            };
-            let nbt = if c.raw {
-                skel.to_vec()
-            } else {
-                let mut doc = nbt::parse(skel)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                let source = match region_source.as_mut() {
-                    Some(s) => s,
-                    None => chunk_source.as_mut().ok_or_else(bad)?,
-                };
-                if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
-                    let mut below = BelowTracker::default();
-                    for section in sections {
-                        let y = section_y(section);
-                        let layer = below.layer(y);
-                        let top = restore_section(section, source, layer)
-                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                        below.advance(y, top);
-                    }
                 }
-                nbt::write(&doc)
             };
-            if nbt.len() != c.nbt_len as usize {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "chunk {} decoded to {} bytes, expected {}",
-                        c.index,
-                        nbt.len(),
-                        c.nbt_len
-                    ),
-                ));
-            }
-            stats.nbt_bytes += nbt.len();
-            out_chunks.push((c.index, c.compression, nbt));
-        }
-        let outs: Vec<OutChunk<'_>> = out_chunks
-            .iter()
-            .map(|(index, compression, nbt)| OutChunk {
-                index: *index,
-                compression: *compression,
-                nbt,
-            })
-            .collect();
-        let path = out_dir.join(region::region_filename(reg.x, reg.z));
-        region::write_region(&path, &header_for(reg.timestamps), &outs)?;
+            let nbt = restore_chunk(c, skel, Some(&mut source))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            checked_nbt_len(c, nbt)
+        })?;
+        stats.nbt_bytes = decoded.iter().map(|nbt| nbt.len()).sum();
+
+        crate::parallel::try_map_indexed(n_regions, threads, |ri| {
+            let reg = &regions[ri];
+            let outs: Vec<OutChunk<'_>> = (reg.first..reg.first + reg.n)
+                .map(|gci| OutChunk {
+                    index: chunks[gci].index,
+                    compression: chunks[gci].compression,
+                    nbt: &decoded[gci],
+                })
+                .collect();
+            let path = out_dir.join(region::region_filename(reg.x, reg.z));
+            region::write_region(&path, &header_for(reg.timestamps), &outs).map(|_| ())
+        })?;
     }
 
     stats.decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1943,7 +2153,7 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
     let archive = temp_path("voxc");
     let out_dir = temp_path("decoded");
     let s = pack(input, &archive, opts)?;
-    let d = unpack(&archive, &out_dir)?;
+    let d = unpack(&archive, &out_dir, opts)?;
 
     let cmp = compare(input, &out_dir)?;
     let mut rep = VerifyReport {

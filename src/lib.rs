@@ -5,5 +5,6 @@ pub mod greedy;
 pub mod huff;
 pub mod nbt;
 pub mod paq;
+pub mod parallel;
 pub mod region;
 pub mod vpaq;

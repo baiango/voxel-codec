@@ -70,9 +70,20 @@ Options:
 | `--vpaq-search` | `0` disables; default 16 | configurations tested per chunk |
 | `--vpaq-search-units` | `0` (whole world) | optional chunk limit for the search |
 | `--vpaq-search-sched` | `queue` (default), `static` | global atomic job queue or old fixed chunk ranges |
+| `--threads` | available cores (default), `0` = serial | CPU workers for **pack** and **unpack** |
 
 `pack` also accepts a single `.mca`; it just produces a one-region archive.
 `stat <dir>` prints the uncompressed/on-disk baseline without packing.
+
+CPU work is threaded by default. With `--paq-scope chunk`, independent chunks
+are coded in parallel (one model and stream per chunk). With
+`--paq-scope region`, independent regions run in parallel while each region's
+chunks stay sequential inside its shared model. Work is claimed from a single
+atomic index and every result is stored in its archive-order slot, so
+`--threads 0` and `--threads N` write byte-identical archives. Reading and
+decompressing `.mca` files, rebuilding `.mca` files on unpack, and the CPU part
+of the GPU path use the same worker pool. `--threads` does not change the CUDA
+launch or search scheduling.
 
 ## Measured on `New World`
 
@@ -105,6 +116,25 @@ The Linear rows are the classic xymb Linear V1 format, converted from the same
 levels 6 (the tool default) and 19. Level 6 gives 28.03 MB; level 19 gives
 22.48 MB. The default codec is 1.17x smaller than Linear at level 19, and 1.45x
 smaller than Linear's default level 6.
+
+### CPU threading on M4
+
+One region file (`r.0.0.mca`: 794 chunks, 25.96 MB decompressed NBT) with
+`--paq-scope chunk`, xz skeleton, default 16-context model, on the same Apple
+M4 (10 logical cores: 4 performance + 6 efficiency):
+
+| run | encode | decode | archive |
+|---|---:|---:|---:|
+| `--threads 0` (serial) | 14.50 s | 9.63 s | 1,471,651 B |
+| `--threads 10` | 7.07 s | 1.76 s | 1,471,651 B |
+
+The two archives have the same SHA-256
+(`3767b1b8e5eb861f2148e016922e63f964d305d3e0cbf91be1ab435e11fc346d`), and both
+`verify` runs report **0 mismatches**. Encode is **2.05x** and decode is
+**5.47x** faster. The single xz skeleton pass is still serial, so it bounds
+pack scaling; unpack also compresses the rebuilt `.mca` on the worker pool.
+Region scope parallelises regions rather than chunks, so a single region-scope
+archive has no chunk-level parallelism by definition.
 
 ### Voxel-aware PAQ (default)
 
@@ -268,7 +298,8 @@ MIT-0 (MIT No Attribution). See [`LICENSE`](LICENSE).
 
 * The archive is one stream; unpack loads the NBT skeleton into memory and
   writes every region.
-* CPU voxel-PAQ encoding is single-threaded per chunk; GPU encode and search
-  use the queue across all usable devices.
+* CPU voxel-PAQ work is parallel across chunks (chunk scope) or regions
+  (region scope); a single region-scope stream is sequential by definition.
+  GPU encode and search use the queue across all usable devices.
 * Only layout-valid Anvil region files are accepted; a truncated chunk or an
   unsupported compression type is an error, not silently dropped.

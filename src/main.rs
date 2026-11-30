@@ -41,6 +41,16 @@ fn coder_name(o: Options) -> String {
 
 fn report(stats: &Stats, opts: Options) {
     println!("coder             {}", coder_name(opts));
+    println!(
+        "threads           {}",
+        if opts.threads == 0 {
+            "1 (serial)".to_string()
+        } else {
+            opts.threads
+                .min(std::thread::available_parallelism().map_or(1, |n| n.get()))
+                .to_string()
+        }
+    );
     if let Some(p) = stats.vpaq_params {
         println!(
             "vpaq model        table=2^{} ctx=0x{:04x} table_shift={} weight_shift={} init={} flags={}",
@@ -110,7 +120,8 @@ fn usage() {
          \x20 --vpaq-search-units <n>   limit chunks searched (default 0 = whole world)\n\
          \x20 --vpaq-search-sched <s>   queue (global atomic job queue, default) or\n\
          \x20                            static (pre-assigned chunk ranges)\n\
-         \x20 --vpaq-params <k=v,...>   set table_bits,ctx_mask,table_shift,weight_shift,weight_init,flags"
+         \x20 --vpaq-params <k=v,...>   set table_bits,ctx_mask,table_shift,weight_shift,weight_init,flags\n\
+         \x20 --threads <n>             CPU workers for pack/unpack (default cores, 0 serial)"
     );
 }
 
@@ -199,6 +210,11 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
                 let v = args.get(i).ok_or("--gpus needs a number")?;
                 std::env::set_var("VOXC_GPUS", v);
             }
+            "--threads" => {
+                i += 1;
+                let v = args.get(i).ok_or("--threads needs a number")?;
+                opts.threads = v.parse().map_err(|_| "bad --threads")?;
+            }
             "--skeleton" => {
                 i += 1;
                 let v = args.get(i).ok_or("--skeleton needs zlib|paq")?;
@@ -264,7 +280,7 @@ fn main() -> ExitCode {
             }
             let input = PathBuf::from(&pos[0]);
             let out = PathBuf::from(&pos[1]);
-            codec::unpack(&input, &out).map(|s| {
+            codec::unpack(&input, &out, opts).map(|s| {
                 println!("regions           {}", s.regions);
                 println!("chunks            {}", s.chunks);
                 println!("archive           {}", human(s.archive_bytes));

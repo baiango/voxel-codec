@@ -109,7 +109,11 @@ fn adjacent_chunk_nbt() -> Vec<u8> {
             for z in 0..16usize {
                 for x in 0..16usize {
                     let i = x + 16 * (z + 16 * yy);
-                    idx[i] = ((x + yy / 2 + z + (y as usize) * 3) & 3) as u8;
+                    idx[i] = (x
+                        .wrapping_add(yy / 2)
+                        .wrapping_add(z)
+                        .wrapping_add((y as usize).wrapping_mul(3))
+                        & 3) as u8;
                 }
             }
         }
@@ -157,12 +161,73 @@ fn cross_section_below_archive_round_trips() {
             vpaq_search: 0,
             vpaq_search_chunks: 0,
             vpaq_search_sched: voxel_codec::codec::SearchSched::Queue,
+            threads: 0,
         };
         codec::pack(&dir, &archive, opts).unwrap();
-        codec::unpack(&archive, &out).unwrap();
+        codec::unpack(&archive, &out, opts).unwrap();
         let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
         assert_eq!(back.chunks.len(), 1);
         assert_eq!(back.chunks[0].nbt, nbt);
+    }
+}
+
+fn write_multi_region(path: &PathBuf, timestamp: u32, nbt: &[u8], indices: &[u16]) {
+    let mut header = Header::default();
+    header.timestamps[0] = timestamp;
+    let chunks: Vec<OutChunk<'_>> = indices
+        .iter()
+        .map(|&index| OutChunk {
+            index,
+            compression: region::COMPRESSION_ZLIB,
+            nbt,
+        })
+        .collect();
+    region::write_region(path, &header, &chunks).unwrap();
+}
+
+#[test]
+fn threaded_archives_are_byte_identical() {
+    let dir = tmp("threaded-in");
+    let nbt = chunk_nbt();
+    // Several chunks per region, and two regions: chunk scope parallelises the
+    // chunks, region scope parallelises the regions.
+    write_multi_region(&dir.join("r.0.0.mca"), 11, &nbt, &[0, 1, 7, 42]);
+    write_multi_region(&dir.join("r.1.0.mca"), 22, &nbt, &[3, 9, 100]);
+
+    for scope in [PaqScope::Chunk, PaqScope::Region] {
+        let base = Options {
+            paq_scope: scope,
+            skeleton: SkeletonCoder::Zlib,
+            gpu: false,
+            vpaq_params: voxel_codec::vpaq::VpaqParams::default(),
+            vpaq_search: 0,
+            vpaq_search_chunks: 0,
+            vpaq_search_sched: voxel_codec::codec::SearchSched::Queue,
+            threads: 0,
+        };
+        let serial = dir.join(format!("serial-{}.voxc", scope as u8));
+        let threaded = dir.join(format!("threaded-{}.voxc", scope as u8));
+        let out = tmp(&format!("threaded-out-{}", scope as u8));
+        codec::pack(&dir, &serial, base).unwrap();
+        codec::pack(&dir, &threaded, Options { threads: 4, ..base }).unwrap();
+        assert_eq!(
+            fs::read(&serial).unwrap(),
+            fs::read(&threaded).unwrap(),
+            "archive bytes differ for {scope:?}"
+        );
+
+        codec::unpack(&threaded, &out, Options { threads: 4, ..base }).unwrap();
+        for (name, indices) in [
+            ("r.0.0.mca", &[0u16, 1, 7, 42][..]),
+            ("r.1.0.mca", &[3, 9, 100][..]),
+        ] {
+            let back = region::read_region(&out.join(name)).unwrap();
+            let got: Vec<u16> = back.chunks.iter().map(|c| c.index).collect();
+            assert_eq!(got, indices, "chunk set for {name} / {scope:?}");
+            for c in &back.chunks {
+                assert_eq!(c.nbt, nbt);
+            }
+        }
     }
 }
 
@@ -210,9 +275,10 @@ fn vpaq_archive_round_trips_a_synthetic_world() {
             vpaq_search: 0,
             vpaq_search_chunks: 0,
             vpaq_search_sched: voxel_codec::codec::SearchSched::Queue,
+            threads: 0,
         };
         codec::pack(&dir, &archive, opts).unwrap();
-        codec::unpack(&archive, &out).unwrap();
+        codec::unpack(&archive, &out, opts).unwrap();
 
         let a = region::read_region(&out.join("r.0.0.mca")).unwrap();
         let b = region::read_region(&out.join("r.1.0.mca")).unwrap();
