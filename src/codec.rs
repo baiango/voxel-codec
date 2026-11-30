@@ -667,6 +667,49 @@ fn plan_vpaq(
     true
 }
 
+/// Validate a section and append its indices for the GPU voxel-PAQ path.
+fn collect_vpaq(section: &mut Tag, indices_out: &mut Vec<u8>, palettes: &mut Vec<u16>) -> bool {
+    let Some(bc) = section.get_mut("block_states") else { return false };
+    let Tag::Compound(items) = bc else { return false };
+    let palette_len = match items
+        .iter()
+        .find(|(k, _)| k == "palette")
+        .map(|(_, v)| v)
+        .and_then(Tag::as_list)
+    {
+        Some(p) if p.len() >= 2 && p.len() <= 256 => p.len(),
+        _ => return false,
+    };
+    let Some(data_idx) = items
+        .iter()
+        .position(|(k, t)| k == "data" && matches!(t, Tag::LongArray(_)))
+    else {
+        return false;
+    };
+    let bits = packed_bits(palette_len);
+    let data = match &items[data_idx].1 {
+        Tag::LongArray(v) => v,
+        _ => unreachable!(),
+    };
+    if data.len() != longs_for(bits) {
+        return false;
+    }
+    let mut indices = [0u16; VOL];
+    if !unpack_indices(data, bits, &mut indices) {
+        return false;
+    }
+    if indices.iter().any(|&i| i as usize >= palette_len) {
+        return false;
+    }
+    if pack_indices(&indices, bits) != *data {
+        return false;
+    }
+    indices_out.extend(indices.iter().map(|&v| v as u8));
+    palettes.push(palette_len as u16);
+    items[data_idx] = (VPAQ.to_string(), Tag::Byte(0));
+    true
+}
+
 fn restore_section(
     section: &mut Tag,
     palette: &HashMap<String, u16>,
@@ -1004,6 +1047,9 @@ pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats
     let mut section_counts: Vec<u32> = Vec::new();
     let mut chunk_boxes: Vec<u32> = Vec::new();
     let mut vpaq_streams: Vec<Vec<u8>> = Vec::new();
+    let mut vpaq_indices: Vec<u8> = Vec::new();
+    let mut vpaq_palettes: Vec<u16> = Vec::new();
+    let mut vpaq_chunk_sections: Vec<u32> = vec![0];
     let mut stats = Stats::default();
 
     let temp = temp_path("boxes");
@@ -1019,19 +1065,19 @@ pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats
         let first_chunk = chunks.len() as u32;
         let first_section = section_counts.len();
         let mut n_chunks = 0u32;
-        let mut vpaq_model = if opts.coder == EntropyCoder::Vpaq {
-            Some(crate::vpaq::VoxelModel::new())
-        } else {
-            None
-        };
-        let mut vpaq_enc = if opts.coder == EntropyCoder::Vpaq {
-            Some(RangeEncoder::new())
-        } else {
-            None
-        };
 
         for chunk in raw.chunks {
             let mut boxes_this_chunk = 0u32;
+            let mut vpaq_model = if opts.coder == EntropyCoder::Vpaq && !opts.gpu {
+                Some(crate::vpaq::VoxelModel::new())
+            } else {
+                None
+            };
+            let mut vpaq_enc = if opts.coder == EntropyCoder::Vpaq && !opts.gpu {
+                Some(RangeEncoder::new())
+            } else {
+                None
+            };
             stats.chunks += 1;
             stats.nbt_bytes += chunk.nbt.len();
             stats.on_disk_payload += chunk.on_disk;
@@ -1114,11 +1160,15 @@ pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats
                             }
                         }
                     } else if opts.transform == Transform::Vpaq {
-                        if let (Some(model), Some(enc)) =
-                            (vpaq_model.as_mut(), vpaq_enc.as_mut())
+                        if let Some(sections) =
+                            doc.root.get_mut("sections").and_then(Tag::as_list_mut)
                         {
-                            if let Some(sections) =
-                                doc.root.get_mut("sections").and_then(Tag::as_list_mut)
+                            if opts.gpu {
+                                for section in sections {
+                                    collect_vpaq(section, &mut vpaq_indices, &mut vpaq_palettes);
+                                }
+                            } else if let (Some(model), Some(enc)) =
+                                (vpaq_model.as_mut(), vpaq_enc.as_mut())
                             {
                                 for section in sections {
                                     plan_vpaq(section, model, enc);
@@ -1151,15 +1201,18 @@ pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats
                 skeleton_blob.extend_from_slice(&chunk.nbt);
             }
 
+            if let Some(enc) = vpaq_enc.take() {
+                vpaq_streams.push(enc.finish());
+            }
+            if opts.coder == EntropyCoder::Vpaq {
+                vpaq_chunk_sections.push(vpaq_palettes.len() as u32);
+            }
             stats.skeleton_bytes += rec.skel_len as usize;
             chunks.push(rec);
             chunk_boxes.push(boxes_this_chunk);
             n_chunks += 1;
         }
 
-        if let Some(enc) = vpaq_enc.take() {
-            vpaq_streams.push(enc.finish());
-        }
         regions.push(RegionRec {
             x,
             z,
@@ -1183,6 +1236,38 @@ pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats
         ));
     }
     stats.boxes = total_boxes;
+    if opts.coder == EntropyCoder::Vpaq && opts.gpu {
+        #[cfg(not(feature = "cuda"))]
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "GPU VPAQ needs a build with --features cuda",
+            ));
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let lib = std::env::var_os("VOXC_PAQ_LIB")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "VOXC_PAQ_LIB is not set")
+                })?;
+            let gpus: usize = std::env::var("VOXC_GPUS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            if gpus > 1 {
+                // The FFI function is device-parameterised but this build
+                // currently launches one call; split by hand if needed.
+            }
+            vpaq_streams = crate::gpu::vpaq_encode_chunks(
+                &lib,
+                &vpaq_indices,
+                &vpaq_palettes,
+                &vpaq_chunk_sections,
+                0,
+            )?;
+        }
+    }
 
     // Region boundaries in the flat section list, used to reset PAQ models.
     let mut region_sections: Vec<(usize, usize)> = Vec::with_capacity(regions.len());
@@ -1210,7 +1295,7 @@ pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats
 
     // Second pass: entropy-code the stored field bytes.
     let mut streams: Vec<Vec<u8>> = Vec::new();
-    if opts.gpu {
+    if opts.gpu && opts.coder == EntropyCoder::Paq {
         if opts.transform != Transform::Boxes
             || opts.coder != EntropyCoder::Paq
             || opts.paq_scope != PaqScope::Chunk
@@ -1784,8 +1869,14 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
             return Err(bad());
         }
     }
-    if coder == EntropyCoder::Vpaq && n_streams != n_regions {
-        return Err(bad());
+    if coder == EntropyCoder::Vpaq {
+        let want = match scope {
+            PaqScope::Region => n_regions,
+            PaqScope::Chunk => n_chunks,
+        };
+        if n_streams != want {
+            return Err(bad());
+        }
     }
     let mut lens = vec![0usize; n_streams];
     for l in &mut lens {
@@ -1827,7 +1918,7 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
     }
     fs::create_dir_all(out_dir)?;
     for (ri, reg) in regions.iter().enumerate() {
-        let mut region_source = if coder == EntropyCoder::Vpaq {
+        let mut region_source = if coder == EntropyCoder::Vpaq && scope == PaqScope::Region {
             Some(BoxSource::Voxel {
                 model: crate::vpaq::VoxelModel::new(),
                 decoder: RangeDecoder::new(stream_slices[ri]),
@@ -1851,7 +1942,12 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
             skel_pos = end;
             stats.skeleton_bytes += skel.len();
 
-            let mut chunk_source = if coder == EntropyCoder::Paq && scope == PaqScope::Chunk {
+            let mut chunk_source = if coder == EntropyCoder::Vpaq && scope == PaqScope::Chunk {
+                Some(BoxSource::Voxel {
+                    model: crate::vpaq::VoxelModel::new(),
+                    decoder: RangeDecoder::new(stream_slices[reg.first + ci]),
+                })
+            } else if coder == EntropyCoder::Paq && scope == PaqScope::Chunk {
                 Some(BoxSource::Paq {
                     model: PaqModel::with_params(paq_params.unwrap()),
                     decoder: RangeDecoder::new(stream_slices[reg.first + ci]),

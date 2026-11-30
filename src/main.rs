@@ -33,7 +33,12 @@ fn coder_name(o: Options) -> String {
         (EntropyCoder::Huffman, _) => "huffman".to_string(),
         (EntropyCoder::Paq, PaqScope::Chunk) => "paq, one model per chunk".to_string(),
         (EntropyCoder::Paq, PaqScope::Region) => "paq, one model per region".to_string(),
-        (EntropyCoder::Vpaq, _) => "voxel-aware PAQ, one model per region".to_string(),
+        (EntropyCoder::Vpaq, PaqScope::Chunk) => {
+            "voxel-aware PAQ, one model per Minecraft chunk".to_string()
+        }
+        (EntropyCoder::Vpaq, PaqScope::Region) => {
+            "voxel-aware PAQ, one model per region".to_string()
+        }
     };
     let skeleton = match o.skeleton {
         SkeletonCoder::Zlib => "zlib skeleton",
@@ -163,7 +168,6 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
                 let v = args.get(i).ok_or("--gpu-lib needs a path")?;
                 std::env::set_var("VOXC_PAQ_LIB", v);
                 opts.gpu = true;
-                opts.transform = Transform::Boxes;
             }
             "--gpus" => {
                 i += 1;

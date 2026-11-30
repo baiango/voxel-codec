@@ -11,7 +11,7 @@ use crate::greedy::{idx, SEC, VOL};
 use crate::paq::{squash, stretch, RangeEncoder};
 
 const NIN: usize = 7; // six contexts + bias
-const TBITS: usize = 18;
+const TBITS: usize = 17;
 const TSIZE: usize = 1 << TBITS;
 const TMASK: u64 = (TSIZE - 1) as u64;
 

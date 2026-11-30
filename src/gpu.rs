@@ -244,6 +244,88 @@ pub fn encode_chunks_multi(
     Ok(parts.into_iter().map(|x| x.unwrap()).collect())
 }
 
+type VpaqFn = unsafe extern "C" fn(
+    *const u8,
+    u64,
+    *const u16,
+    *const u32,
+    i32,
+    i32,
+    *mut u8,
+    *const u64,
+    u64,
+    *mut u64,
+    *mut c_char,
+    i32,
+) -> i32;
+
+/// GPU voxel-PAQ: one thread per Minecraft chunk, model reset per chunk.
+/// `indices` is 4096 bytes per section; `palettes` one length per section;
+/// `chunk_sections` has n_chunks+1 section offsets.
+pub fn vpaq_encode_chunks(
+    lib_path: &Path,
+    indices: &[u8],
+    palettes: &[u16],
+    chunk_sections: &[u32],
+    device: i32,
+) -> io::Result<Vec<Vec<u8>>> {
+    if indices.len() % 4096 != 0 || palettes.len() != indices.len() / 4096 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad section arrays"));
+    }
+    if chunk_sections.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let n_chunks = chunk_sections.len() - 1;
+    let mut out_offsets = Vec::with_capacity(n_chunks);
+    let mut total = 0u64;
+    for i in 0..n_chunks {
+        let secs = chunk_sections[i + 1] - chunk_sections[i];
+        out_offsets.push(total);
+        total = total
+            .checked_add((secs as u64) * 4096 + 64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "output size overflow"))?;
+    }
+    let mut out = vec![0u8; total as usize];
+    let mut lens = vec![0u64; n_chunks];
+    let lib = unsafe { Library::new(lib_path) }.map_err(|e| {
+        io::Error::new(io::ErrorKind::NotFound, format!("cannot load {}: {e}", lib_path.display()))
+    })?;
+    let func: Symbol<VpaqFn> = unsafe { lib.get(b"vpaq_encode_chunks_cuda\0") }.map_err(|e| {
+        io::Error::new(io::ErrorKind::InvalidData, format!("vpaq_encode_chunks_cuda missing: {e}"))
+    })?;
+    let mut err = [0i8; 512];
+    let rc = unsafe {
+        func(
+            indices.as_ptr(),
+            indices.len() as u64,
+            palettes.as_ptr(),
+            chunk_sections.as_ptr(),
+            n_chunks as i32,
+            device,
+            out.as_mut_ptr(),
+            out_offsets.as_ptr(),
+            total,
+            lens.as_mut_ptr(),
+            err.as_mut_ptr() as *mut c_char,
+            err.len() as i32,
+        )
+    };
+    if rc != 0 {
+        let msg = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
+        return Err(io::Error::new(io::ErrorKind::Other, format!("CUDA VPAQ failed ({rc}): {msg}")));
+    }
+    let mut streams = Vec::with_capacity(n_chunks);
+    for (i, &len) in lens.iter().enumerate() {
+        let a = out_offsets[i] as usize;
+        let b = a + len as usize;
+        if b > out.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "CUDA VPAQ returned a bad length"));
+        }
+        streams.push(out[a..b].to_vec());
+    }
+    Ok(streams)
+}
+
 /// Deterministic xorshift for configuration sampling; no external RNG.
 struct Rng(u64);
 

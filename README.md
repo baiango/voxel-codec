@@ -7,9 +7,9 @@ region file byte-for-byte at the uncompressed-NBT level.
 **Default: voxel-aware PAQ.** Each section's palette indices are coded directly
 with contexts taken from the actual 3-D neighbours (left, below, back), so
 stone next to stone is predicted as stone instead of being rediscovered from a
-byte history. Models are per region; the remaining NBT skeleton is xz -9e. On
-`New World` that is **15.06 MB** against 32.49 MB of Minecraft zlib payloads
-and 52.59 MB of `.mca` files.
+byte history. The default scope is one model per Minecraft chunk; the remaining
+NBT skeleton is xz -9e. On `New World` that is **14.52 MB** against 32.49 MB of
+Minecraft zlib payloads and 52.59 MB of `.mca` files.
 
 Other modes remain available:
 * `--coder huffman` / `paq` with `--transform boxes`: box stream coders.
@@ -73,7 +73,7 @@ Options:
 | `--coder` | `vpaq` (default), `huffman`, `paq` | voxel-aware PAQ, or box-stream Huffman/PAQ |
 | `--paq-scope` | `chunk` (default), `region` | reset the PAQ model per chunk or per region |
 | `--skeleton` | `xz` (default), `zlib`, `paq` | coder for the NBT stream |
-| `--gpu-lib` | path to `libpaq_cuda.so` | encode per-chunk PAQ streams on CUDA; implies `--transform boxes` and needs `--features cuda` |
+| `--gpu-lib` | path to `libpaq_cuda.so` | encode per-chunk PAQ streams on CUDA (box or voxel coder); needs `--features cuda` |
 | `--gpus` | `1` (default), `2`, ... | devices used by `--gpu-lib` |
 
 `pack` also accepts a single `.mca`; it just produces a one-region archive.
@@ -91,7 +91,9 @@ Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
 | zstd -19 on tar of `.mca` files | 35.26 MB | 1.49x | 0.92x |
 | Linear V1, zstd 6 (default) | 28.03 MB | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | 2.34x | 1.45x |
-| **default: voxel-aware PAQ + xz skeleton** | **15.06 MB** | **3.49x** | **2.16x** |
+| **default: voxel-aware PAQ (chunk) + xz** | **14.52 MB** | **3.62x** | **2.24x** |
+| voxel-aware PAQ (region) + xz | 15.06 MB | 3.49x | 2.16x |
+| voxel-aware PAQ via CUDA + xz | 14.52 MB | 3.62x | 2.24x |
 | idxy index unpacking + xz | 17.50 MB | 3.01x | 1.86x |
 | idx index unpacking + xz | 17.74 MB | 2.96x | 1.83x |
 | xz -9e over complete NBT (no transform) | 19.28 MB | 2.73x | 1.68x |
@@ -156,9 +158,13 @@ A binary range coder codes each index; the mixer adapts per bit position. The
 model persists for a whole region (Minecraft chunks within it), so it does not
 pay a per-chunk warm-up. Sections with palettes above 256 entries stay raw.
 
-Measured: **15.06 MB**, full-world verification 0 mismatches. The voxel stream
-itself is 8.93 MB (0.348 bits/voxel) and the remaining NBT skeleton is 4.70 MB;
-the rest is metadata and sections that stayed raw.
+Measured: **14.52 MB** with per-Minecraft-chunk models, full-world verification
+0 mismatches. The per-region variant is 15.06 MB. The same model is ported to
+CUDA (`src/gpu.rs` + `gpu/paq_cuda.cu`): GPU output is byte-identical (14.52 MB,
+0 mismatches), but on the RTX 3080 the encode took 108.5 s versus 96.2 s on the
+M4 CPU, because each chunk needs its own 1.5 MB model table and the job is
+memory-bound. GPU decoding is not implemented; the CPU decoder reads the GPU
+streams directly.
 
 ### Index-unpacking path
 
