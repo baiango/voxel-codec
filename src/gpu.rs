@@ -300,6 +300,26 @@ fn vpaq_check(indices: &[u8], palettes: &[u16], chunk_sections: &[u32]) -> io::R
     Ok(())
 }
 
+type DevCountFn = unsafe extern "C" fn(*mut i32, *mut c_char, i32) -> i32;
+
+pub fn vpaq_device_count(lib_path: &Path) -> io::Result<usize> {
+    let lib = vpaq_lib(lib_path)?;
+    let func: Symbol<DevCountFn> =
+        unsafe { lib.get(b"vpaq_device_count_cuda\0") }.map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("vpaq_device_count_cuda missing: {e}"),
+            )
+        })?;
+    let mut n = 0i32;
+    let mut err = [0i8; 512];
+    let rc = unsafe { func(&mut n, err.as_mut_ptr() as *mut c_char, err.len() as i32) };
+    if rc != 0 {
+        return Err(vpaq_err(&err, rc));
+    }
+    Ok(n.max(1) as usize)
+}
+
 type SmCountFn = unsafe extern "C" fn(i32, *mut i32, *mut c_char, i32) -> i32;
 
 /// Number of SMs on the device. The search launches one block per SM.

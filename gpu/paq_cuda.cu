@@ -1047,6 +1047,24 @@ extern "C" int vpaq_decode_chunks_cuda(
     return 0;
 }
 
+extern "C" int vpaq_device_count_cuda(int* good, char* err, int err_len) {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) return 0;
+    int keep = 0;
+    for (int i = 0; i < n; i++) {
+        int major = 0, minor = 0;
+        size_t free_mem = 0, total_mem = 0;
+        if (cudaSetDevice(i) != cudaSuccess) continue;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, i) != cudaSuccess) continue;
+        if (cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, i) != cudaSuccess) continue;
+        if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess) continue;
+        if (major >= 7 && total_mem >= (2ULL << 30)) keep++;
+    }
+    *good = keep;
+    (void)err; (void)err_len;
+    return 0;
+}
+
 extern "C" int vpaq_device_sms_cuda(int device, int* sms, char* err, int err_len) {
     auto fail = [&](const char* msg, cudaError_t e) {
         if (err && err_len > 0) snprintf(err, err_len, "%s: %s", msg, cudaGetErrorString(e));

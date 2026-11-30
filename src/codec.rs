@@ -776,7 +776,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
             let gpus: usize = std::env::var("VOXC_GPUS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(1);
+                .unwrap_or_else(|| crate::gpu::vpaq_device_count(&lib).unwrap_or(1));
             if gpus > 1 {
                 // The FFI function is device-parameterised but this build
                 // currently launches one call; split by hand if needed.
@@ -1387,7 +1387,7 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
                 let gpus: usize = std::env::var("VOXC_GPUS")
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .unwrap_or(1);
+                    .unwrap_or_else(|| crate::gpu::vpaq_device_count(&lib).unwrap_or(1));
                 let decoded = decode_multi(
                     &lib,
                     &stream_slices,
