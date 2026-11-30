@@ -422,7 +422,21 @@ extern "C" int paq_encode_chunks_cuda(
 // is shared with the Rust model so the GPU can search configurations and the
 // CPU can decode any stream the GPU writes.
 
-#define VPAQ_NIN 17
+#define VPAQ_NIN 19
+#define VPAQ_NCTX 16
+#define VPAQ_OCC_IN 16
+#define VPAQ_IND_IN 17
+// `flags` bits, shared with src/vpaq.rs.
+#define VPAQ_FLAG_APM 1
+#define VPAQ_FLAG_MIX 2
+#define VPAQ_FLAG_COUNT 4
+#define VPAQ_FLAG_TAG 8
+#define VPAQ_FLAG_INDIRECT 16
+#define VPAQ_FLAG_OCC 32
+// Per-bit-position state -> probability map of the indirect model.
+#define VPAQ_IPROB_N 2048
+#define VPAQ_FRESH_STATE 128u
+#define VPAQ_IND_SHIFT 4
 // Search models go up to 15 bits. The 17-bit baseline is still encoded
 // separately and wins per chunk if a searched model is worse, so this keeps
 // the search wave memory small without losing the safety net.
@@ -448,19 +462,99 @@ struct VpaqParamsC {
 // job per thread amortises the host-side global claim and softens the tail.
 #define VPAQ_QUEUE_BATCH 2
 
-__device__ __forceinline__ uint32_t vpaq_tindex(int slot, uint64_t ctx, uint32_t prefix,
-                                                 uint32_t tmask) {
+// One table entry packs the probability, a 4-bit confidence count and a 12-bit
+// hash tag. This mirrors `make_entry` in src/vpaq.rs exactly.
+#define VPAQ_COUNT_MAX 15u
+#define VPAQ_TAG_MASK 0x0FFFu
+#define VPAQ_TAG_SHIFT 20u
+#define VPAQ_PROB_INIT 32768u
+
+__device__ __forceinline__ uint64_t vpaq_key(int slot, uint64_t ctx, uint32_t prefix) {
     uint64_t key = ctx ^ ((uint64_t)(slot + 1) * 0x9E3779B97F4A7C15ULL);
     key ^= (uint64_t)prefix * 0xC2B2AE3D27D4EB4FULL;
-    key *= 0x9E3779B97F4A7C15ULL;
-    return (uint32_t)((key >> 24) & tmask);
+    return key * 0x9E3779B97F4A7C15ULL;
 }
 
-__device__ inline void vpaq_reset(const VpaqParamsC& p, uint16_t* tbase, int ctx_stride,
+__device__ __forceinline__ uint32_t vpaq_tag(uint64_t key) {
+    return (uint32_t)((key >> 44) & VPAQ_TAG_MASK);
+}
+
+__device__ __forceinline__ uint32_t vpaq_make_entry(int prob, uint32_t count, uint32_t tag) {
+    return ((uint32_t)prob & 0xFFFFu) | ((count & VPAQ_COUNT_MAX) << 16)
+        | ((tag & VPAQ_TAG_MASK) << VPAQ_TAG_SHIFT);
+}
+
+__device__ __forceinline__ int vpaq_prob(uint32_t e) {
+    return (int)(e & 0xFFFFu);
+}
+
+__device__ __forceinline__ uint32_t vpaq_count(uint32_t e) {
+    return (e >> 16) & VPAQ_COUNT_MAX;
+}
+
+__device__ __forceinline__ uint32_t vpaq_entry_tag(uint32_t e) {
+    return e >> VPAQ_TAG_SHIFT;
+}
+
+__device__ __forceinline__ int vpaq_adapt_shift(int base, uint32_t count) {
+    int delta = (count < 6) ? -2 : (count < 10 ? 1 : 2);
+    return dclamp(base + delta, 1, 12);
+}
+
+__device__ __forceinline__ uint32_t vpaq_state_entry(uint32_t state, uint32_t tag) {
+    return (state & 0xFFu) | ((tag & VPAQ_TAG_MASK) << VPAQ_TAG_SHIFT);
+}
+
+__device__ __forceinline__ uint32_t vpaq_state(uint32_t e) {
+    return e & 0xFFu;
+}
+
+// One step of the indirect model's 8-bit state machine; mirrors `ind_next`.
+__device__ __forceinline__ uint32_t vpaq_ind_next(uint32_t state, int bit) {
+    int level = (int)(state >> 3);
+    int count = (int)(state & 7u);
+    int p = (level << 7) + 64;
+    int target = bit ? 4095 : 0;
+    int np = p + ((target - p) >> (2 + count));
+    int nl = dclamp((np + 64) >> 7, 0, 31);
+    int nc = count < 7 ? count + 1 : 7;
+    return (uint32_t)((nl << 3) | nc);
+}
+
+// Occupancy of the 2x2x2 block {x-1,x} x {y-1,y} x {z-1,z}; bit 0 is the cell
+// being coded and stays 0. Mirrors `occ_mask` in src/vpaq.rs.
+__device__ __forceinline__ uint64_t vpaq_occ_mask(const uint8_t* sec, int x, int y,
+                                                   int z, const uint8_t* below_layer) {
+    uint64_t mask = 0;
+    for (int dz = 0; dz < 2; dz++) {
+        for (int dy = 0; dy < 2; dy++) {
+            for (int dx = 0; dx < 2; dx++) {
+                int bit = dz * 4 + dy * 2 + dx;
+                if (dx == 0 && dy == 0 && dz == 0) continue;
+                int nx = x - dx, nz = z - dz;
+                if (nx < 0 || nz < 0) continue;
+                uint8_t v;
+                if (dy == 0) {
+                    v = sec[nx + 16 * (nz + 16 * y)];
+                } else if (y > 0) {
+                    v = sec[nx + 16 * (nz + 16 * (y - 1))];
+                } else {
+                    v = below_layer ? below_layer[nx + 16 * nz] : 0;
+                }
+                if (v) mask |= 1ULL << bit;
+            }
+        }
+    }
+    return mask;
+}
+
+__device__ inline void vpaq_reset(const VpaqParamsC& p, uint32_t* tbase, int ctx_stride,
                                   uint32_t tsize, int* weights, uint16_t* apm,
-                                  const int16_t* squash) {
+                                  uint16_t* iprob, const int16_t* squash) {
     for (int i = 0; i < VPAQ_NIN - 1; i++)
-        for (uint32_t j = 0; j < tsize; j++) tbase[i * ctx_stride + j] = 32768;
+        for (uint32_t j = 0; j < tsize; j++) tbase[i * ctx_stride + j] = VPAQ_PROB_INIT;
+    for (uint32_t j = 0; j < tsize; j++) tbase[VPAQ_IND_IN * ctx_stride + j] = VPAQ_FRESH_STATE;
+    for (int j = 0; j < VPAQ_IPROB_N; j++) iprob[j] = (uint16_t)VPAQ_PROB_INIT;
     for (int b = 0; b < 8; b++) {
         for (int s = 0; s < VPAQ_MIX_SETS; s++) {
             int* w = weights + (b * VPAQ_MIX_SETS + s) * VPAQ_NIN;
@@ -468,7 +562,7 @@ __device__ inline void vpaq_reset(const VpaqParamsC& p, uint16_t* tbase, int ctx
             w[VPAQ_NIN - 1] = 0;
         }
     }
-    if (p.flags & 1) {
+    if (p.flags & VPAQ_FLAG_APM) {
         for (int b = 0; b < 8; b++) {
             for (int c = 0; c < VPAQ_APM_CTX; c++) {
                 for (int j = 0; j < VPAQ_APM_NODES; j++) {
@@ -484,18 +578,45 @@ __device__ inline void vpaq_reset(const VpaqParamsC& p, uint16_t* tbase, int ctx
 
 __device__ inline int vpaq_predict(const VpaqParamsC& p, const uint64_t* ctx,
                                    uint32_t prefix, int bitpos, int mix_set, int cls,
-                                   int* w, uint16_t* tbase, int ctx_stride,
+                                   int* w, uint32_t* tbase, int ctx_stride,
                                    uint32_t tmask, const int16_t* stretch,
                                    const int16_t* squash, uint16_t* apm,
-                                   int* st, int* pm_out, int* apm_i_out) {
-    for (int k = 0; k < VPAQ_NIN - 1; k++) {
+                                   uint16_t* iprob, int* st, int* pm_out,
+                                   int* apm_i_out) {
+    for (int k = 0; k < VPAQ_NCTX; k++) {
         if (p.ctx_mask & (1 << k)) {
-            uint32_t idx = vpaq_tindex(k, ctx[k], prefix, tmask);
-            int prob = (int)(tbase[k * ctx_stride + idx] >> 4);
-            st[k] = stretch[dclamp(prob, 1, 4095)];
+            uint64_t key = vpaq_key(k, ctx[k], prefix);
+            uint32_t idx = (uint32_t)((key >> 24) & tmask);
+            uint32_t e = tbase[k * ctx_stride + idx];
+            int prob = ((p.flags & VPAQ_FLAG_TAG) && vpaq_entry_tag(e) != vpaq_tag(key))
+                ? (int)VPAQ_PROB_INIT
+                : vpaq_prob(e);
+            st[k] = stretch[dclamp(prob >> 4, 1, 4095)];
         } else {
             st[k] = 0;
         }
+    }
+    if (p.flags & VPAQ_FLAG_OCC) {
+        uint64_t key = vpaq_key(VPAQ_OCC_IN, ctx[VPAQ_OCC_IN], prefix);
+        uint32_t idx = (uint32_t)((key >> 24) & tmask);
+        uint32_t e = tbase[VPAQ_OCC_IN * ctx_stride + idx];
+        int prob = ((p.flags & VPAQ_FLAG_TAG) && vpaq_entry_tag(e) != vpaq_tag(key))
+            ? (int)VPAQ_PROB_INIT
+            : vpaq_prob(e);
+        st[VPAQ_OCC_IN] = stretch[dclamp(prob >> 4, 1, 4095)];
+    } else {
+        st[VPAQ_OCC_IN] = 0;
+    }
+    if (p.flags & VPAQ_FLAG_INDIRECT) {
+        uint64_t key = vpaq_key(VPAQ_IND_IN, ctx[VPAQ_IND_IN], prefix);
+        uint32_t idx = (uint32_t)((key >> 24) & tmask);
+        uint32_t e = tbase[VPAQ_IND_IN * ctx_stride + idx];
+        uint32_t state = ((p.flags & VPAQ_FLAG_TAG) && vpaq_entry_tag(e) != vpaq_tag(key))
+            ? VPAQ_FRESH_STATE
+            : vpaq_state(e);
+        st[VPAQ_IND_IN] = stretch[dclamp((int)(iprob[(bitpos << 8) | state] >> 4), 1, 4095)];
+    } else {
+        st[VPAQ_IND_IN] = 0;
     }
     st[VPAQ_NIN - 1] = 256;
     long long dot = 0;
@@ -503,7 +624,7 @@ __device__ inline int vpaq_predict(const VpaqParamsC& p, const uint64_t* ctx,
     int xp = dclamp((int)(dot >> 16), -2047, 2047);
     int pm = squash[xp + 2048];
     *pm_out = pm;
-    if (!(p.flags & 1)) {
+    if (!(p.flags & VPAQ_FLAG_APM)) {
         *apm_i_out = 0;
         return pm;
     }
@@ -518,25 +639,63 @@ __device__ inline int vpaq_predict(const VpaqParamsC& p, const uint64_t* ctx,
     return dclamp((p0 * (4096 - wt) + p1 * wt) >> 12, 1, 4095);
 }
 
+__device__ __forceinline__ void vpaq_train_prob(const VpaqParamsC& p, uint32_t* tbase,
+                                                int ctx_stride, uint32_t tmask, int k,
+                                                uint64_t ctx, uint32_t prefix, int bit) {
+    uint64_t key = vpaq_key(k, ctx, prefix);
+    uint32_t idx = (uint32_t)((key >> 24) & tmask);
+    uint32_t tag = vpaq_tag(key);
+    uint32_t* t = &tbase[k * ctx_stride + idx];
+    uint32_t e = *t;
+    bool tag_on = (p.flags & VPAQ_FLAG_TAG) != 0;
+    bool collides = tag_on && vpaq_entry_tag(e) != tag;
+    int cur = collides ? (int)VPAQ_PROB_INIT : vpaq_prob(e);
+    uint32_t count = (collides || !(p.flags & VPAQ_FLAG_COUNT)) ? 0 : vpaq_count(e);
+    int shift = (p.flags & VPAQ_FLAG_COUNT) ? vpaq_adapt_shift(p.table_shift, count)
+                                            : p.table_shift;
+    int target = bit ? 65535 : 0;
+    int prob = cur + ((target - cur) >> shift);
+    if (p.flags & VPAQ_FLAG_COUNT) {
+        if (count < VPAQ_COUNT_MAX) count++;
+    }
+    *t = vpaq_make_entry(prob, count, tag_on ? tag : vpaq_entry_tag(e));
+}
+
 __device__ inline void vpaq_update(const VpaqParamsC& p, const uint64_t* ctx,
                                    uint32_t prefix, int bit, int pm, int* w,
-                                   uint16_t* tbase, int ctx_stride, uint32_t tmask,
-                                   int* st, uint16_t* apm, int bitpos, int cls,
-                                   int apm_i) {
+                                   uint32_t* tbase, int ctx_stride, uint32_t tmask,
+                                   int* st, uint16_t* apm, uint16_t* iprob, int bitpos,
+                                   int cls, int apm_i) {
     int err = (bit << 12) - pm;
     for (int k = 0; k < VPAQ_NIN; k++) {
         int nw = w[k] + ((err * st[k]) >> p.weight_shift);
         w[k] = dclamp(nw, -(1 << 22), (1 << 22));
     }
-    for (int k = 0; k < VPAQ_NIN - 1; k++) {
+    for (int k = 0; k < VPAQ_NCTX; k++) {
         if (!(p.ctx_mask & (1 << k))) continue;
-        uint32_t idx = vpaq_tindex(k, ctx[k], prefix, tmask);
-        uint16_t* t = &tbase[k * ctx_stride + idx];
-        int cur = *t;
-        int target = bit ? 65535 : 0;
-        *t = (uint16_t)(cur + ((target - cur) >> p.table_shift));
+        vpaq_train_prob(p, tbase, ctx_stride, tmask, k, ctx[k], prefix, bit);
     }
-    if (p.flags & 1) {
+    if (p.flags & VPAQ_FLAG_OCC) {
+        vpaq_train_prob(p, tbase, ctx_stride, tmask, VPAQ_OCC_IN, ctx[VPAQ_OCC_IN],
+                        prefix, bit);
+    }
+    if (p.flags & VPAQ_FLAG_INDIRECT) {
+        uint64_t key = vpaq_key(VPAQ_IND_IN, ctx[VPAQ_IND_IN], prefix);
+        uint32_t idx = (uint32_t)((key >> 24) & tmask);
+        uint32_t tag = vpaq_tag(key);
+        uint32_t* t = &tbase[VPAQ_IND_IN * ctx_stride + idx];
+        uint32_t e = *t;
+        bool tag_on = (p.flags & VPAQ_FLAG_TAG) != 0;
+        bool collides = tag_on && vpaq_entry_tag(e) != tag;
+        uint32_t old_state = collides ? VPAQ_FRESH_STATE : vpaq_state(e);
+        uint32_t new_state = vpaq_ind_next(old_state, bit);
+        int slot = (bitpos << 8) | (int)old_state;
+        int cur = iprob[slot];
+        int target = bit ? 65535 : 0;
+        iprob[slot] = (uint16_t)(cur + ((target - cur) >> VPAQ_IND_SHIFT));
+        *t = vpaq_state_entry(new_state, tag_on ? tag : vpaq_entry_tag(e));
+    }
+    if (p.flags & VPAQ_FLAG_APM) {
         int base = (bitpos * VPAQ_APM_CTX + cls) * VPAQ_APM_NODES + apm_i;
         int target = bit ? 65535 : 0;
         int shift = dclamp(p.table_shift + 4, 5, 10);
@@ -549,10 +708,11 @@ __device__ inline void vpaq_update(const VpaqParamsC& p, const uint64_t* ctx,
 
 __device__ inline void vpaq_encode_section(const uint8_t* sec, int palette_len,
                                            const uint8_t* below_layer,
-                                           const VpaqParamsC& p, uint16_t* tbase,
+                                           const VpaqParamsC& p, uint32_t* tbase,
                                            int ctx_stride, uint32_t tmask, int* weights,
-                                           uint16_t* apm, const int16_t* stretch,
-                                           const int16_t* squash, RangeCounter& rc) {
+                                           uint16_t* apm, uint16_t* iprob,
+                                           const int16_t* stretch, const int16_t* squash,
+                                           RangeCounter& rc) {
     uint64_t bucket = (uint64_t)(palette_len < 255 ? palette_len : 255);
     for (int z = 0; z < 16; z++) {
         for (int y = 0; y < 16; y++) {
@@ -585,9 +745,13 @@ __device__ inline void vpaq_encode_section(const uint8_t* sec, int palette_len,
                     back2,
                     diag,
                     (uint64_t)left | ((uint64_t)back << 8),
+                    vpaq_occ_mask(sec, x, y, z, below_layer),
+                    bucket | ((uint64_t)left << 8) | ((uint64_t)below << 16)
+                        | ((uint64_t)back << 24) | ((uint64_t)run << 32)
+                        | ((uint64_t)y << 40),
                 };
                 int cls = (left == 0) | ((below == 0) << 1) | ((run > 0) << 2);
-                int mix_set = (p.flags & 2) ? cls : 0;
+                int mix_set = (p.flags & VPAQ_FLAG_MIX) ? cls : 0;
                 uint32_t prefix = 1;
                 int sym_bits = 8;
                 for (int bitpos = 0; bitpos < sym_bits; bitpos++) {
@@ -597,10 +761,10 @@ __device__ inline void vpaq_encode_section(const uint8_t* sec, int palette_len,
                     int pm = 0, ai = 0;
                     int pf = vpaq_predict(p, ctx, prefix, bitpos, mix_set, cls, w,
                                           tbase, ctx_stride, tmask, stretch, squash,
-                                          apm, st, &pm, &ai);
+                                          apm, iprob, st, &pm, &ai);
                     rc.encode(bit, 4096 - pf);
                     vpaq_update(p, ctx, prefix, bit, pm, w, tbase, ctx_stride, tmask,
-                                st, apm, bitpos, cls, ai);
+                                st, apm, iprob, bitpos, cls, ai);
                     prefix = (prefix << 1) | (uint32_t)bit;
                 }
                 if (v == left) run++; else run = 0;
@@ -612,12 +776,12 @@ __device__ inline void vpaq_encode_section(const uint8_t* sec, int palette_len,
 __device__ uint64_t vpaq_encode_chunk(const uint8_t* idx, uint32_t sec_start,
                                       uint32_t sec_end, const uint16_t* palettes,
                                       const uint8_t* below,
-                                      const VpaqParamsC& p, uint16_t* tbase,
+                                      const VpaqParamsC& p, uint32_t* tbase,
                                       int ctx_stride, uint32_t tsize, uint32_t tmask,
-                                      int* wslot, uint16_t* apm,
+                                      int* wslot, uint16_t* apm, uint16_t* iprob,
                                       const int16_t* stretch, const int16_t* squash,
                                       uint8_t* out) {
-    vpaq_reset(p, tbase, ctx_stride, tsize, wslot, apm, squash);
+    vpaq_reset(p, tbase, ctx_stride, tsize, wslot, apm, iprob, squash);
     RangeCounter rc;
     rc.init(out);
     for (uint32_t sec = sec_start; sec < sec_end; sec++) {
@@ -626,8 +790,8 @@ __device__ uint64_t vpaq_encode_chunk(const uint8_t* idx, uint32_t sec_start,
                 ? idx + (uint64_t)(sec - 1) * 4096 + 16 * 16 * 15
                 : nullptr;
         vpaq_encode_section(idx + (uint64_t)sec * 4096, palettes[sec], below_layer,
-                            p, tbase, ctx_stride, tmask, wslot, apm, stretch, squash,
-                            rc);
+                            p, tbase, ctx_stride, tmask, wslot, apm, iprob, stretch,
+                            squash, rc);
     }
     rc.finish();
     return rc.bytes;
@@ -678,10 +842,11 @@ struct RangeDecoderC {
 
 __device__ inline void vpaq_decode_section(uint8_t* sec, int palette_len,
                                            const uint8_t* below_layer,
-                                           const VpaqParamsC& p, uint16_t* tbase,
+                                           const VpaqParamsC& p, uint32_t* tbase,
                                            int ctx_stride, uint32_t tmask, int* weights,
-                                           uint16_t* apm, const int16_t* stretch,
-                                           const int16_t* squash, RangeDecoderC& rd) {
+                                           uint16_t* apm, uint16_t* iprob,
+                                           const int16_t* stretch, const int16_t* squash,
+                                           RangeDecoderC& rd) {
     uint64_t bucket = (uint64_t)(palette_len < 255 ? palette_len : 255);
     for (int z = 0; z < 16; z++) {
         for (int y = 0; y < 16; y++) {
@@ -713,9 +878,13 @@ __device__ inline void vpaq_decode_section(uint8_t* sec, int palette_len,
                     back2,
                     diag,
                     (uint64_t)left | ((uint64_t)back << 8),
+                    vpaq_occ_mask(sec, x, y, z, below_layer),
+                    bucket | ((uint64_t)left << 8) | ((uint64_t)below << 16)
+                        | ((uint64_t)back << 24) | ((uint64_t)run << 32)
+                        | ((uint64_t)y << 40),
                 };
                 int cls = (left == 0) | ((below == 0) << 1) | ((run > 0) << 2);
-                int mix_set = (p.flags & 2) ? cls : 0;
+                int mix_set = (p.flags & VPAQ_FLAG_MIX) ? cls : 0;
                 uint32_t prefix = 1;
                 int sym = 0;
                 int sym_bits = 8;
@@ -725,10 +894,10 @@ __device__ inline void vpaq_decode_section(uint8_t* sec, int palette_len,
                     int pm = 0, ai = 0;
                     int pf = vpaq_predict(p, ctx, prefix, bitpos, mix_set, cls, w,
                                           tbase, ctx_stride, tmask, stretch, squash,
-                                          apm, st, &pm, &ai);
+                                          apm, iprob, st, &pm, &ai);
                     int bit = rd.decode(4096 - pf);
                     vpaq_update(p, ctx, prefix, bit, pm, w, tbase, ctx_stride, tmask,
-                                st, apm, bitpos, cls, ai);
+                                st, apm, iprob, bitpos, cls, ai);
                     sym = (sym << 1) | bit;
                     prefix = (prefix << 1) | (uint32_t)bit;
                 }
@@ -747,11 +916,11 @@ __device__ inline void vpaq_decode_section(uint8_t* sec, int palette_len,
 __device__ void vpaq_decode_chunk(const uint8_t* stream, uint64_t stream_len,
                                   uint32_t sec_start, uint32_t sec_end,
                                   const uint16_t* palettes, const uint8_t* below,
-                                  uint8_t* out, const VpaqParamsC& p, uint16_t* tbase,
+                                  uint8_t* out, const VpaqParamsC& p, uint32_t* tbase,
                                   int ctx_stride, uint32_t tsize, uint32_t tmask,
-                                  int* wslot, uint16_t* apm,
+                                  int* wslot, uint16_t* apm, uint16_t* iprob,
                                   const int16_t* stretch, const int16_t* squash) {
-    vpaq_reset(p, tbase, ctx_stride, tsize, wslot, apm, squash);
+    vpaq_reset(p, tbase, ctx_stride, tsize, wslot, apm, iprob, squash);
     RangeDecoderC rd;
     rd.init(stream, stream_len);
     for (uint32_t sec = sec_start; sec < sec_end; sec++) {
@@ -760,8 +929,8 @@ __device__ void vpaq_decode_chunk(const uint8_t* stream, uint64_t stream_len,
                 ? out + (uint64_t)(sec - 1) * 4096 + 16 * 16 * 15
                 : nullptr;
         vpaq_decode_section(out + (uint64_t)sec * 4096, palettes[sec], below_layer,
-                            p, tbase, ctx_stride, tmask, wslot, apm, stretch, squash,
-                            rd);
+                            p, tbase, ctx_stride, tmask, wslot, apm, iprob, stretch,
+                            squash, rd);
     }
 }
 
@@ -769,9 +938,9 @@ __global__ void vpaq_kernel(const uint8_t* idx, const uint16_t* palettes,
                             const uint8_t* below, const uint32_t* chunk_sec,
                             int n_chunks, const VpaqParamsC* params, uint8_t* out,
                             const uint64_t* out_offsets, uint64_t* out_lens,
-                            uint16_t* tables, int* weights, uint16_t* apms,
-                            const int16_t* stretch, const int16_t* squash,
-                            int slots_total, int ctx_stride) {
+                            uint32_t* tables, int* weights, uint16_t* apms,
+                            uint16_t* iprobs, const int16_t* stretch,
+                            const int16_t* squash, int slots_total, int ctx_stride) {
     int slot = blockIdx.x * blockDim.x + threadIdx.x;
     for (uint64_t wave = 0; wave < (uint64_t)n_chunks; wave += slots_total) {
         uint64_t job = wave + slot;
@@ -780,12 +949,13 @@ __global__ void vpaq_kernel(const uint8_t* idx, const uint16_t* palettes,
             VpaqParamsC p = params[job];
             uint32_t tsize = 1u << p.table_bits;
             uint32_t tmask = tsize - 1;
-            uint16_t* tbase = tables + (uint64_t)slot * (VPAQ_NIN - 1) * ctx_stride;
+            uint32_t* tbase = tables + (uint64_t)slot * (VPAQ_NIN - 1) * ctx_stride;
             int* wslot = weights + (uint64_t)slot * 8 * VPAQ_MIX_SETS * VPAQ_NIN;
             uint16_t* apm = apms + (uint64_t)slot * 8 * VPAQ_APM_CTX * VPAQ_APM_NODES;
+            uint16_t* iprob = iprobs + (uint64_t)slot * VPAQ_IPROB_N;
             uint32_t a = chunk_sec[job], b = chunk_sec[job + 1];
             out_lens[job] = vpaq_encode_chunk(idx, a, b, palettes, below, p, tbase,
-                                             ctx_stride, tsize, tmask, wslot, apm,
+                                             ctx_stride, tsize, tmask, wslot, apm, iprob,
                                              stretch, squash, out + out_offsets[job]);
         }
         __syncthreads();
@@ -799,16 +969,17 @@ __global__ void vpaq_kernel(const uint8_t* idx, const uint16_t* palettes,
 __global__ void vpaq_search_kernel(const uint8_t* idx, const uint16_t* palettes,
                                    const uint8_t* below, const uint32_t* chunk_sec,
                                    int n_chunks, const VpaqParamsC* cfgs, int n_cfgs,
-                                   unsigned long long* sizes, uint16_t* tables,
-                                   int* weights, uint16_t* apms,
+                                   unsigned long long* sizes, uint32_t* tables,
+                                   int* weights, uint16_t* apms, uint16_t* iprobs,
                                    const int16_t* stretch, const int16_t* squash) {
     uint64_t n_jobs = (uint64_t)n_chunks * (uint64_t)n_cfgs;
     uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
     uint64_t slot = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     int ctx_stride = (int)VPAQ_SEARCH_TSIZE;
-    uint16_t* tbase = tables + slot * (VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE;
+    uint32_t* tbase = tables + slot * (VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE;
     int* wslot = weights + slot * 8 * VPAQ_MIX_SETS * VPAQ_NIN;
     uint16_t* apm = apms + slot * 8 * VPAQ_APM_CTX * VPAQ_APM_NODES;
+    uint16_t* iprob = iprobs + slot * VPAQ_IPROB_N;
     for (uint64_t job = slot; job < n_jobs; job += stride) {
         int unit = (int)(job / (uint64_t)n_cfgs);
         int cfg = (int)(job % (uint64_t)n_cfgs);
@@ -817,7 +988,7 @@ __global__ void vpaq_search_kernel(const uint8_t* idx, const uint16_t* palettes,
         uint32_t tmask = tsize - 1;
         uint32_t a = chunk_sec[unit], b = chunk_sec[unit + 1];
         uint64_t n = vpaq_encode_chunk(idx, a, b, palettes, below, p, tbase, ctx_stride,
-                                       tsize, tmask, wslot, apm, stretch, squash,
+                                       tsize, tmask, wslot, apm, iprob, stretch, squash,
                                        nullptr);
         sizes[job] = (unsigned long long)n;
     }
@@ -837,14 +1008,15 @@ __global__ void vpaq_search_batch_kernel(
     uint64_t perm_stride, unsigned long long* batch_counter,
     unsigned long long* sizes, unsigned long long* device_jobs,
     unsigned long long* device_busy_cycles,
-    uint16_t* tables, int* weights, uint16_t* apms,
+    uint32_t* tables, int* weights, uint16_t* apms, uint16_t* iprobs,
     const int16_t* stretch, const int16_t* squash,
     unsigned long long* claims, unsigned long long* atomic_cycles) {
     uint64_t slot = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     int ctx_stride = (int)VPAQ_SEARCH_TSIZE;
-    uint16_t* tbase = tables + slot * (VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE;
+    uint32_t* tbase = tables + slot * (VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE;
     int* wslot = weights + slot * 8 * VPAQ_MIX_SETS * VPAQ_NIN;
     uint16_t* apm = apms + slot * 8 * VPAQ_APM_CTX * VPAQ_APM_NODES;
+    uint16_t* iprob = iprobs + slot * VPAQ_IPROB_N;
     uint64_t local_jobs = 0, local_busy = 0;
     uint64_t local_claims = 0, local_atomic = 0;
 
@@ -868,7 +1040,7 @@ __global__ void vpaq_search_batch_kernel(
         uint32_t a = chunk_sec[unit], b = chunk_sec[unit + 1];
         unsigned long long j0 = clock64();
         uint64_t n = vpaq_encode_chunk(idx, a, b, palettes, below, p, tbase,
-                                       ctx_stride, tsize, tmask, wslot, apm,
+                                       ctx_stride, tsize, tmask, wslot, apm, iprob,
                                        stretch, squash, nullptr);
         local_busy += clock64() - j0;
         sizes[job] = n;
@@ -888,9 +1060,9 @@ __global__ void vpaq_decode_kernel(const uint8_t* streams, const uint64_t* strea
                                    const uint64_t* stream_len, const uint16_t* palettes,
                                    const uint8_t* below, const uint32_t* chunk_sec,
                                    int n_chunks, const VpaqParamsC* params, uint8_t* out,
-                                   uint16_t* tables, int* weights, uint16_t* apms,
-                                   const int16_t* stretch, const int16_t* squash,
-                                   int slots_total, int ctx_stride) {
+                                   uint32_t* tables, int* weights, uint16_t* apms,
+                                   uint16_t* iprobs, const int16_t* stretch,
+                                   const int16_t* squash, int slots_total, int ctx_stride) {
     int slot = blockIdx.x * blockDim.x + threadIdx.x;
     for (uint64_t wave = 0; wave < (uint64_t)n_chunks; wave += slots_total) {
         uint64_t job = wave + slot;
@@ -899,13 +1071,14 @@ __global__ void vpaq_decode_kernel(const uint8_t* streams, const uint64_t* strea
             VpaqParamsC p = params[job];
             uint32_t tsize = 1u << p.table_bits;
             uint32_t tmask = tsize - 1;
-            uint16_t* tbase = tables + (uint64_t)slot * (VPAQ_NIN - 1) * ctx_stride;
+            uint32_t* tbase = tables + (uint64_t)slot * (VPAQ_NIN - 1) * ctx_stride;
             int* wslot = weights + (uint64_t)slot * 8 * VPAQ_MIX_SETS * VPAQ_NIN;
             uint16_t* apm = apms + (uint64_t)slot * 8 * VPAQ_APM_CTX * VPAQ_APM_NODES;
+            uint16_t* iprob = iprobs + (uint64_t)slot * VPAQ_IPROB_N;
             uint32_t a = chunk_sec[job], b = chunk_sec[job + 1];
             vpaq_decode_chunk(streams + stream_off[job], stream_len[job], a, b,
                               palettes, below, out, p, tbase, ctx_stride, tsize,
-                              tmask, wslot, apm, stretch, squash);
+                              tmask, wslot, apm, iprob, stretch, squash);
         }
         __syncthreads();
     }
@@ -947,8 +1120,9 @@ extern "C" int vpaq_encode_chunks_cuda(
     uint8_t* d_out = nullptr;
     uint64_t* d_off = nullptr;
     uint64_t* d_lens = nullptr;
-    uint16_t* d_tables = nullptr;
+    uint32_t* d_tables = nullptr;
     int* d_w = nullptr;
+    uint16_t* d_iprob = nullptr;
     auto* d_st = (int16_t*)nullptr;
     auto* d_sq = (int16_t*)nullptr;
     if ((e = cudaMalloc(&d_idx, idx_bytes ? idx_bytes : 1)) != cudaSuccess) return fail("malloc idx", e);
@@ -974,27 +1148,29 @@ extern "C" int vpaq_encode_chunks_cuda(
     for (int i = 0; i < n_chunks; i++)
         if (params[i].table_bits > max_bits) max_bits = params[i].table_bits;
     int ctx_stride = 1 << max_bits;
-    size_t per_slot = (size_t)(VPAQ_NIN - 1) * (size_t)ctx_stride * sizeof(uint16_t)
+    size_t per_slot = (size_t)(VPAQ_NIN - 1) * (size_t)ctx_stride * sizeof(uint32_t)
+        + (size_t)VPAQ_IPROB_N * sizeof(uint16_t)
         + 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int)
         + 8 * VPAQ_APM_CTX * VPAQ_APM_NODES * sizeof(uint16_t);
     int slots = vpaq_slots(free_bytes, per_slot, n_chunks);
-    if ((e = cudaMalloc(&d_tables, (size_t)slots * (VPAQ_NIN - 1) * (size_t)ctx_stride * sizeof(uint16_t))) != cudaSuccess) return fail("malloc tables", e);
+    if ((e = cudaMalloc(&d_tables, (size_t)slots * (VPAQ_NIN - 1) * (size_t)ctx_stride * sizeof(uint32_t))) != cudaSuccess) return fail("malloc tables", e);
     if ((e = cudaMalloc(&d_w, (size_t)slots * 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int))) != cudaSuccess) return fail("malloc weights", e);
+    if ((e = cudaMalloc(&d_iprob, (size_t)slots * VPAQ_IPROB_N * sizeof(uint16_t))) != cudaSuccess) return fail("malloc iprob", e);
     uint16_t* d_apm = nullptr;
     if ((e = cudaMalloc(&d_apm, (size_t)slots * 8 * VPAQ_APM_CTX * VPAQ_APM_NODES * sizeof(uint16_t))) != cudaSuccess) return fail("malloc apm", e);
     VpaqParamsC* d_params = nullptr;
     if ((e = cudaMalloc(&d_params, sizeof(VpaqParamsC) * n_chunks)) != cudaSuccess) return fail("malloc params", e);
     if ((e = cudaMemcpy(d_params, params, sizeof(VpaqParamsC) * n_chunks, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy params", e);
     vpaq_kernel<<<slots / 32, 32>>>(d_idx, d_pal, d_below, d_sec, n_chunks, d_params,
-                                    d_out, d_off, d_lens, d_tables, d_w, d_apm, d_st,
-                                    d_sq, slots, ctx_stride);
+                                    d_out, d_off, d_lens, d_tables, d_w, d_apm, d_iprob,
+                                    d_st, d_sq, slots, ctx_stride);
     if ((e = cudaGetLastError()) != cudaSuccess) return fail("launch", e);
     if ((e = cudaDeviceSynchronize()) != cudaSuccess) return fail("sync", e);
     if ((e = cudaMemcpy(out, d_out, out_bytes ? out_bytes : 1, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("copy out", e);
     if ((e = cudaMemcpy(out_lens, d_lens, sizeof(uint64_t) * n_chunks, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("copy lens", e);
     cudaFree(d_idx); cudaFree(d_pal); cudaFree(d_below); cudaFree(d_sec);
     cudaFree(d_off); cudaFree(d_lens); cudaFree(d_out); cudaFree(d_tables);
-    cudaFree(d_w); cudaFree(d_apm); cudaFree(d_st); cudaFree(d_sq);
+    cudaFree(d_w); cudaFree(d_apm); cudaFree(d_iprob); cudaFree(d_st); cudaFree(d_sq);
     cudaFree(d_params);
     return 0;
 }
@@ -1018,8 +1194,9 @@ extern "C" int vpaq_search_chunks_cuda(
     uint32_t* d_sec = nullptr;
     VpaqParamsC* d_cfgs = nullptr;
     unsigned long long* d_sizes = nullptr;
-    uint16_t* d_tables = nullptr;
+    uint32_t* d_tables = nullptr;
     int* d_w = nullptr;
+    uint16_t* d_iprob = nullptr;
     auto* d_st = (int16_t*)nullptr;
     auto* d_sq = (int16_t*)nullptr;
     if ((e = cudaMalloc(&d_idx, idx_bytes ? idx_bytes : 1)) != cudaSuccess) return fail("malloc idx", e);
@@ -1042,7 +1219,8 @@ extern "C" int vpaq_search_chunks_cuda(
     if ((e = cudaMalloc(&d_sq, sizeof(int16_t) * 4096)) != cudaSuccess) return fail("malloc squash", e);
     if ((e = cudaMemcpy(d_st, stretch.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy stretch", e);
     if ((e = cudaMemcpy(d_sq, squash.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy squash", e);
-    size_t per_thread = (size_t)(VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE * sizeof(uint16_t)
+    size_t per_thread = (size_t)(VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE * sizeof(uint32_t)
+        + (size_t)VPAQ_IPROB_N * sizeof(uint16_t)
         + 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int)
         + 8 * VPAQ_APM_CTX * VPAQ_APM_NODES * sizeof(uint16_t);
     uint64_t n_jobs = (uint64_t)n_chunks * (uint64_t)n_cfgs;
@@ -1052,12 +1230,13 @@ extern "C" int vpaq_search_chunks_cuda(
     int block = 128;
     int grid = (int)((fit + block - 1) / block);
     size_t slots = (size_t)grid * block;
-    if ((e = cudaMalloc(&d_tables, slots * (VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE * sizeof(uint16_t))) != cudaSuccess) return fail("malloc tables", e);
+    if ((e = cudaMalloc(&d_tables, slots * (VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE * sizeof(uint32_t))) != cudaSuccess) return fail("malloc tables", e);
     if ((e = cudaMalloc(&d_w, slots * 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int))) != cudaSuccess) return fail("malloc weights", e);
+    if ((e = cudaMalloc(&d_iprob, slots * VPAQ_IPROB_N * sizeof(uint16_t))) != cudaSuccess) return fail("malloc iprob", e);
     uint16_t* d_apm = nullptr;
     if ((e = cudaMalloc(&d_apm, slots * 8 * VPAQ_APM_CTX * VPAQ_APM_NODES * sizeof(uint16_t))) != cudaSuccess) return fail("malloc apm", e);
     vpaq_search_kernel<<<grid, block>>>(d_idx, d_pal, d_below, d_sec, n_chunks, d_cfgs,
-                                        n_cfgs, d_sizes, d_tables, d_w, d_apm,
+                                        n_cfgs, d_sizes, d_tables, d_w, d_apm, d_iprob,
                                         d_st, d_sq);
     if ((e = cudaGetLastError()) != cudaSuccess) return fail("launch", e);
     if ((e = cudaDeviceSynchronize()) != cudaSuccess) return fail("sync", e);
@@ -1070,7 +1249,7 @@ extern "C" int vpaq_search_chunks_cuda(
     free(host_sizes);
     cudaFree(d_idx); cudaFree(d_pal); cudaFree(d_below); cudaFree(d_sec);
     cudaFree(d_cfgs); cudaFree(d_sizes); cudaFree(d_tables); cudaFree(d_w);
-    cudaFree(d_apm); cudaFree(d_st); cudaFree(d_sq);
+    cudaFree(d_apm); cudaFree(d_iprob); cudaFree(d_st); cudaFree(d_sq);
     return 0;
 }
 
@@ -1090,9 +1269,10 @@ struct VpaqQueueDev {
     uint64_t* claims = nullptr;
     uint64_t* atomic_cycles = nullptr;
     uint64_t* batch_counter = nullptr;
-    uint16_t* tables = nullptr;
+    uint32_t* tables = nullptr;
     int* weights = nullptr;
     uint16_t* apm = nullptr;
+    uint16_t* iprob = nullptr;
     int16_t* stretch = nullptr;
     int16_t* squash = nullptr;
     int slots = 0;
@@ -1176,6 +1356,7 @@ extern "C" int vpaq_search_queue_multi_cuda(
             if (b.tables) cudaFree(b.tables);
             if (b.weights) cudaFree(b.weights);
             if (b.apm) cudaFree(b.apm);
+            if (b.iprob) cudaFree(b.iprob);
             if (b.stretch) cudaFree(b.stretch);
             if (b.squash) cudaFree(b.squash);
         }
@@ -1220,7 +1401,8 @@ extern "C" int vpaq_search_queue_multi_cuda(
         cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, b.dev);
         b.clock_khz = khz;
 
-        size_t per_thread = (size_t)(VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE * sizeof(uint16_t)
+        size_t per_thread = (size_t)(VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE * sizeof(uint32_t)
+            + (size_t)VPAQ_IPROB_N * sizeof(uint16_t)
             + 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int)
             + 8 * VPAQ_APM_CTX * VPAQ_APM_NODES * sizeof(uint16_t);
         size_t free_mem = 0, total_mem = 0;
@@ -1253,9 +1435,10 @@ extern "C" int vpaq_search_queue_multi_cuda(
         if (batch > n_jobs) batch = n_jobs;
         if (batch < 1) batch = 1;
         b.batch_jobs = (int)batch;
-        if ((e = cudaMalloc(&b.tables, (size_t)b.slots * (VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE * sizeof(uint16_t))) != cudaSuccess) { release(); return fail("malloc tables", e); }
+        if ((e = cudaMalloc(&b.tables, (size_t)b.slots * (VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE * sizeof(uint32_t))) != cudaSuccess) { release(); return fail("malloc tables", e); }
         if ((e = cudaMalloc(&b.weights, (size_t)b.slots * 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int))) != cudaSuccess) { release(); return fail("malloc weights", e); }
         if ((e = cudaMalloc(&b.apm, (size_t)b.slots * 8 * VPAQ_APM_CTX * VPAQ_APM_NODES * sizeof(uint16_t))) != cudaSuccess) { release(); return fail("malloc apm", e); }
+        if ((e = cudaMalloc(&b.iprob, (size_t)b.slots * VPAQ_IPROB_N * sizeof(uint16_t))) != cudaSuccess) { release(); return fail("malloc iprob", e); }
     }
 
     // Coprime stride for the logical -> physical job permutation.
@@ -1291,7 +1474,7 @@ extern "C" int vpaq_search_queue_multi_cuda(
                     (unsigned long long*)b.sizes,
                     (unsigned long long*)b.jobs,
                     (unsigned long long*)b.busy,
-                    b.tables, b.weights, b.apm, b.stretch, b.squash,
+                    b.tables, b.weights, b.apm, b.iprob, b.stretch, b.squash,
                     (unsigned long long*)b.claims,
                     (unsigned long long*)b.atomic_cycles);
                 te = cudaGetLastError();
@@ -1375,8 +1558,9 @@ extern "C" int vpaq_decode_chunks_cuda(
     uint8_t* d_below = nullptr;
     uint32_t* d_sec = nullptr;
     uint8_t* d_out = nullptr;
-    uint16_t* d_tables = nullptr;
+    uint32_t* d_tables = nullptr;
     int* d_w = nullptr;
+    uint16_t* d_iprob = nullptr;
     auto* d_st = (int16_t*)nullptr;
     auto* d_sq = (int16_t*)nullptr;
     uint64_t n_sections = chunk_sec[n_chunks];
@@ -1404,12 +1588,14 @@ extern "C" int vpaq_decode_chunks_cuda(
     for (int i = 0; i < n_chunks; i++)
         if (params[i].table_bits > max_bits) max_bits = params[i].table_bits;
     int ctx_stride = 1 << max_bits;
-    size_t per_slot = (size_t)(VPAQ_NIN - 1) * (size_t)ctx_stride * sizeof(uint16_t)
+    size_t per_slot = (size_t)(VPAQ_NIN - 1) * (size_t)ctx_stride * sizeof(uint32_t)
+        + (size_t)VPAQ_IPROB_N * sizeof(uint16_t)
         + 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int)
         + 8 * VPAQ_APM_CTX * VPAQ_APM_NODES * sizeof(uint16_t);
     int slots = vpaq_slots(free_bytes, per_slot, n_chunks);
-    if ((e = cudaMalloc(&d_tables, (size_t)slots * (VPAQ_NIN - 1) * (size_t)ctx_stride * sizeof(uint16_t))) != cudaSuccess) return fail("malloc tables", e);
+    if ((e = cudaMalloc(&d_tables, (size_t)slots * (VPAQ_NIN - 1) * (size_t)ctx_stride * sizeof(uint32_t))) != cudaSuccess) return fail("malloc tables", e);
     if ((e = cudaMalloc(&d_w, (size_t)slots * 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int))) != cudaSuccess) return fail("malloc weights", e);
+    if ((e = cudaMalloc(&d_iprob, (size_t)slots * VPAQ_IPROB_N * sizeof(uint16_t))) != cudaSuccess) return fail("malloc iprob", e);
     uint16_t* d_apm = nullptr;
     if ((e = cudaMalloc(&d_apm, (size_t)slots * 8 * VPAQ_APM_CTX * VPAQ_APM_NODES * sizeof(uint16_t))) != cudaSuccess) return fail("malloc apm", e);
     VpaqParamsC* d_params = nullptr;
@@ -1417,13 +1603,14 @@ extern "C" int vpaq_decode_chunks_cuda(
     if ((e = cudaMemcpy(d_params, params, sizeof(VpaqParamsC) * n_chunks, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy params", e);
     vpaq_decode_kernel<<<slots / 32, 32>>>(d_streams, d_off, d_len, d_pal, d_below,
                                            d_sec, n_chunks, d_params, d_out, d_tables,
-                                           d_w, d_apm, d_st, d_sq, slots, ctx_stride);
+                                           d_w, d_apm, d_iprob, d_st, d_sq, slots,
+                                           ctx_stride);
     if ((e = cudaGetLastError()) != cudaSuccess) return fail("launch", e);
     if ((e = cudaDeviceSynchronize()) != cudaSuccess) return fail("sync", e);
     if ((e = cudaMemcpy(out, d_out, out_bytes ? out_bytes : 1, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("copy out", e);
     cudaFree(d_streams); cudaFree(d_off); cudaFree(d_len); cudaFree(d_pal);
     cudaFree(d_below); cudaFree(d_sec); cudaFree(d_out); cudaFree(d_tables);
-    cudaFree(d_w); cudaFree(d_apm); cudaFree(d_st); cudaFree(d_sq);
+    cudaFree(d_w); cudaFree(d_apm); cudaFree(d_iprob); cudaFree(d_st); cudaFree(d_sq);
     cudaFree(d_params);
     return 0;
 }

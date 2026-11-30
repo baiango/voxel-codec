@@ -121,6 +121,9 @@ fn usage() {
          \x20 --vpaq-search-sched <s>   queue (global atomic job queue, default) or\n\
          \x20                            static (pre-assigned chunk ranges)\n\
          \x20 --vpaq-params <k=v,...>   set table_bits,ctx_mask,table_shift,weight_shift,weight_init,flags\n\
+         \x20                            flags bits: 1 APM, 2 class mixer, 4 counts,\n\
+         \x20                            8 hash tags, 16 indirect, 32 occupancy\n\
+         \x20                            (default flags=60, table_shift=1)\n\
          \x20 --threads <n>             CPU workers for pack/unpack (default cores, 0 serial)"
     );
 }

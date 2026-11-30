@@ -9,8 +9,8 @@ with contexts taken from the actual 3-D neighbours (left, below, back), so
 stone next to stone is predicted as stone instead of being rediscovered from a
 byte history. The default scope is one model per Minecraft chunk; the remaining
 NBT skeleton is xz -9e. With the GPU per-chunk config search on `New World`
-that is **14.09 MB** against 32.49 MB of Minecraft zlib payloads and 52.59 MB
-of `.mca` files.
+that is **13.61 MB** against 32.49 MB of Minecraft zlib payloads and 52.59 MB
+of `.mca` files; the fixed default model is **13.55 MB**.
 
 The archive path is voxel-PAQ only. Huffman/PAQ box code and the GPU byte/box
 PAQ search remain in the tree as explicit experiments (`dump`, `dump-nbt`,
@@ -98,11 +98,14 @@ encode, and xz.
 | Minecraft zlib payloads | 32.49 MB | — | — | — | 1.62x | 1.00x |
 | Linear V1, zstd 6 (default) | 28.03 MB | Apple M4 | 1.31 s | 1.62 s | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | Apple M4 | 15.94 s | 1.79 s | 2.34x | 1.45x |
-| **default: voxel-aware PAQ, queued GPU config search + xz** | **14.09 MB** | **2× RTX 5070** | **191.6 s** | **19.0 s** | **3.73x** | **2.30x** |
-| voxel-aware PAQ, 500 configs/chunk (search-heavy) | 14.00 MB | 2× RTX 5070 | 1586.7 s | 16.2 s | 3.76x | 2.32x |
-| voxel-aware PAQ, fixed 16-context model | 14.04 MB | Apple M4 (CPU) | 156.2 s | 99.7 s | 3.75x | 2.31x |
-| voxel-aware PAQ, tiny 4-context model | 15.38 MB | Apple M4 (CPU) | 121.7 s | 61.4 s | 3.42x | 2.11x |
-| voxel-aware PAQ, fixed 16-context model | 14.04 MB | RTX 5070 (1 GPU) | 137.4 s | 23.3 s | 3.75x | 2.31x |
+| **default (v12): voxel-aware PAQ, queued GPU config search + xz** | **13.61 MB** | **RTX 4070 Ti SUPER** | **288.1 s** | **32.0 s** | **3.86x** | **2.39x** |
+| voxel-aware PAQ, fixed default model (v12, `flags=60`) | 13.55 MB | RTX 4070 Ti SUPER | 120.9 s | 32.7 s | 3.88x | 2.40x |
+| voxel-aware PAQ, fixed previous model (v11, `flags=0`) | 13.97 MB | RTX 4070 Ti SUPER | 118.1 s | — | 3.76x | 2.33x |
+| voxel-aware PAQ, queued GPU config search (v11) | 14.09 MB | 2× RTX 5070 | 191.6 s | 19.0 s | 3.73x | 2.30x |
+| voxel-aware PAQ, 500 configs/chunk (v11) | 14.00 MB | 2× RTX 5070 | 1586.7 s | 16.2 s | 3.76x | 2.32x |
+| voxel-aware PAQ, fixed 16-context model (v11) | 14.04 MB | Apple M4 (CPU) | 156.2 s | 99.7 s | 3.75x | 2.31x |
+| voxel-aware PAQ, tiny 4-context model (v11) | 15.38 MB | Apple M4 (CPU) | 121.7 s | 61.4 s | 3.42x | 2.11x |
+| voxel-aware PAQ, fixed 16-context model (v11) | 14.04 MB | RTX 5070 (1 GPU) | 137.4 s | 23.3 s | 3.75x | 2.31x |
 
 The default is one xz stream over all chunk NBT. It is decoded by the same NBT
 path as everything else; no voxel transform is needed.
@@ -151,7 +154,8 @@ section's local palette indices directly and gives the mixer real 3-D contexts:
 * the below-left diagonal,
 * left + back.
 
-That is sixteen contexts plus a bias input. A binary range coder codes each
+That is sixteen contexts; the default model also adds two optional model
+families described below, plus a bias input. A binary range coder codes each
 index as 8 bits, even when the local palette is smaller. Variable bit-width was
 tried and regressed by about 0.5 MB: with many different block ids and palette
 sizes, the meaning of each bit position keeps changing, so the bit-position
@@ -162,22 +166,56 @@ section is directly below it in the chunk, and is zero otherwise. The default is
 one model per Minecraft chunk. Sections with palettes above 256 entries stay
 raw, and their local indices are kept in `u8` buffers.
 
-Two more model variants are selectable through `flags` in `--vpaq-params`, and
-the CUDA search tests them:
+Six model switches are selectable through `flags` in `--vpaq-params`, and the
+CUDA search varies all of them:
 
 * `flags=1`: an SSE/APM stage after the mixer, conditioned on bit position and
   the empty/left/below/run class;
 * `flags=2`: eight mixer weight sets selected by that same class;
-* `flags=3`: both.
+* `flags=4`: a 4-bit observation count per table entry. The update shift depends
+  on the count, so a fresh slot moves fast (base shift minus 2, thresholds at 6
+  and 10 observations) and a confident slot moves slowly (base plus 1, then
+  plus 2). This makes `table_shift=1` better than the old `table_shift=3`.
+* `flags=8`: a 12-bit hash tag per table entry. Two contexts that hash to the
+  same index but carry different tags reset the slot instead of silently
+  sharing its probability. The slot is `u32`: probability, 4-bit count, tag.
+* `flags=16`: an indirect bit-history model. A context (palette size, left,
+  below, back, run, y) maps through the same hash/tag table to an 8-bit state
+  (5-bit probability level, 3-bit count); the state indexes a shared per-bit
+  probability map that is trained with the observed bit. Its prediction is an
+  extra mixer input. Both tables reset per chunk like every other table.
+* `flags=32`: a 2x2x2 occupancy input. The eight cells of the block
+  `{x-1,x} x {y-1,y} x {z-1,z}` are hashed by air (local index 0) or solid,
+  ignoring exact block ids. Only already-decoded cells are read; the cell being
+  coded (bit 0) is not available yet and stays 0. Out-of-section cells are 0,
+  except `y == 0`, where the carried cross-section below layer is used when
+  available. The hash goes through a normal probability table and is an extra
+  mixer input.
 
-On the test region the APM variant tied the base model, the class-mixer variant
-was about 2% worse, and the search still selected `flags=0`. They remain in the
-search space so another world can choose them, but the 16-context base model is
-the one that wins on `New World`.
+The default is `flags=60` (counts, tags, indirect and occupancy; no APM or
+class mixer, which both measured worse) and `table_shift=1`. When the count
+switch (`flags=4`) is cleared, raise `table_shift` back to 3: the faster base
+rate only pays together with the count schedule. Fixed-model measurements on
+`New World`, RTX 4070 Ti SUPER, 13.97 MB (v11) baseline:
 
-Measured: **14.04 MB** with a fixed per-chunk model, full-world verification
-0 mismatches. The same model is ported to CUDA (`src/gpu.rs` +
-`gpu/paq_cuda.cu`) for both encode and decode.
+| model | archive | GPU encode |
+|---|---:|---:|
+| v11 `flags=0`, `table_shift=3` | 13,970,929 B | 118.1 s |
+| counts + tags (`flags=12`, `table_shift=1`) | 13,562,080 B | 113.1 s |
+| + indirect (`flags=28`) | 13,560,488 B | 118.1 s |
+| + occupancy (`flags=44`) | 13,553,850 B | 115.3 s |
+| + both (default, `flags=60`) | 13,552,615 B | 120.9 s |
+
+The default fixed model is **13,552,615 B** (2.99% smaller than v11), and the
+CUDA and CPU encoders produce byte-identical archives
+(`6e96df5a…9d2b36`). GPU decode of the fixed archive takes 32.7 s and the Rust
+decoder 67.9 s; both compare with **0 mismatches** over all 7,314 chunks. The
+16-config GPU queue search produces 13.61 MB in 153.1 s of search (288.1 s
+whole pack) and also verifies with 0 mismatches. v11 streams are not decodable
+by v12 (archive version 12).
+
+The same model is ported to CUDA (`src/gpu.rs` + `gpu/paq_cuda.cu`) for both
+encode and decode.
 
 The CUDA configuration search is per unit: every searched chunk is tested with
 N configurations, and the winning configuration is stored for that chunk. The

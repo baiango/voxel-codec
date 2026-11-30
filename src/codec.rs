@@ -41,7 +41,7 @@ use crate::region::{self, Header, OutChunk};
 use crate::vpaq::{Layer, Section, VpaqParams};
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 11;
+const VERSION: u8 = 12;
 const VPAQ: &str = "__data_vpaq";
 
 /// The model configuration implemented by the CUDA byte/box search: the PAQ
