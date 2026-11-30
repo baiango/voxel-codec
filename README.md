@@ -89,6 +89,7 @@ encode, and xz.
 | Linear V1, zstd 6 (default) | 28.03 MB | Apple M4 | — | — | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | Apple M4 | — | — | 2.34x | 1.45x |
 | **default: voxel-aware PAQ, queued GPU config search + xz** | **14.09 MB** | **2× RTX 5070** | **191.6 s** | **19.0 s** | **3.73x** | **2.30x** |
+| voxel-aware PAQ, 500 configs/chunk (search-heavy) | 14.09 MB | 2× RTX 5070 | ~31 min (projected) | 19.0 s | 3.73x | 2.30x |
 | voxel-aware PAQ, fixed model + xz | 14.04 MB | RTX 5070 (1 GPU) | 137.4 s | 23.3 s | 3.75x | 2.31x |
 
 The default is one xz stream over all chunk NBT. It is decoded by the same NBT
@@ -133,10 +134,10 @@ the CUDA search tests them:
 
 On the test region the APM variant tied the base model, the class-mixer variant
 was about 2% worse, and the search still selected `flags=0`. They remain in the
-search space so another world can choose them, but the 15-context base model is
+search space so another world can choose them, but the 16-context base model is
 the one that wins on `New World`.
 
-Measured: **14.15 MB** with a fixed per-chunk model, full-world verification
+Measured: **14.04 MB** with a fixed per-chunk model, full-world verification
 0 mismatches. The same model is ported to CUDA (`src/gpu.rs` +
 `gpu/paq_cuda.cu`) for both encode and decode.
 
@@ -150,7 +151,9 @@ search covers small and large models in the same pass. The model family runs
 out of useful diversity well before 17k configs; 16 already produces only a
 handful of distinct winners. Search models use up to 2^15 tables; the fixed
 baseline keeps up to 2^17 and wins per chunk whenever the tuned stream is not
-smaller, so the search cannot regress.
+smaller. The per-chunk parameter table costs a few tens of KB, so the archive
+can still be slightly larger than the fixed-model archive even when every tuned
+stream is no worse.
 
 ### Global atomic search queue
 
@@ -208,15 +211,14 @@ per-job `atomicAdd` averaged 0.399 us and 0.0735% of aggregate GPU wall time.
 ## Archive format
 
 ```
-VOXC, version 6
-u8  box coder       0 = huffman, 1 = paq
+VOXC, version 10
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz
-paq params          10 x u16 (PAQ only)
-palette             u16-length strings, id 0 is minecraft:air
-huffman tables      8 x 257 code lengths (huffman only)
+vpaq params         count, then per model: table_bits, table_shift,
+                    weight_shift, flags, ctx_mask u16, weight_init u16
 regions             x, z, 1024 timestamps, first chunk, chunk count
-chunks              local index, original compression, raw flag, NBT length, skeleton length
+chunks              local index, original compression, raw flag,
+                    NBT length, skeleton length
 skeleton            raw length, coded length, bytes
 streams             count, lengths, bytes
 ```
@@ -241,20 +243,20 @@ set. The reported `mismatches` must be 0.
 | file | role |
 |---|---|
 | `src/main.rs` | CLI |
-| `src/codec.rs` | archive format, optional voxel transform, pack/unpack/verify |
+| `src/codec.rs` | voxel-PAQ archive format, pack/unpack/verify |
 | `src/nbt.rs` | byte-exact NBT reader/writer and block-state keys |
 | `src/region.rs` | `.mca` container reader/writer |
-| `src/greedy.rs` | 16^3 greedy box decomposition |
+| `src/greedy.rs` | 16^3 constants and greedy box experiment |
 | `src/huff.rs` | canonical Huffman streams |
-| `src/paq.rs` | PAQ-style context-mixing coder |
-| `src/gpu.rs` | optional CUDA PAQ FFI + random configuration search (`--features cuda`) |
-| `gpu/paq_cuda.cu` | CUDA PAQ encoder, search kernel, and C ABI |
+| `src/paq.rs` | range coder, probability tables, PAQ experiments |
+| `src/gpu.rs` | CUDA voxel-PAQ FFI, device filter, multi-GPU queue (`--features cuda`) |
+| `gpu/paq_cuda.cu` | CUDA voxel-PAQ encode/decode/search kernels and C ABI |
 
 ## Limits
 
 * The archive is one stream; unpack loads the NBT skeleton into memory and
   writes every region.
-* PAQ is single-threaded and deliberately slow; it is only used with the box
-  transform.
+* CPU voxel-PAQ encoding is single-threaded per chunk; GPU encode and search
+  use the queue across all usable devices.
 * Only layout-valid Anvil region files are accepted; a truncated chunk or an
   unsupported compression type is an error, not silently dropped.
