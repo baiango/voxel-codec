@@ -442,6 +442,17 @@ mod tests {
     }
 
     #[test]
+    fn search_models_vary_context_count() {
+        let cfgs = search_configs(64, 0x1234_5678);
+        assert_eq!(cfgs.len(), 64);
+        let counts: Vec<u32> = cfgs.iter().map(|p| p.ctx_mask.count_ones()).collect();
+        assert!(counts.iter().all(|&n| (1..=16).contains(&n)));
+        assert!(counts.iter().any(|&n| n != 16));
+        assert!(counts.iter().any(|&n| n <= 8));
+        assert_eq!(cfgs[0].ctx_mask, 0xFFFF);
+    }
+
+    #[test]
     fn section_round_trips() {
         let indices = sample();
         for params in [
