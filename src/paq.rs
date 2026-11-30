@@ -393,7 +393,11 @@ impl PaqModel {
         const ORDER: [usize; FIELDS] = [6, 7, 0, 1, 2, 3, 4, 5];
         let mut cur_block = 0u16;
         for &k in ORDER.iter() {
-            let block_ctx = if k == 6 || k == 7 { self.prev_block } else { cur_block };
+            let block_ctx = if k == 6 || k == 7 {
+                self.prev_block
+            } else {
+                cur_block
+            };
             self.encode_symbol(k, syms[k], block_ctx, enc);
             if k == 6 {
                 cur_block = syms[6] as u16;
@@ -410,7 +414,11 @@ impl PaqModel {
         let mut out = [0u8; FIELDS];
         let mut cur_block = 0u16;
         for &k in ORDER.iter() {
-            let block_ctx = if k == 6 || k == 7 { self.prev_block } else { cur_block };
+            let block_ctx = if k == 6 || k == 7 {
+                self.prev_block
+            } else {
+                cur_block
+            };
             out[k] = self.decode_symbol(k, block_ctx, dec);
             if k == 6 {
                 cur_block = out[6] as u16;
@@ -422,21 +430,16 @@ impl PaqModel {
         out
     }
 
-    fn encode_symbol(
-        &mut self,
-        field: usize,
-        sym: u8,
-        block_ctx: u16,
-        enc: &mut RangeEncoder,
-    ) {
+    fn encode_symbol(&mut self, field: usize, sym: u8, block_ctx: u16, enc: &mut RangeEncoder) {
         self.match_mismatch = false;
         let mut prefix = 1u32;
         for bitpos in 0..8 {
             let bit = (sym >> (7 - bitpos)) & 1;
-            let (p, p_mix, st, apm_idx, apm_w) =
-                self.predict(field, bitpos, prefix, block_ctx);
+            let (p, p_mix, st, apm_idx, apm_w) = self.predict(field, bitpos, prefix, block_ctx);
             enc.encode(bit, 4096 - p);
-            self.update(field, bitpos, prefix, block_ctx, bit, p_mix, st, apm_idx, apm_w);
+            self.update(
+                field, bitpos, prefix, block_ctx, bit, p_mix, st, apm_idx, apm_w,
+            );
             prefix = (prefix << 1) | bit as u32;
         }
         self.push_history(field, sym);
@@ -447,10 +450,11 @@ impl PaqModel {
         let mut prefix = 1u32;
         let mut sym = 0u8;
         for bitpos in 0..8 {
-            let (p, p_mix, st, apm_idx, apm_w) =
-                self.predict(field, bitpos, prefix, block_ctx);
+            let (p, p_mix, st, apm_idx, apm_w) = self.predict(field, bitpos, prefix, block_ctx);
             let bit = dec.decode(4096 - p);
-            self.update(field, bitpos, prefix, block_ctx, bit, p_mix, st, apm_idx, apm_w);
+            self.update(
+                field, bitpos, prefix, block_ctx, bit, p_mix, st, apm_idx, apm_w,
+            );
             sym = (sym << 1) | bit;
             prefix = (prefix << 1) | bit as u32;
         }
@@ -654,11 +658,24 @@ mod tests {
             let x0 = (rng() % 16) as u8;
             let y0 = (rng() % 16) as u8;
             let z0 = (rng() % 16) as u8;
-            boxes.push([x0, 0, y0, 0, z0, 0, (block & 0xff) as u8, (block >> 8) as u8]);
+            boxes.push([
+                x0,
+                0,
+                y0,
+                0,
+                z0,
+                0,
+                (block & 0xff) as u8,
+                (block >> 8) as u8,
+            ]);
         }
         for params in [
             PaqParams::default(),
-            PaqParams { apm: false, table_bits: 15, ..PaqParams::default() },
+            PaqParams {
+                apm: false,
+                table_bits: 15,
+                ..PaqParams::default()
+            },
         ] {
             let mut model = PaqModel::with_params(params);
             let mut enc = RangeEncoder::new();
@@ -676,7 +693,9 @@ mod tests {
 
     #[test]
     fn byte_stream_round_trips() {
-        let data: Vec<u8> = (0..200_000).map(|i| ((i * 37 + i / 11) % 251) as u8).collect();
+        let data: Vec<u8> = (0..200_000)
+            .map(|i| ((i * 37 + i / 11) % 251) as u8)
+            .collect();
         let enc = encode_stream(&data);
         let back = decode_stream(&enc, data.len());
         assert_eq!(back, data);

@@ -1,9 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use voxel_codec::codec::{
-    self, EntropyCoder, Options, PaqScope, SkeletonCoder, Stats, Transform,
-};
+use voxel_codec::codec::{self, EntropyCoder, Options, PaqScope, SkeletonCoder, Stats, Transform};
 #[cfg(feature = "cuda")]
 use voxel_codec::gpu::GpuMode;
 use voxel_codec::region;
@@ -50,6 +48,12 @@ fn coder_name(o: Options) -> String {
 
 fn report(stats: &Stats, opts: Options) {
     println!("coder             {}", coder_name(opts));
+    if let (EntropyCoder::Vpaq, Some(p)) = (opts.coder, stats.vpaq_params) {
+        println!(
+            "vpaq model        table=2^{} ctx=0b{:06b} table_shift={} weight_shift={} init={}",
+            p.table_bits, p.ctx_mask, p.table_shift, p.weight_shift, p.weight_init
+        );
+    }
     println!("regions           {}", stats.regions);
     println!("chunks            {}", stats.chunks);
     println!("NBT decompressed  {}", human(stats.nbt_bytes));
@@ -73,12 +77,16 @@ fn report(stats: &Stats, opts: Options) {
     if stats.chunks > 0 {
         println!("skeleton (NBT)    {}", human(stats.skeleton_bytes));
         println!("skeleton (coded)  {}", human(stats.skeleton_zlib_bytes));
-        println!(
-            "boxes             {} ({:.2} B/box)",
-            stats.boxes,
-            stats.box_stream_bytes as f64 / stats.boxes.max(1) as f64
-        );
-        println!("box stream        {}", human(stats.box_stream_bytes));
+        if opts.coder == EntropyCoder::Vpaq {
+            println!("voxel stream      {}", human(stats.box_stream_bytes));
+        } else {
+            println!(
+                "boxes             {} ({:.2} B/box)",
+                stats.boxes,
+                stats.box_stream_bytes as f64 / stats.boxes.max(1) as f64
+            );
+            println!("box stream        {}", human(stats.box_stream_bytes));
+        }
         if stats.table_bytes > 0 {
             println!("Huffman tables    {}", human(stats.table_bytes));
         }
@@ -114,10 +122,37 @@ fn usage() {
          \x20 --paq-scope chunk|region   PAQ model reset per chunk or per region\n\
          \x20                            (default chunk)\n\
          \x20 --skeleton zlib|xz|paq    codec for non-voxel NBT (default xz)\n\
-         \x20 --transform none|boxes|rle*|idx*  section transform (default none)\n\
-         \x20 --gpu-lib <libpaq_cuda.so>  encode per-chunk PAQ streams on CUDA\n\
-         \x20 --gpus <n>                devices to use for --gpu-lib (default 1)"
+         \x20 --transform none|boxes|rle*|idx*  section transform (ignored by vpaq)\n\
+         \x20 --gpu-lib <libpaq_cuda.so>  use CUDA for voxel-PAQ encode/decode/search\n\
+         \x20 --gpus <n>                devices to use for --gpu-lib (default 1)\n\
+         \x20 --vpaq-search <n>         configs per chunk (default 64, 0 off)\n\
+         \x20 --vpaq-search-units <n>   chunks to test (default 256)\n\
+         \x20 --vpaq-params <k=v,...>   set table_bits,ctx_mask,table_shift,weight_shift,weight_init"
     );
+}
+
+fn parse_vpaq_params(
+    v: &str,
+    mut p: voxel_codec::vpaq::VpaqParams,
+) -> Result<voxel_codec::vpaq::VpaqParams, String> {
+    for item in v.split(',') {
+        let (k, val) = item
+            .split_once('=')
+            .ok_or_else(|| format!("bad vpaq param {item}"))?;
+        let n: i64 = val.parse().map_err(|_| format!("bad value for {k}"))?;
+        match k {
+            "table_bits" => p.table_bits = n as u8,
+            "ctx_mask" => p.ctx_mask = n as u8,
+            "table_shift" => p.table_shift = n as u8,
+            "weight_shift" => p.weight_shift = n as u8,
+            "weight_init" => p.weight_init = n as i32,
+            _ => return Err(format!("unknown vpaq param {k}")),
+        }
+    }
+    if !p.validate() {
+        return Err("invalid voxel-PAQ parameters".into());
+    }
+    Ok(p)
 }
 
 fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
@@ -147,7 +182,9 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
             }
             "--transform" => {
                 i += 1;
-                let v = args.get(i).ok_or("--transform needs none|boxes|rle1|rle2")?;
+                let v = args
+                    .get(i)
+                    .ok_or("--transform needs none|boxes|rle1|rle2")?;
                 opts.transform = match v.as_str() {
                     "none" => Transform::None,
                     "boxes" => Transform::Boxes,
@@ -162,6 +199,22 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
                     "idxdz" => Transform::IdxDZ,
                     _ => return Err(format!("unknown transform {v}")),
                 };
+            }
+            "--vpaq-search" => {
+                i += 1;
+                let v = args.get(i).ok_or("--vpaq-search needs a number")?;
+                opts.vpaq_search = v.parse().map_err(|_| "bad --vpaq-search")?;
+            }
+            "--vpaq-search-chunks" | "--vpaq-search-units" => {
+                i += 1;
+                let v = args.get(i).ok_or("--vpaq-search-units needs a number")?;
+                opts.vpaq_search_chunks = v.parse().map_err(|_| "bad --vpaq-search-units")?;
+            }
+            "--vpaq-params" => {
+                i += 1;
+                let v = args.get(i).ok_or("--vpaq-params needs k=v,...")?;
+                opts.vpaq_params = parse_vpaq_params(v, opts.vpaq_params)?;
+                opts.vpaq_search = 0;
             }
             "--gpu-lib" => {
                 i += 1;
@@ -255,6 +308,12 @@ fn main() -> ExitCode {
             let input = PathBuf::from(&pos[0]);
             codec::verify(&input, opts).map(|r| {
                 println!("coder             {}", coder_name(opts));
+                if let (EntropyCoder::Vpaq, Some(p)) = (opts.coder, r.vpaq_params) {
+                    println!(
+                        "vpaq model        table=2^{} ctx=0b{:06b} table_shift={} weight_shift={} init={}",
+                        p.table_bits, p.ctx_mask, p.table_shift, p.weight_shift, p.weight_init
+                    );
+                }
                 println!("files             {}", r.files);
                 println!("chunks            {}", r.chunks);
                 println!("NBT bytes         {}", human(r.nbt_bytes));
@@ -352,9 +411,12 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
         let a = args[i].as_str();
         let mut value = |name: &str| -> std::io::Result<String> {
             i += 1;
-            args.get(i)
-                .cloned()
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{name} needs a value")))
+            args.get(i).cloned().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{name} needs a value"),
+                )
+            })
         };
         match a {
             "--lib" => lib = Some(PathBuf::from(value("--lib")?)),
@@ -385,7 +447,10 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
         i += 1;
     }
     let data_path = data.ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "gpu-search needs a boxes.bin path")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "gpu-search needs a boxes.bin path",
+        )
     })?;
     let lib = lib
         .or_else(|| std::env::var("VOXC_PAQ_LIB").ok().map(PathBuf::from))
@@ -446,7 +511,11 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
         n_configs,
         gpus,
         items,
-        if gpu_mode == GpuMode::Bytes { "byte" } else { "box" },
+        if gpu_mode == GpuMode::Bytes {
+            "byte"
+        } else {
+            "box"
+        },
         offsets.as_ref().map(|o| o.len() - 1).unwrap_or(0)
     );
     let rows = if let Some(off) = offsets {
@@ -454,20 +523,9 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
             &lib, &bytes, &off, n_configs, seed, gpus, gpu_mode,
         )?
     } else {
-        voxel_codec::gpu::random_search(
-            &lib,
-            &bytes,
-            n_configs,
-            seed,
-            chunk_boxes,
-            gpus,
-            gpu_mode,
-        )?
+        voxel_codec::gpu::random_search(&lib, &bytes, n_configs, seed, chunk_boxes, gpus, gpu_mode)?
     };
-    println!(
-        "{:>4} {:>12} {:>10}  params",
-        "id", "bytes", "bits/item"
-    );
+    println!("{:>4} {:>12} {:>10}  params", "id", "bytes", "bits/item");
     for r in rows.iter().take(10) {
         println!(
             "{:4} {:12} {:10.4}  tb={} ord={} cross={} blk={} lr={} rate={} w={}",
@@ -484,9 +542,8 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
         );
     }
     if let Some(path) = out {
-        let mut s = String::from(
-            "# id bytes bits_per_item table_bits orders cross block lr rate weight\n",
-        );
+        let mut s =
+            String::from("# id bytes bits_per_item table_bits orders cross block lr rate weight\n");
         for r in &rows {
             s.push_str(&format!(
                 "{} {} {:.6} {} {} {} {} {} {} {}\n",

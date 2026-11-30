@@ -8,8 +8,9 @@ region file byte-for-byte at the uncompressed-NBT level.
 with contexts taken from the actual 3-D neighbours (left, below, back), so
 stone next to stone is predicted as stone instead of being rediscovered from a
 byte history. The default scope is one model per Minecraft chunk; the remaining
-NBT skeleton is xz -9e. On `New World` that is **14.52 MB** against 32.49 MB of
-Minecraft zlib payloads and 52.59 MB of `.mca` files.
+NBT skeleton is xz -9e. With the GPU per-chunk config search on `New World`
+that is **14.41 MB** against 32.49 MB of Minecraft zlib payloads and 52.59 MB
+of `.mca` files.
 
 Other modes remain available:
 * `--coder huffman` / `paq` with `--transform boxes`: box stream coders.
@@ -30,7 +31,7 @@ offsets operate per Minecraft chunk or per region.
 ## Usage
 
 ```sh
-# Whole world -> one archive (default: idxy index unpacking + xz)
+# Whole world -> one archive (default: voxel-aware PAQ)
 cargo run --release -- pack \
   "worlds/New World/dimensions/minecraft/overworld/region" \
   "New World.voxc"
@@ -49,10 +50,14 @@ cargo run --release -- pack <region-dir> <out.voxc> --transform rle2
 cargo run --release -- pack <region-dir> <out.voxc> \
   --transform boxes --coder paq --paq-scope region
 
-# GPU-encoded boxes (CUDA produces the per-chunk PAQ bitstreams)
+# GPU voxel-PAQ: encode/decode, plus a configuration search
 cargo run --release --features cuda -- pack <region-dir> out.voxc \
-  --transform boxes --coder paq --paq-scope chunk \
-  --gpu-lib /path/to/libpaq_cuda.so --gpus 1
+  --coder vpaq --gpu-lib /path/to/libpaq_cuda.so
+
+# Search 32 configs per sampled chunk instead of the default 2x GPU cores
+cargo run --release --features cuda -- pack <region-dir> out.voxc \
+  --coder vpaq --gpu-lib /path/to/libpaq_cuda.so \
+  --vpaq-search 32 --vpaq-search-units 256
 
 # Dump transformed NBT with Minecraft-chunk offsets, then search PAQ
 voxel-codec dump-nbt <region-dir> world.nbt --transform idxy
@@ -69,12 +74,14 @@ Options:
 
 | option | values | meaning |
 |---|---|---|
-| `--transform` | `idxy` (default), `none`, `idx`, `idxz`, `idxd`, `idxdz`, `rle1`, `rle2`, `rle2y`, `rle2z`, `boxes` | section transform |
+| `--transform` | `idxy`, `none`, `idx`, `idxz`, `idxd`, `idxdz`, `rle1`, `rle2`, `rle2y`, `rle2z`, `boxes` | section transform for non-vpaq coders (ignored by `vpaq`) |
 | `--coder` | `vpaq` (default), `huffman`, `paq` | voxel-aware PAQ, or box-stream Huffman/PAQ |
 | `--paq-scope` | `chunk` (default), `region` | reset the PAQ model per chunk or per region |
 | `--skeleton` | `xz` (default), `zlib`, `paq` | coder for the NBT stream |
-| `--gpu-lib` | path to `libpaq_cuda.so` | encode per-chunk PAQ streams on CUDA (box or voxel coder); needs `--features cuda` |
+| `--gpu-lib` | path to `libpaq_cuda.so` | CUDA voxel-PAQ encode/decode and config search; needs `--features cuda` |
 | `--gpus` | `1` (default), `2`, ... | devices used by `--gpu-lib` |
+| `--vpaq-search` | `0` disables; default 2x GPU cores | configurations tested per sampled chunk |
+| `--vpaq-search-units` | default 256 | chunks used for the configuration search |
 
 `pack` also accepts a single `.mca`; it just produces a one-region archive.
 `stat <dir>` prints the uncompressed/on-disk baseline without packing.
@@ -91,9 +98,9 @@ Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
 | zstd -19 on tar of `.mca` files | 35.26 MB | 1.49x | 0.92x |
 | Linear V1, zstd 6 (default) | 28.03 MB | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | 2.34x | 1.45x |
-| **default: voxel-aware PAQ (chunk) + xz** | **14.52 MB** | **3.62x** | **2.24x** |
+| **default: voxel-aware PAQ, GPU config search + xz** | **14.41 MB** | **3.65x** | **2.25x** |
+| voxel-aware PAQ, fixed model + xz | 14.52 MB | 3.62x | 2.24x |
 | voxel-aware PAQ (region) + xz | 15.06 MB | 3.49x | 2.16x |
-| voxel-aware PAQ via CUDA + xz | 14.52 MB | 3.62x | 2.24x |
 | idxy index unpacking + xz | 17.50 MB | 3.01x | 1.86x |
 | idx index unpacking + xz | 17.74 MB | 2.96x | 1.83x |
 | xz -9e over complete NBT (no transform) | 19.28 MB | 2.73x | 1.68x |
@@ -155,16 +162,29 @@ section's local palette indices directly and gives the mixer real 3-D contexts:
 * current run length in the row.
 
 A binary range coder codes each index; the mixer adapts per bit position. The
-model persists for a whole region (Minecraft chunks within it), so it does not
-pay a per-chunk warm-up. Sections with palettes above 256 entries stay raw.
+default is one model per Minecraft chunk. Sections with palettes above 256
+entries stay raw.
 
-Measured: **14.52 MB** with per-Minecraft-chunk models, full-world verification
+Measured: **14.52 MB** with a fixed per-chunk model, full-world verification
 0 mismatches. The per-region variant is 15.06 MB. The same model is ported to
-CUDA (`src/gpu.rs` + `gpu/paq_cuda.cu`): GPU output is byte-identical (14.52 MB,
-0 mismatches), but on the RTX 3080 the encode took 108.5 s versus 96.2 s on the
-M4 CPU, because each chunk needs its own 1.5 MB model table and the job is
-memory-bound. GPU decoding is not implemented; the CPU decoder reads the GPU
-streams directly.
+CUDA (`src/gpu.rs` + `gpu/paq_cuda.cu`) for both encode and decode.
+
+The CUDA configuration search is per unit: every searched chunk is tested with
+N configurations, and the winning configuration is stored for that chunk. The
+parallel job is a (configuration, chunk) pair, so one config on ten chunks and
+ten configs on one chunk are both ten jobs. The grid is sized to the device and
+grid-strides over every pair, which keeps the GPU loaded until the last wave.
+The default is 64 configs x 256 chunks. The model family runs out of useful
+diversity well before 17k configs; 64 already produces only a handful of
+distinct winners. Search tables go up to 2^17 so the search can rediscover the
+baseline table size, and the encoder keeps the baseline stream whenever the
+tuned stream is not smaller, so the search cannot regress.
+
+Measured with the search: **14.41 MB**, 0 mismatches. Full-world encode was
+125.6 s (search plus tuned and baseline encodes plus xz); GPU decode was 14.1 s.
+`--vpaq-search-units` selects how many chunks are searched; `--vpaq-search`
+selects how many configurations each of those chunks sees. Reducing either
+reduces total (config, chunk) jobs.
 
 ### Index-unpacking path
 

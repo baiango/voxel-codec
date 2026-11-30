@@ -78,8 +78,7 @@ pub fn read_region(path: &Path) -> std::io::Result<RawRegion> {
         });
     }
     for i in 0..CHUNKS_PER_REGION {
-        header.locations[i] =
-            u32::from_be_bytes(buf[4 * i..4 * i + 4].try_into().unwrap());
+        header.locations[i] = u32::from_be_bytes(buf[4 * i..4 * i + 4].try_into().unwrap());
         header.timestamps[i] =
             u32::from_be_bytes(buf[SECTOR + 4 * i..SECTOR + 4 * i + 4].try_into().unwrap());
     }

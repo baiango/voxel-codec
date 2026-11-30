@@ -105,6 +105,8 @@ fn whole_archive_round_trips_a_synthetic_region() {
         (EntropyCoder::Huffman, PaqScope::Chunk),
         (EntropyCoder::Paq, PaqScope::Chunk),
         (EntropyCoder::Paq, PaqScope::Region),
+        (EntropyCoder::Vpaq, PaqScope::Chunk),
+        (EntropyCoder::Vpaq, PaqScope::Region),
     ] {
         let archive = dir.join("world.voxc");
         let out = tmp("out");
@@ -114,6 +116,7 @@ fn whole_archive_round_trips_a_synthetic_region() {
             skeleton: SkeletonCoder::Xz,
             transform: Transform::Boxes,
             gpu: false,
+            ..Options::default()
         };
         codec::pack(&mca, &archive, opts).unwrap();
         codec::unpack(&archive, &out).unwrap();
@@ -123,7 +126,12 @@ fn whole_archive_round_trips_a_synthetic_region() {
         assert_eq!(back.chunks[0].nbt, nbt);
     }
 
-    for transform in [Transform::Rle1, Transform::Rle2, Transform::IdxY, Transform::Idx] {
+    for transform in [
+        Transform::Rle1,
+        Transform::Rle2,
+        Transform::IdxY,
+        Transform::Idx,
+    ] {
         let archive = dir.join("world-rle.voxc");
         let out = tmp("out-rle");
         let opts = Options {
@@ -132,6 +140,7 @@ fn whole_archive_round_trips_a_synthetic_region() {
             skeleton: SkeletonCoder::Xz,
             transform,
             gpu: false,
+            ..Options::default()
         };
         codec::pack(&mca, &archive, opts).unwrap();
         codec::unpack(&archive, &out).unwrap();
@@ -148,6 +157,31 @@ fn whole_archive_round_trips_a_synthetic_region() {
         skeleton: SkeletonCoder::Xz,
         transform: Transform::None,
         gpu: false,
+        ..Options::default()
+    };
+    codec::pack(&mca, &archive, opts).unwrap();
+    codec::unpack(&archive, &out).unwrap();
+    let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+    assert_eq!(back.chunks[0].nbt, nbt);
+
+    // Non-default voxel model parameters are stored in the archive.
+    let archive = dir.join("world-vpaq-params.voxc");
+    let out = tmp("out-vpaq-params");
+    let opts = Options {
+        coder: EntropyCoder::Vpaq,
+        paq_scope: PaqScope::Chunk,
+        skeleton: SkeletonCoder::Xz,
+        transform: Transform::Vpaq,
+        gpu: false,
+        vpaq_params: voxel_codec::vpaq::VpaqParams {
+            table_bits: 15,
+            ctx_mask: 0b0011_0111,
+            table_shift: 5,
+            weight_shift: 11,
+            weight_init: 4096,
+        },
+        vpaq_search: 0,
+        vpaq_search_chunks: 0,
     };
     codec::pack(&mca, &archive, opts).unwrap();
     codec::unpack(&archive, &out).unwrap();

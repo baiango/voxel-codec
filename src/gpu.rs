@@ -94,14 +94,16 @@ pub fn encode_chunks(
     params: PaqParams,
     mode: GpuMode,
 ) -> io::Result<Vec<Vec<u8>>> {
-    let (lens, out, out_offsets) =
-        encode_raw(lib_path, data, box_offsets, device, params, mode)?;
+    let (lens, out, out_offsets) = encode_raw(lib_path, data, box_offsets, device, params, mode)?;
     let mut streams = Vec::with_capacity(lens.len());
     for (i, &len) in lens.iter().enumerate() {
         let a = out_offsets[i] as usize;
         let b = a + len as usize;
         if b > out.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "CUDA returned a bad length"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CUDA returned a bad length",
+            ));
         }
         streams.push(out[a..b].to_vec());
     }
@@ -117,8 +119,7 @@ pub fn encode_chunk_lens(
     params: PaqParams,
     mode: GpuMode,
 ) -> io::Result<Vec<u64>> {
-    let (lens, _out, _offsets) =
-        encode_raw(lib_path, data, box_offsets, device, params, mode)?;
+    let (lens, _out, _offsets) = encode_raw(lib_path, data, box_offsets, device, params, mode)?;
     Ok(lens)
 }
 
@@ -161,13 +162,12 @@ fn encode_raw(
             format!("cannot load {}: {e}", lib_path.display()),
         )
     })?;
-    let func: Symbol<EncodeFn> =
-        unsafe { lib.get(b"paq_encode_chunks_cuda\0") }.map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("paq_encode_chunks_cuda missing: {e}"),
-            )
-        })?;
+    let func: Symbol<EncodeFn> = unsafe { lib.get(b"paq_encode_chunks_cuda\0") }.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("paq_encode_chunks_cuda missing: {e}"),
+        )
+    })?;
     let mut err = [0i8; 512];
     let rc = unsafe {
         func(
@@ -223,9 +223,10 @@ pub fn encode_chunks_multi(
                 continue;
             }
             let offs = &box_offsets[start..=end];
-            handles.push((start, scope.spawn(move || {
-                encode_chunks(lib_path, data, offs, g as i32, params, mode)
-            })));
+            handles.push((
+                start,
+                scope.spawn(move || encode_chunks(lib_path, data, offs, g as i32, params, mode)),
+            ));
         }
         for (start, h) in handles {
             match h.join().expect("GPU encode thread panicked") {
@@ -244,13 +245,94 @@ pub fn encode_chunks_multi(
     Ok(parts.into_iter().map(|x| x.unwrap()).collect())
 }
 
-type VpaqFn = unsafe extern "C" fn(
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VpaqParamsC {
+    table_bits: i32,
+    ctx_mask: i32,
+    table_shift: i32,
+    weight_shift: i32,
+    weight_init: i32,
+}
+
+impl From<crate::vpaq::VpaqParams> for VpaqParamsC {
+    fn from(p: crate::vpaq::VpaqParams) -> Self {
+        VpaqParamsC {
+            table_bits: p.table_bits as i32,
+            ctx_mask: p.ctx_mask as i32,
+            table_shift: p.table_shift as i32,
+            weight_shift: p.weight_shift as i32,
+            weight_init: p.weight_init,
+        }
+    }
+}
+
+fn vpaq_lib(lib_path: &Path) -> io::Result<Library> {
+    unsafe { Library::new(lib_path) }.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("cannot load {}: {e}", lib_path.display()),
+        )
+    })
+}
+
+fn vpaq_check(indices: &[u8], palettes: &[u16], chunk_sections: &[u32]) -> io::Result<()> {
+    if indices.len() % 4096 != 0 || palettes.len() != indices.len() / 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "bad section arrays",
+        ));
+    }
+    if chunk_sections.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no chunk offsets",
+        ));
+    }
+    if *chunk_sections.last().unwrap() as usize != palettes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "chunk offsets do not cover the sections",
+        ));
+    }
+    Ok(())
+}
+
+type SmCountFn = unsafe extern "C" fn(i32, *mut i32, *mut c_char, i32) -> i32;
+
+/// Number of SMs on the device. The search launches one block per SM.
+pub fn vpaq_device_sms(lib_path: &Path, device: i32) -> io::Result<usize> {
+    let lib = vpaq_lib(lib_path)?;
+    let func: Symbol<SmCountFn> = unsafe { lib.get(b"vpaq_device_sms_cuda\0") }.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("vpaq_device_sms_cuda missing: {e}"),
+        )
+    })?;
+    let mut sms = 0i32;
+    let mut err = [0i8; 512];
+    let rc = unsafe {
+        func(
+            device,
+            &mut sms,
+            err.as_mut_ptr() as *mut c_char,
+            err.len() as i32,
+        )
+    };
+    if rc != 0 {
+        return Err(vpaq_err(&err, rc));
+    }
+    Ok(sms.max(1) as usize)
+}
+
+type VpaqEncodeFn = unsafe extern "C" fn(
     *const u8,
     u64,
     *const u16,
     *const u32,
     i32,
     i32,
+    *const VpaqParamsC,
     *mut u8,
     *const u64,
     u64,
@@ -258,6 +340,45 @@ type VpaqFn = unsafe extern "C" fn(
     *mut c_char,
     i32,
 ) -> i32;
+
+type VpaqSearchFn = unsafe extern "C" fn(
+    *const u8,
+    u64,
+    *const u16,
+    *const u32,
+    i32,
+    *const VpaqParamsC,
+    i32,
+    i32,
+    *mut u64,
+    *mut c_char,
+    i32,
+) -> i32;
+
+type VpaqDecodeFn = unsafe extern "C" fn(
+    *const u8,
+    *const u64,
+    *const u64,
+    u64,
+    *const u16,
+    *const u32,
+    i32,
+    i32,
+    *const VpaqParamsC,
+    *mut u8,
+    *mut c_char,
+    i32,
+) -> i32;
+
+fn vpaq_err(err: &[i8], rc: i32) -> io::Error {
+    let msg = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    io::Error::new(
+        io::ErrorKind::Other,
+        format!("CUDA VPAQ failed ({rc}): {msg}"),
+    )
+}
 
 /// GPU voxel-PAQ: one thread per Minecraft chunk, model reset per chunk.
 /// `indices` is 4096 bytes per section; `palettes` one length per section;
@@ -267,15 +388,29 @@ pub fn vpaq_encode_chunks(
     indices: &[u8],
     palettes: &[u16],
     chunk_sections: &[u32],
+    params: &[crate::vpaq::VpaqParams],
     device: i32,
 ) -> io::Result<Vec<Vec<u8>>> {
-    if indices.len() % 4096 != 0 || palettes.len() != indices.len() / 4096 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad section arrays"));
-    }
+    vpaq_check(indices, palettes, chunk_sections)?;
     if chunk_sections.len() < 2 {
         return Ok(Vec::new());
     }
     let n_chunks = chunk_sections.len() - 1;
+    if params.len() != n_chunks {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "params per unit mismatch",
+        ));
+    }
+    for p in params {
+        if !p.validate() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid voxel-PAQ params",
+            ));
+        }
+    }
+    let params_c: Vec<VpaqParamsC> = params.iter().copied().map(Into::into).collect();
     let mut out_offsets = Vec::with_capacity(n_chunks);
     let mut total = 0u64;
     for i in 0..n_chunks {
@@ -287,12 +422,14 @@ pub fn vpaq_encode_chunks(
     }
     let mut out = vec![0u8; total as usize];
     let mut lens = vec![0u64; n_chunks];
-    let lib = unsafe { Library::new(lib_path) }.map_err(|e| {
-        io::Error::new(io::ErrorKind::NotFound, format!("cannot load {}: {e}", lib_path.display()))
-    })?;
-    let func: Symbol<VpaqFn> = unsafe { lib.get(b"vpaq_encode_chunks_cuda\0") }.map_err(|e| {
-        io::Error::new(io::ErrorKind::InvalidData, format!("vpaq_encode_chunks_cuda missing: {e}"))
-    })?;
+    let lib = vpaq_lib(lib_path)?;
+    let func: Symbol<VpaqEncodeFn> =
+        unsafe { lib.get(b"vpaq_encode_chunks_cuda\0") }.map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("vpaq_encode_chunks_cuda missing: {e}"),
+            )
+        })?;
     let mut err = [0i8; 512];
     let rc = unsafe {
         func(
@@ -302,6 +439,7 @@ pub fn vpaq_encode_chunks(
             chunk_sections.as_ptr(),
             n_chunks as i32,
             device,
+            params_c.as_ptr(),
             out.as_mut_ptr(),
             out_offsets.as_ptr(),
             total,
@@ -311,19 +449,229 @@ pub fn vpaq_encode_chunks(
         )
     };
     if rc != 0 {
-        let msg = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
-        return Err(io::Error::new(io::ErrorKind::Other, format!("CUDA VPAQ failed ({rc}): {msg}")));
+        return Err(vpaq_err(&err, rc));
     }
     let mut streams = Vec::with_capacity(n_chunks);
     for (i, &len) in lens.iter().enumerate() {
         let a = out_offsets[i] as usize;
         let b = a + len as usize;
         if b > out.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "CUDA VPAQ returned a bad length"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CUDA VPAQ returned a bad length",
+            ));
         }
         streams.push(out[a..b].to_vec());
     }
     Ok(streams)
+}
+
+/// Result of spreading one configuration per GPU core. Every config is tested
+/// on every sampled unit (chunk or region), so each unit sees N configs.
+pub struct VpaqSearch {
+    pub units: usize,
+    /// Sampled unit ids in the original ordering.
+    pub ids: Vec<usize>,
+    /// Best config for each sampled unit.
+    pub best: Vec<crate::vpaq::VpaqParams>,
+    /// Best config across all sampled units, used as a fallback.
+    pub global: crate::vpaq::VpaqParams,
+    /// Coded bytes for the global best over the sample.
+    pub global_bytes: u64,
+}
+
+/// Run `configs` on every sampled unit. Each config is one CUDA core.
+pub fn vpaq_search(
+    lib_path: &Path,
+    indices: &[u8],
+    palettes: &[u16],
+    unit_sections: &[u32],
+    configs: &[crate::vpaq::VpaqParams],
+    max_units: usize,
+    device: i32,
+) -> io::Result<VpaqSearch> {
+    vpaq_check(indices, palettes, unit_sections)?;
+    for c in configs {
+        if !c.validate() || c.table_bits > 17 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "search configs need valid voxel-PAQ params with table_bits <= 17",
+            ));
+        }
+    }
+    let n_units = unit_sections.len() - 1;
+    if n_units == 0 || configs.is_empty() {
+        let p = configs.first().copied().unwrap_or_default();
+        return Ok(VpaqSearch {
+            units: 0,
+            ids: Vec::new(),
+            best: Vec::new(),
+            global: p,
+            global_bytes: 0,
+        });
+    }
+    let units = if max_units == 0 {
+        n_units
+    } else {
+        max_units.min(n_units)
+    };
+    let ids: Vec<usize> = (0..units).map(|i| i * n_units / units).collect();
+    let mut sample_indices = Vec::new();
+    let mut sample_palettes = Vec::new();
+    let mut sample_sec = vec![0u32];
+    for &unit in &ids {
+        let a = unit_sections[unit] as usize;
+        let b = unit_sections[unit + 1] as usize;
+        sample_indices.extend_from_slice(&indices[a * 4096..b * 4096]);
+        sample_palettes.extend_from_slice(&palettes[a..b]);
+        sample_sec.push(sample_palettes.len() as u32);
+    }
+    let cfgs: Vec<VpaqParamsC> = configs.iter().copied().map(Into::into).collect();
+    let mut sizes = vec![0u64; cfgs.len() * units];
+    let lib = vpaq_lib(lib_path)?;
+    let func: Symbol<VpaqSearchFn> =
+        unsafe { lib.get(b"vpaq_search_chunks_cuda\0") }.map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("vpaq_search_chunks_cuda missing: {e}"),
+            )
+        })?;
+    let mut err = [0i8; 512];
+    let rc = unsafe {
+        func(
+            sample_indices.as_ptr(),
+            sample_indices.len() as u64,
+            sample_palettes.as_ptr(),
+            sample_sec.as_ptr(),
+            units as i32,
+            cfgs.as_ptr(),
+            cfgs.len() as i32,
+            device,
+            sizes.as_mut_ptr(),
+            err.as_mut_ptr() as *mut c_char,
+            err.len() as i32,
+        )
+    };
+    if rc != 0 {
+        return Err(vpaq_err(&err, rc));
+    }
+    let mut best = Vec::with_capacity(units);
+    let mut global_totals = vec![0u64; configs.len()];
+    for u in 0..units {
+        let row = &sizes[u * configs.len()..(u + 1) * configs.len()];
+        let mut bi = 0usize;
+        for i in 1..row.len() {
+            if row[i] < row[bi] {
+                bi = i;
+            }
+        }
+        for (i, &v) in row.iter().enumerate() {
+            global_totals[i] += v;
+        }
+        best.push(configs[bi]);
+    }
+    let mut gi = 0usize;
+    for i in 1..global_totals.len() {
+        if global_totals[i] < global_totals[gi] {
+            gi = i;
+        }
+    }
+    Ok(VpaqSearch {
+        units,
+        ids,
+        best,
+        global: configs[gi],
+        global_bytes: global_totals[gi],
+    })
+}
+
+/// Decode every per-chunk voxel-PAQ stream on the GPU. Returns one 4096-byte
+/// section buffer per section, in chunk order.
+pub fn vpaq_decode_chunks(
+    lib_path: &Path,
+    streams: &[&[u8]],
+    palettes: &[u16],
+    chunk_sections: &[u32],
+    params: &[crate::vpaq::VpaqParams],
+    device: i32,
+) -> io::Result<Vec<u8>> {
+    if chunk_sections.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no chunk offsets",
+        ));
+    }
+    let n_chunks = chunk_sections.len() - 1;
+    if streams.len() != n_chunks {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "stream count does not match chunk count",
+        ));
+    }
+    if params.len() != n_chunks {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "params per unit mismatch",
+        ));
+    }
+    for p in params {
+        if !p.validate() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid voxel-PAQ params",
+            ));
+        }
+    }
+    let params_c: Vec<VpaqParamsC> = params.iter().copied().map(Into::into).collect();
+    let n_sections = *chunk_sections.last().unwrap() as usize;
+    if palettes.len() != n_sections {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "palette count does not match section count",
+        ));
+    }
+    let mut offs = Vec::with_capacity(n_chunks);
+    let mut lens = Vec::with_capacity(n_chunks);
+    let mut total = 0u64;
+    for s in streams {
+        offs.push(total);
+        lens.push(s.len() as u64);
+        total += s.len() as u64;
+    }
+    let mut packed = Vec::with_capacity(total as usize);
+    for s in streams {
+        packed.extend_from_slice(s);
+    }
+    let mut out = vec![0u8; n_sections * 4096];
+    let lib = vpaq_lib(lib_path)?;
+    let func: Symbol<VpaqDecodeFn> =
+        unsafe { lib.get(b"vpaq_decode_chunks_cuda\0") }.map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("vpaq_decode_chunks_cuda missing: {e}"),
+            )
+        })?;
+    let mut err = [0i8; 512];
+    let rc = unsafe {
+        func(
+            packed.as_ptr(),
+            offs.as_ptr(),
+            lens.as_ptr(),
+            total,
+            palettes.as_ptr(),
+            chunk_sections.as_ptr(),
+            n_chunks as i32,
+            device,
+            params_c.as_ptr(),
+            out.as_mut_ptr(),
+            err.as_mut_ptr() as *mut c_char,
+            err.len() as i32,
+        )
+    };
+    if rc != 0 {
+        return Err(vpaq_err(&err, rc));
+    }
+    Ok(out)
 }
 
 /// Deterministic xorshift for configuration sampling; no external RNG.
@@ -458,7 +806,10 @@ pub fn search(
     mode: GpuMode,
 ) -> io::Result<Vec<SearchRow>> {
     if chunk_boxes == 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "chunk-boxes must be > 0"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "chunk-boxes must be > 0",
+        ));
     }
     let n_chunks = ((total_boxes + chunk_boxes - 1) / chunk_boxes) as usize;
     if n_chunks == 0 {
@@ -498,7 +849,15 @@ pub fn random_search(
             c.apm = false;
         }
     }
-    search(lib_path, data, total_boxes, configs, chunk_boxes, gpus, mode)
+    search(
+        lib_path,
+        data,
+        total_boxes,
+        configs,
+        chunk_boxes,
+        gpus,
+        mode,
+    )
 }
 
 /// Generate configs and search over an explicit offset list.

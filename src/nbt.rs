@@ -37,7 +37,10 @@ pub enum Tag {
     /// Strict UTF-8. Chunk NBT is ASCII in practice; a document that is not
     /// valid UTF-8 falls back to being stored raw by the codec.
     Str(String),
-    List { elem_type: u8, items: Vec<Tag> },
+    List {
+        elem_type: u8,
+        items: Vec<Tag>,
+    },
     Compound(Vec<(String, Tag)>),
     IntArray(Vec<i32>),
     LongArray(Vec<i64>),
@@ -184,8 +187,7 @@ impl<'a> Reader<'a> {
             return Err(NbtError("negative string length".into()));
         }
         let bytes = self.take(n as usize)?;
-        String::from_utf8(bytes.to_vec())
-            .map_err(|_| NbtError("string is not valid UTF-8".into()))
+        String::from_utf8(bytes.to_vec()).map_err(|_| NbtError("string is not valid UTF-8".into()))
     }
 
     fn payload(&mut self, ty: u8, depth: u32) -> Result<Tag> {

@@ -6,43 +6,99 @@
 //! are all stone, the model gets a direct signal that the current voxel is
 //! stone, without having to learn it from a byte history that is interrupted
 //! by NBT headers and palettes.
+//!
+//! The model is parameterised because the CUDA search tries many mixes of
+//! table size, learning rates and context sets, then stores the winner in the
+//! archive. The decoder only needs that parameter block.
 
 use crate::greedy::{idx, SEC, VOL};
 use crate::paq::{squash, stretch, RangeEncoder};
 
-const NIN: usize = 7; // six contexts + bias
-const TBITS: usize = 17;
-const TSIZE: usize = 1 << TBITS;
-const TMASK: u64 = (TSIZE - 1) as u64;
+pub const NIN: usize = 7; // six contexts + bias
+pub const MAX_TBITS: u8 = 18;
+const CTX_BITS: u8 = 0b0011_1111;
+
+/// Everything the decoder needs to reproduce the voxel model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VpaqParams {
+    /// log2 of each context table. 15--18 are useful in practice.
+    pub table_bits: u8,
+    /// Bitmask selecting contexts 0..6: palette, left, below, back,
+    /// left+below+back, left+below+run.
+    pub ctx_mask: u8,
+    /// `p += (target - p) >> table_shift`.
+    pub table_shift: u8,
+    /// `w += (err * st) >> weight_shift`.
+    pub weight_shift: u8,
+    /// Initial mixer weight for every context (the bias weight is zero).
+    pub weight_init: i32,
+}
+
+impl Default for VpaqParams {
+    fn default() -> Self {
+        VpaqParams {
+            table_bits: 17,
+            ctx_mask: CTX_BITS,
+            table_shift: 3,
+            weight_shift: 13,
+            weight_init: 8192,
+        }
+    }
+}
+
+impl VpaqParams {
+    pub fn validate(&self) -> bool {
+        (8..=MAX_TBITS).contains(&self.table_bits)
+            && self.ctx_mask & CTX_BITS != 0
+            && self.ctx_mask & !CTX_BITS == 0
+            && (1..=12).contains(&self.table_shift)
+            && (1..=20).contains(&self.weight_shift)
+            && (1..=(1 << 22)).contains(&self.weight_init)
+    }
+}
 
 pub struct VoxelModel {
+    params: VpaqParams,
+    tmask: u64,
     tables: Vec<Vec<u16>>,
     weights: Vec<[i32; NIN]>,
 }
 
 impl VoxelModel {
     pub fn new() -> Self {
+        Self::with_params(VpaqParams::default())
+    }
+
+    pub fn with_params(params: VpaqParams) -> Self {
+        let size = 1usize << params.table_bits;
         VoxelModel {
-            tables: (0..NIN - 1).map(|_| vec![32768u16; TSIZE]).collect(),
+            params,
+            tmask: (size - 1) as u64,
+            tables: (0..NIN - 1).map(|_| vec![32768u16; size]).collect(),
             weights: vec![[0; NIN]; 8],
         }
     }
 
+    pub fn params(&self) -> VpaqParams {
+        self.params
+    }
+
     fn reset_weights(&mut self) {
+        let init = self.params.weight_init;
         for w in &mut self.weights {
             for x in w.iter_mut() {
-                *x = 8192;
+                *x = init;
             }
             w[NIN - 1] = 0;
         }
     }
 
     #[inline]
-    fn tindex(slot: usize, ctx: u64, prefix: u32) -> usize {
+    fn tindex(&self, slot: usize, ctx: u64, prefix: u32) -> usize {
         let mut key = ctx ^ ((slot as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         key ^= (prefix as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
         key = key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        ((key >> 24) & TMASK) as usize
+        ((key >> 24) & self.tmask) as usize
     }
 
     fn contexts(nb: &Neighbours, palette_bucket: u64) -> [u64; NIN - 1] {
@@ -59,7 +115,10 @@ impl VoxelModel {
     fn predict(&self, ctx: &[u64; NIN - 1], bitpos: usize, prefix: u32) -> (i32, [i32; NIN]) {
         let mut st = [0i32; NIN];
         for k in 0..NIN - 1 {
-            let i = Self::tindex(k, ctx[k], prefix);
+            if self.params.ctx_mask & (1 << k) == 0 {
+                continue;
+            }
+            let i = self.tindex(k, ctx[k], prefix);
             let p = (self.tables[k][i] as i32 >> 4).clamp(1, 4095);
             st[k] = stretch(p);
         }
@@ -72,23 +131,39 @@ impl VoxelModel {
         (squash((dot >> 16) as i32), st)
     }
 
-    fn update(&mut self, ctx: &[u64; NIN - 1], bitpos: usize, prefix: u32, bit: u8, p: i32, st: [i32; NIN]) {
+    fn update(
+        &mut self,
+        ctx: &[u64; NIN - 1],
+        bitpos: usize,
+        prefix: u32,
+        bit: u8,
+        p: i32,
+        st: [i32; NIN],
+    ) {
         let err = ((bit as i32) << 12) - p;
         let w = &mut self.weights[bitpos];
         for i in 0..NIN {
-            w[i] = (w[i] + ((err * st[i]) >> 13)).clamp(-(1 << 22), 1 << 22);
+            w[i] = (w[i] + ((err * st[i]) >> self.params.weight_shift)).clamp(-(1 << 22), 1 << 22);
         }
         for k in 0..NIN - 1 {
-            let i = Self::tindex(k, ctx[k], prefix);
+            if self.params.ctx_mask & (1 << k) == 0 {
+                continue;
+            }
+            let i = self.tindex(k, ctx[k], prefix);
             let cur = self.tables[k][i] as i32;
             let target = if bit == 1 { 65535 } else { 0 };
-            self.tables[k][i] = (cur + ((target - cur) >> 3)) as u16;
+            self.tables[k][i] = (cur + ((target - cur) >> self.params.table_shift)) as u16;
         }
     }
 
     /// Encode one section's local indices. The model persists across sections
-    /// in the region; neighbour contexts reset at section boundaries.
-    pub fn encode_section(&mut self, indices: &[u16; VOL], palette_len: usize, enc: &mut RangeEncoder) {
+    /// in the chunk/region; neighbour contexts reset at section boundaries.
+    pub fn encode_section(
+        &mut self,
+        indices: &[u16; VOL],
+        palette_len: usize,
+        enc: &mut RangeEncoder,
+    ) {
         if self.weights[NIN - 1][0] == 0 && self.weights[0][0] == 0 {
             self.reset_weights();
         }
@@ -128,7 +203,12 @@ impl VoxelModel {
         }
     }
 
-    pub fn decode_section(&mut self, palette_len: usize, dec: &mut crate::paq::RangeDecoder<'_>, out: &mut [u16; VOL]) {
+    pub fn decode_section(
+        &mut self,
+        palette_len: usize,
+        dec: &mut crate::paq::RangeDecoder<'_>,
+        out: &mut [u16; VOL],
+    ) {
         if self.weights[0][0] == 0 {
             self.reset_weights();
         }
@@ -175,6 +255,52 @@ impl VoxelModel {
     }
 }
 
+/// Deterministic configuration candidates for the CUDA search. The first
+/// entry is always the current default, so a search can never make things
+/// worse by picking an untried random mix.
+pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
+    let masks = [
+        0b0011_1111u8,
+        0b0011_0111,
+        0b0011_1011,
+        0b0011_1101,
+        0b0011_1110,
+        0b0010_1111,
+        0b0001_1111,
+        0b0010_0101,
+        0b0011_1001,
+    ];
+    let mut out = vec![VpaqParams {
+        table_bits: 14,
+        ..VpaqParams::default()
+    }];
+    let mut state = seed | 1;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    while out.len() < n {
+        let p = VpaqParams {
+            // Search caps tables at 15 bits so one SM can run several
+            // independent configurations; larger tables are still valid in
+            // archives produced by hand.
+            table_bits: [14, 15, 16, 17, 17][(next() % 5) as usize],
+            ctx_mask: masks[(next() % masks.len() as u64) as usize],
+            table_shift: (2 + next() % 6) as u8,
+            weight_shift: (9 + next() % 8) as u8,
+            weight_init: [
+                512, 1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768, 49152,
+            ][(next() % 10) as usize],
+        };
+        if p.validate() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 struct Neighbours {
     left: u8,
     below: u8,
@@ -187,8 +313,7 @@ mod tests {
     use super::*;
     use crate::paq::{RangeDecoder, RangeEncoder};
 
-    #[test]
-    fn section_round_trips() {
+    fn sample() -> [u16; VOL] {
         let mut indices = [0u16; VOL];
         for z in 0..SEC {
             for y in 0..SEC {
@@ -197,18 +322,42 @@ mod tests {
                 }
             }
         }
-        let mut m = VoxelModel::new();
-        let mut enc = RangeEncoder::new();
-        for _ in 0..4 {
-            m.encode_section(&indices, 5, &mut enc);
-        }
-        let bytes = enc.finish();
-        let mut m = VoxelModel::new();
-        let mut dec = RangeDecoder::new(&bytes);
-        for _ in 0..4 {
-            let mut out = [0u16; VOL];
-            m.decode_section(5, &mut dec, &mut out);
-            assert_eq!(out, indices);
+        indices
+    }
+
+    #[test]
+    fn section_round_trips() {
+        let indices = sample();
+        for params in [
+            VpaqParams::default(),
+            VpaqParams {
+                table_bits: 15,
+                ctx_mask: 0b0011_0111,
+                table_shift: 5,
+                weight_shift: 11,
+                weight_init: 4096,
+            },
+            VpaqParams {
+                table_bits: 18,
+                ctx_mask: 0b0010_1001,
+                table_shift: 2,
+                weight_shift: 15,
+                weight_init: 16384,
+            },
+        ] {
+            let mut m = VoxelModel::with_params(params);
+            let mut enc = RangeEncoder::new();
+            for _ in 0..4 {
+                m.encode_section(&indices, 5, &mut enc);
+            }
+            let bytes = enc.finish();
+            let mut m = VoxelModel::with_params(params);
+            let mut dec = RangeDecoder::new(&bytes);
+            for _ in 0..4 {
+                let mut out = [0u16; VOL];
+                m.decode_section(5, &mut dec, &mut out);
+                assert_eq!(out, indices, "params {params:?}");
+            }
         }
     }
 }
