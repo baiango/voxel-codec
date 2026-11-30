@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use voxel_codec::codec::{self, EntropyCoder, Options, PaqScope, SkeletonCoder, Stats, Transform};
+use voxel_codec::codec::{self, Options, PaqScope, SkeletonCoder, Stats};
 #[cfg(feature = "cuda")]
 use voxel_codec::gpu::GpuMode;
 use voxel_codec::region;
@@ -27,28 +27,21 @@ fn pct(a: usize, b: usize) -> String {
 }
 
 fn coder_name(o: Options) -> String {
-    let boxes = match (o.coder, o.paq_scope) {
-        (EntropyCoder::Huffman, _) => "huffman".to_string(),
-        (EntropyCoder::Paq, PaqScope::Chunk) => "paq, one model per chunk".to_string(),
-        (EntropyCoder::Paq, PaqScope::Region) => "paq, one model per region".to_string(),
-        (EntropyCoder::Vpaq, PaqScope::Chunk) => {
-            "voxel-aware PAQ, one model per Minecraft chunk".to_string()
-        }
-        (EntropyCoder::Vpaq, PaqScope::Region) => {
-            "voxel-aware PAQ, one model per region".to_string()
-        }
+    let scope = match o.paq_scope {
+        PaqScope::Chunk => "voxel-aware PAQ, one model per Minecraft chunk",
+        PaqScope::Region => "voxel-aware PAQ, one model per region",
     };
     let skeleton = match o.skeleton {
         SkeletonCoder::Zlib => "zlib skeleton",
         SkeletonCoder::Paq => "paq skeleton",
         SkeletonCoder::Xz => "xz skeleton",
     };
-    format!("{boxes}; {skeleton}")
+    format!("{scope}; {skeleton}")
 }
 
 fn report(stats: &Stats, opts: Options) {
     println!("coder             {}", coder_name(opts));
-    if let (EntropyCoder::Vpaq, Some(p)) = (opts.coder, stats.vpaq_params) {
+    if let Some(p) = stats.vpaq_params {
         println!(
             "vpaq model        table=2^{} ctx=0x{:04x} table_shift={} weight_shift={} init={} flags={}",
             p.table_bits, p.ctx_mask, p.table_shift, p.weight_shift, p.weight_init, p.flags
@@ -77,19 +70,7 @@ fn report(stats: &Stats, opts: Options) {
     if stats.chunks > 0 {
         println!("skeleton (NBT)    {}", human(stats.skeleton_bytes));
         println!("skeleton (coded)  {}", human(stats.skeleton_zlib_bytes));
-        if opts.coder == EntropyCoder::Vpaq {
-            println!("voxel stream      {}", human(stats.box_stream_bytes));
-        } else {
-            println!(
-                "boxes             {} ({:.2} B/box)",
-                stats.boxes,
-                stats.box_stream_bytes as f64 / stats.boxes.max(1) as f64
-            );
-            println!("box stream        {}", human(stats.box_stream_bytes));
-        }
-        if stats.table_bytes > 0 {
-            println!("Huffman tables    {}", human(stats.table_bytes));
-        }
+        println!("voxel stream      {}", human(stats.vpaq_stream_bytes));
     }
     if stats.encode_ms > 0.0 {
         println!("encode            {:.0} ms", stats.encode_ms);
@@ -103,8 +84,8 @@ fn usage() {
     eprintln!(
         "voxel-codec -- structure-aware lossless codec for Minecraft Java worlds\n\
          \n\
-         The whole world is packed into one archive; regions share the palette and\n\
-         the entropy model. Use --paq-scope region to give each region its own PAQ\n\
+         The whole world is packed into one archive; regions share the NBT\n\
+         skeleton stream. Use --paq-scope region to give each region its own PAQ\n\
          model and stream.\n\
          \n\
          USAGE:\n\
@@ -118,11 +99,10 @@ fn usage() {
          \x20 voxel-codec gpu-search <boxes.bin> --lib <libpaq_cuda.so> [options]\n\
          \n\
          OPTIONS:\n\
-         \x20 --coder vpaq|huffman|paq   entropy coder (default vpaq: 3-D voxel contexts)\n\
+         \x20 --coder vpaq              entropy coder (voxel-aware PAQ)\n\
          \x20 --paq-scope chunk|region   PAQ model reset per chunk or per region\n\
          \x20                            (default chunk)\n\
          \x20 --skeleton zlib|xz|paq    codec for non-voxel NBT (default xz)\n\
-         \x20 --transform none|boxes|rle*|idx*  section transform (ignored by vpaq)\n\
          \x20 --gpu-lib <libpaq_cuda.so>  use CUDA for voxel-PAQ encode/decode/search\n\
          \x20 --gpus <n>                devices to use for --gpu-lib (default 1)\n\
          \x20 --vpaq-search <n>         configs per chunk (default 16, 0 off)\n\
@@ -164,13 +144,10 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
         match args[i].as_str() {
             "--coder" => {
                 i += 1;
-                let v = args.get(i).ok_or("--coder needs huffman|paq")?;
-                opts.coder = match v.as_str() {
-                    "huffman" => EntropyCoder::Huffman,
-                    "paq" => EntropyCoder::Paq,
-                    "vpaq" => EntropyCoder::Vpaq,
-                    _ => return Err(format!("unknown coder {v}")),
-                };
+                let v = args.get(i).ok_or("--coder needs vpaq")?;
+                if v != "vpaq" {
+                    return Err(format!("unknown coder {v} (only vpaq is supported)"));
+                }
             }
             "--paq-scope" => {
                 i += 1;
@@ -179,26 +156,6 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
                     "chunk" => PaqScope::Chunk,
                     "region" => PaqScope::Region,
                     _ => return Err(format!("unknown PAQ scope {v}")),
-                };
-            }
-            "--transform" => {
-                i += 1;
-                let v = args
-                    .get(i)
-                    .ok_or("--transform needs none|boxes|rle1|rle2")?;
-                opts.transform = match v.as_str() {
-                    "none" => Transform::None,
-                    "boxes" => Transform::Boxes,
-                    "rle1" => Transform::Rle1,
-                    "rle2" => Transform::Rle2,
-                    "rle2y" => Transform::Rle2Y,
-                    "rle2z" => Transform::Rle2Z,
-                    "idx" => Transform::Idx,
-                    "idxy" => Transform::IdxY,
-                    "idxz" => Transform::IdxZ,
-                    "idxd" => Transform::IdxD,
-                    "idxdz" => Transform::IdxDZ,
-                    _ => return Err(format!("unknown transform {v}")),
                 };
             }
             "--vpaq-search" => {
@@ -309,7 +266,7 @@ fn main() -> ExitCode {
             let input = PathBuf::from(&pos[0]);
             codec::verify(&input, opts).map(|r| {
                 println!("coder             {}", coder_name(opts));
-                if let (EntropyCoder::Vpaq, Some(p)) = (opts.coder, r.vpaq_params) {
+                if let Some(p) = r.vpaq_params {
                     println!(
                         "vpaq model        table=2^{} ctx=0x{:04x} table_shift={} weight_shift={} init={} flags={}",
                         p.table_bits, p.ctx_mask, p.table_shift, p.weight_shift, p.weight_init, p.flags
@@ -355,7 +312,7 @@ fn main() -> ExitCode {
             }
             let input = PathBuf::from(&pos[0]);
             let out = PathBuf::from(&pos[1]);
-            codec::dump_nbt(&input, &out, opts.transform).map(|s| {
+            codec::dump_nbt(&input, &out).map(|s| {
                 println!("chunks            {}", s.chunks);
                 println!("NBT bytes         {}", human(s.nbt_bytes));
             })

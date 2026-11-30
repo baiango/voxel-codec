@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use voxel_codec::codec::{self, EntropyCoder, Options, PaqScope, SkeletonCoder, Transform};
+use voxel_codec::codec::{self, Options, PaqScope, SkeletonCoder};
 use voxel_codec::nbt::{self, Document, Tag, TAG_COMPOUND};
 use voxel_codec::region::{self, Header, OutChunk};
 
@@ -77,115 +77,82 @@ fn chunk_nbt() -> Vec<u8> {
     })
 }
 
-#[test]
-fn whole_archive_round_trips_a_synthetic_region() {
-    let dir = tmp("in");
-    let mca = dir.join("r.0.0.mca");
+fn write_region(path: &PathBuf, timestamp: u32, nbt: &[u8]) -> Header {
     let header = Header {
         locations: [0; 1024],
         timestamps: {
             let mut t = [0u32; 1024];
-            t[0] = 12345;
+            t[0] = timestamp;
             t
         },
     };
-    let nbt = chunk_nbt();
     region::write_region(
-        &mca,
+        path,
         &header,
         &[OutChunk {
             index: 0,
             compression: region::COMPRESSION_ZLIB,
-            nbt: &nbt,
+            nbt,
         }],
     )
     .unwrap();
+    header
+}
 
-    for (coder, scope) in [
-        (EntropyCoder::Huffman, PaqScope::Chunk),
-        (EntropyCoder::Paq, PaqScope::Chunk),
-        (EntropyCoder::Paq, PaqScope::Region),
-        (EntropyCoder::Vpaq, PaqScope::Chunk),
-        (EntropyCoder::Vpaq, PaqScope::Region),
-    ] {
-        let archive = dir.join("world.voxc");
-        let out = tmp("out");
+#[test]
+fn vpaq_archive_round_trips_a_synthetic_world() {
+    let dir = tmp("in");
+    let nbt = chunk_nbt();
+    let header_a = write_region(&dir.join("r.0.0.mca"), 12345, &nbt);
+    let header_b = write_region(&dir.join("r.1.0.mca"), 67890, &nbt);
+
+    let tuned = voxel_codec::vpaq::VpaqParams {
+        table_bits: 15,
+        ctx_mask: 0b0011_0111,
+        table_shift: 5,
+        weight_shift: 11,
+        weight_init: 4096,
+        flags: 1,
+    };
+
+    let cases = [
+        (
+            "chunk-default",
+            PaqScope::Chunk,
+            SkeletonCoder::Xz,
+            voxel_codec::vpaq::VpaqParams::default(),
+        ),
+        (
+            "region-default",
+            PaqScope::Region,
+            SkeletonCoder::Zlib,
+            voxel_codec::vpaq::VpaqParams::default(),
+        ),
+        ("chunk-tuned", PaqScope::Chunk, SkeletonCoder::Xz, tuned),
+        ("region-tuned", PaqScope::Region, SkeletonCoder::Zlib, tuned),
+    ];
+
+    for (name, scope, skeleton, vpaq_params) in cases {
+        let archive = dir.join(format!("world-{name}.voxc"));
+        let out = tmp(&format!("out-{name}"));
         let opts = Options {
-            coder,
             paq_scope: scope,
-            skeleton: SkeletonCoder::Xz,
-            transform: Transform::Boxes,
+            skeleton,
             gpu: false,
-            ..Options::default()
+            vpaq_params,
+            vpaq_search: 0,
+            vpaq_search_chunks: 0,
         };
-        codec::pack(&mca, &archive, opts).unwrap();
+        codec::pack(&dir, &archive, opts).unwrap();
         codec::unpack(&archive, &out).unwrap();
-        let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
-        assert_eq!(back.header.timestamps, header.timestamps);
-        assert_eq!(back.chunks.len(), 1);
-        assert_eq!(back.chunks[0].nbt, nbt);
+
+        let a = region::read_region(&out.join("r.0.0.mca")).unwrap();
+        let b = region::read_region(&out.join("r.1.0.mca")).unwrap();
+        assert_eq!(a.header.timestamps, header_a.timestamps);
+        assert_eq!(b.header.timestamps, header_b.timestamps);
+        assert_eq!(a.chunks.len(), 1);
+        assert_eq!(b.chunks.len(), 1);
+        assert_eq!(a.chunks[0].nbt, nbt);
+        assert_eq!(b.chunks[0].nbt, nbt);
     }
-
-    for transform in [
-        Transform::Rle1,
-        Transform::Rle2,
-        Transform::IdxY,
-        Transform::Idx,
-    ] {
-        let archive = dir.join("world-rle.voxc");
-        let out = tmp("out-rle");
-        let opts = Options {
-            coder: EntropyCoder::Huffman,
-            paq_scope: PaqScope::Chunk,
-            skeleton: SkeletonCoder::Xz,
-            transform,
-            gpu: false,
-            ..Options::default()
-        };
-        codec::pack(&mca, &archive, opts).unwrap();
-        codec::unpack(&archive, &out).unwrap();
-        let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
-        assert_eq!(back.chunks[0].nbt, nbt);
-    }
-
-    // Default path: no box transform, complete NBT in the skeleton.
-    let archive = dir.join("world-none.voxc");
-    let out = tmp("out-none");
-    let opts = Options {
-        coder: EntropyCoder::Huffman,
-        paq_scope: PaqScope::Chunk,
-        skeleton: SkeletonCoder::Xz,
-        transform: Transform::None,
-        gpu: false,
-        ..Options::default()
-    };
-    codec::pack(&mca, &archive, opts).unwrap();
-    codec::unpack(&archive, &out).unwrap();
-    let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
-    assert_eq!(back.chunks[0].nbt, nbt);
-
-    // Non-default voxel model parameters are stored in the archive.
-    let archive = dir.join("world-vpaq-params.voxc");
-    let out = tmp("out-vpaq-params");
-    let opts = Options {
-        coder: EntropyCoder::Vpaq,
-        paq_scope: PaqScope::Chunk,
-        skeleton: SkeletonCoder::Xz,
-        transform: Transform::Vpaq,
-        gpu: false,
-        vpaq_params: voxel_codec::vpaq::VpaqParams {
-            table_bits: 15,
-            ctx_mask: 0b0011_0111,
-            table_shift: 5,
-            weight_shift: 11,
-            weight_init: 4096,
-            flags: 0,
-        },
-        vpaq_search: 0,
-        vpaq_search_chunks: 0,
-    };
-    codec::pack(&mca, &archive, opts).unwrap();
-    codec::unpack(&archive, &out).unwrap();
-    let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
-    assert_eq!(back.chunks[0].nbt, nbt);
 }
