@@ -589,8 +589,7 @@ __device__ inline void vpaq_encode_section(const uint8_t* sec, int palette_len,
                 int cls = (left == 0) | ((below == 0) << 1) | ((run > 0) << 2);
                 int mix_set = (p.flags & 2) ? cls : 0;
                 uint32_t prefix = 1;
-                int sym_bits = 0;
-                for (int t = palette_len - 1; t; t >>= 1) sym_bits++;
+                int sym_bits = 8;
                 for (int bitpos = 0; bitpos < sym_bits; bitpos++) {
                     int bit = (v >> (sym_bits - 1 - bitpos)) & 1;
                     int* w = weights + (bitpos * VPAQ_MIX_SETS + mix_set) * VPAQ_NIN;
@@ -719,8 +718,7 @@ __device__ inline void vpaq_decode_section(uint8_t* sec, int palette_len,
                 int mix_set = (p.flags & 2) ? cls : 0;
                 uint32_t prefix = 1;
                 int sym = 0;
-                int sym_bits = 0;
-                for (int t = palette_len - 1; t; t >>= 1) sym_bits++;
+                int sym_bits = 8;
                 for (int bitpos = 0; bitpos < sym_bits; bitpos++) {
                     int* w = weights + (bitpos * VPAQ_MIX_SETS + mix_set) * VPAQ_NIN;
                     int st[VPAQ_NIN];

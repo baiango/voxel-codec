@@ -279,7 +279,7 @@ impl VoxelModel {
                         0
                     };
                     let sym = v;
-                    let sym_bits = (usize::BITS - (palette_len - 1).leading_zeros()) as usize;
+                    let sym_bits = 8usize;
                     let mut prefix = 1u32;
                     for bitpos in 0..sym_bits {
                         let bit = (sym >> (sym_bits - 1 - bitpos)) & 1;
@@ -350,7 +350,7 @@ impl VoxelModel {
                     };
                     let mut prefix = 1u32;
                     let mut sym = 0u8;
-                    let sym_bits = (usize::BITS - (palette_len - 1).leading_zeros()) as usize;
+                    let sym_bits = 8usize;
                     for bitpos in 0..sym_bits {
                         let (p_mix, st, p, apm_i, _) =
                             self.predict(&ctx, bitpos, prefix, mix_set, apm_cls);
