@@ -88,7 +88,7 @@ encode, and xz.
 | Linear V1, zstd 6 (default) | 28.03 MB | Apple M4 | 1.31 s | 1.62 s | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | Apple M4 | 15.94 s | 1.79 s | 2.34x | 1.45x |
 | **default: voxel-aware PAQ, queued GPU config search + xz** | **14.09 MB** | **2× RTX 5070** | **191.6 s** | **19.0 s** | **3.73x** | **2.30x** |
-| voxel-aware PAQ, 500 configs/chunk (search-heavy) | 14.09 MB | 2× RTX 5070 | ~31 min (projected) | 19.0 s | 3.73x | 2.30x |
+| voxel-aware PAQ, 500 configs/chunk (search-heavy) | 14.00 MB | 2× RTX 5070 | 1586.7 s | 16.2 s | 3.76x | 2.32x |
 | voxel-aware PAQ, fixed 16-context model | 14.04 MB | Apple M4 (CPU) | 156.2 s | 99.7 s | 3.75x | 2.31x |
 | voxel-aware PAQ, tiny 4-context model | 15.38 MB | Apple M4 (CPU) | 121.7 s | 61.4 s | 3.42x | 2.11x |
 | voxel-aware PAQ, fixed 16-context model | 14.04 MB | RTX 5070 (1 GPU) | 137.4 s | 23.3 s | 3.75x | 2.31x |
@@ -252,6 +252,10 @@ set. The reported `mismatches` must be 0.
 | `src/paq.rs` | range coder, probability tables, PAQ experiments |
 | `src/gpu.rs` | CUDA voxel-PAQ FFI, device filter, multi-GPU queue (`--features cuda`) |
 | `gpu/paq_cuda.cu` | CUDA voxel-PAQ encode/decode/search kernels and C ABI |
+
+## License
+
+MIT-0 (MIT No Attribution). See [`LICENSE`](LICENSE).
 
 ## Limits
 
