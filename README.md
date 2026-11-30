@@ -65,7 +65,7 @@ Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
 |---|---:|---:|---:|
 | original `.mca` files | 52.59 MB | 1.00x | 0.62x |
 | Minecraft zlib payloads | 32.49 MB | 1.62x | 1.00x |
-| zstd -19 on raw `.mca` files | 35.29 MB | 1.49x | 0.92x |
+| zstd -19 on tar of `.mca` files | 35.26 MB | 1.49x | 0.92x |
 | **PAQ per region + xz skeleton** | **28.86 MB** | **1.82x** | **1.13x** |
 | PAQ per chunk + xz skeleton | 31.67 MB | 1.66x | 1.03x |
 | Huffman + xz skeleton | 40.01 MB | 1.31x | 0.81x |
@@ -82,9 +82,10 @@ For reference, the same world's on-disk layout wastes 20 MB in 4 KiB sector
 padding (52.59 MB of files against 32.49 MB of actual zlib payload), which is
 why "vs region files" flatters every codec.
 
-The raw zstd row is each `.mca` compressed independently with `zstd -19`; concatenating
-all region files first gives 35.26 MB, so almost all of its gain is removing the
-4 KiB sector padding, not finding cross-region redundancy.
+The zstd row is the 12 `.mca` files tarred into one stream (52.61 MB tar) and
+compressed with `zstd -19`, giving 35.26 MB. Compressing each `.mca` separately
+sums to 35.29 MB, so almost all of the gain is removing the 4 KiB sector
+padding, not finding cross-region redundancy.
 
 ## Archive format
 
