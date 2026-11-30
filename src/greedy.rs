@@ -7,6 +7,11 @@
 //!
 //! Air (global block id 0) is never stored. Decoding starts from an all-air
 //! section and writes the boxes back, so empty space costs nothing at all.
+//!
+//! Multi-order greedy and a post-merge pass were measured on the real world:
+//! they cut the box count by 2.2% but made the PAQ field stream 13% larger
+//! (23.95 MB -> 27.12 MB), because the alternative boxes had less
+//! delta-friendly origins/extents. The single Y->Z->X order below is kept.
 
 pub const SEC: usize = 16;
 pub const VOL: usize = SEC * SEC * SEC;
@@ -109,5 +114,44 @@ pub fn decode(boxes: &[Box3], out: &mut [u16; VOL]) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(blocks: &[u16; VOL]) {
+        let boxes = encode(blocks);
+        let mut back = [0u16; VOL];
+        decode(&boxes, &mut back);
+        assert_eq!(&back, blocks, "greedy boxes lost data");
+    }
+
+    #[test]
+    fn random_sections_round_trip() {
+        let mut seed = 0x1234_5678u32;
+        let mut rng = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..8 {
+            let mut blocks = [0u16; VOL];
+            for b in blocks.iter_mut() {
+                *b = (rng() % 7) as u16;
+            }
+            check(&blocks);
+        }
+    }
+
+    #[test]
+    fn uniform_and_empty_sections() {
+        check(&[0u16; VOL]);
+        check(&[7u16; VOL]);
+        let mut one = [0u16; VOL];
+        one[idx(0, 0, 0)] = 9;
+        check(&one);
     }
 }
