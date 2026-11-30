@@ -1,0 +1,20 @@
+[package]
+name = "voxel-codec"
+version = "0.1.0"
+edition = "2021"
+description = "Structure-aware lossless codec for Minecraft Java region files"
+
+[dependencies]
+flate2 = "1.1"
+libloading = { version = "0.8", optional = true }
+xz2 = "0.1"
+
+[features]
+# Opt in only when the CUDA PAQ search/FFI is actually used.
+cuda = ["dep:libloading"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

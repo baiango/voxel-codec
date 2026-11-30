@@ -1,0 +1,428 @@
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use voxel_codec::codec::{self, EntropyCoder, Options, PaqScope, SkeletonCoder, Stats};
+use voxel_codec::region;
+
+fn human(n: usize) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2} GB", n as f64 / 1e9)
+    } else if n >= 1_000_000 {
+        format!("{:.2} MB", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.1} KB", n as f64 / 1e3)
+    } else {
+        format!("{n} B")
+    }
+}
+
+fn pct(a: usize, b: usize) -> String {
+    if b == 0 {
+        "-".into()
+    } else {
+        format!("{:.1}%", 100.0 * a as f64 / b as f64)
+    }
+}
+
+fn coder_name(o: Options) -> String {
+    let boxes = match (o.coder, o.paq_scope) {
+        (EntropyCoder::Huffman, _) => "huffman".to_string(),
+        (EntropyCoder::Paq, PaqScope::Chunk) => "paq, one model per chunk".to_string(),
+        (EntropyCoder::Paq, PaqScope::Region) => "paq, one model per region".to_string(),
+    };
+    let skeleton = match o.skeleton {
+        SkeletonCoder::Zlib => "zlib skeleton",
+        SkeletonCoder::Paq => "paq skeleton",
+        SkeletonCoder::Xz => "xz skeleton",
+    };
+    format!("{boxes}; {skeleton}")
+}
+
+fn report(stats: &Stats, opts: Options) {
+    println!("coder             {}", coder_name(opts));
+    println!("regions           {}", stats.regions);
+    println!("chunks            {}", stats.chunks);
+    println!("NBT decompressed  {}", human(stats.nbt_bytes));
+    println!("region files      {}", human(stats.region_files));
+    println!("zlib payloads     {}", human(stats.on_disk_payload));
+    println!(
+        "archive           {} ({})",
+        human(stats.archive_bytes),
+        pct(stats.archive_bytes, stats.region_files)
+    );
+    if stats.archive_bytes > 0 {
+        println!(
+            "vs region files   {:.2}x smaller",
+            stats.region_files as f64 / stats.archive_bytes as f64
+        );
+        println!(
+            "vs zlib payload   {:.2}x smaller",
+            stats.on_disk_payload as f64 / stats.archive_bytes as f64
+        );
+    }
+    if stats.chunks > 0 {
+        println!("skeleton (NBT)    {}", human(stats.skeleton_bytes));
+        println!("skeleton (coded)  {}", human(stats.skeleton_zlib_bytes));
+        println!(
+            "boxes             {} ({:.2} B/box)",
+            stats.boxes,
+            stats.box_stream_bytes as f64 / stats.boxes.max(1) as f64
+        );
+        println!("box stream        {}", human(stats.box_stream_bytes));
+        if stats.table_bytes > 0 {
+            println!("Huffman tables    {}", human(stats.table_bytes));
+        }
+    }
+    if stats.encode_ms > 0.0 {
+        println!("encode            {:.0} ms", stats.encode_ms);
+    }
+    if stats.decode_ms > 0.0 {
+        println!("decode            {:.0} ms", stats.decode_ms);
+    }
+}
+
+fn usage() {
+    eprintln!(
+        "voxel-codec -- structure-aware lossless codec for Minecraft Java worlds\n\
+         \n\
+         The whole world is packed into one archive; regions share the palette and\n\
+         the entropy model. Use --paq-scope region to give each region its own PAQ\n\
+         model and stream.\n\
+         \n\
+         USAGE:\n\
+         \x20 voxel-codec pack   <region-dir|file.mca> <out.voxc> [options]\n\
+         \x20 voxel-codec unpack <archive.voxc> <out-region-dir>\n\
+         \x20 voxel-codec verify <region-dir|file.mca> [options]\n\
+         \x20 voxel-codec stat   <region-dir|file.mca>\n\
+         \x20 voxel-codec dump   <region-dir|file.mca> <boxes.bin>\n\
+         \x20 voxel-codec gpu-search <boxes.bin> --lib <libpaq_cuda.so> [options]\n\
+         \n\
+         OPTIONS:\n\
+         \x20 --coder huffman|paq        entropy coder for the box stream (default huffman)\n\
+         \x20 --paq-scope chunk|region   PAQ model reset per chunk or per region\n\
+         \x20                            (default chunk)\n\
+         \x20 --skeleton zlib|xz|paq    codec for non-voxel NBT (default xz)"
+    );
+}
+
+fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
+    let mut opts = Options::default();
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--coder" => {
+                i += 1;
+                let v = args.get(i).ok_or("--coder needs huffman|paq")?;
+                opts.coder = match v.as_str() {
+                    "huffman" => EntropyCoder::Huffman,
+                    "paq" => EntropyCoder::Paq,
+                    _ => return Err(format!("unknown coder {v}")),
+                };
+            }
+            "--paq-scope" => {
+                i += 1;
+                let v = args.get(i).ok_or("--paq-scope needs chunk|region")?;
+                opts.paq_scope = match v.as_str() {
+                    "chunk" => PaqScope::Chunk,
+                    "region" => PaqScope::Region,
+                    _ => return Err(format!("unknown PAQ scope {v}")),
+                };
+            }
+            "--skeleton" => {
+                i += 1;
+                let v = args.get(i).ok_or("--skeleton needs zlib|paq")?;
+                opts.skeleton = match v.as_str() {
+                    "zlib" => SkeletonCoder::Zlib,
+                    "xz" => SkeletonCoder::Xz,
+                    "paq" => SkeletonCoder::Paq,
+                    _ => return Err(format!("unknown skeleton coder {v}")),
+                };
+            }
+            s if s.starts_with("--") => return Err(format!("unknown option {s}")),
+            s => pos.push(s.to_string()),
+        }
+        i += 1;
+    }
+    Ok((opts, pos))
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        usage();
+        return ExitCode::FAILURE;
+    }
+    let cmd = args[0].clone();
+    #[cfg(feature = "cuda")]
+    if cmd == "gpu-search" {
+        return match run_gpu_search(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if cmd == "gpu-search" {
+        eprintln!("gpu-search needs a build with --features cuda");
+        return ExitCode::FAILURE;
+    }
+    let (opts, pos) = match parse_options(&args[1..]) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            usage();
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let result = match cmd.as_str() {
+        "pack" => {
+            if pos.len() != 2 {
+                usage();
+                return ExitCode::FAILURE;
+            }
+            let input = PathBuf::from(&pos[0]);
+            let out = PathBuf::from(&pos[1]);
+            codec::pack(&input, &out, opts).map(|s| report(&s, opts))
+        }
+        "unpack" => {
+            if pos.len() != 2 {
+                usage();
+                return ExitCode::FAILURE;
+            }
+            let input = PathBuf::from(&pos[0]);
+            let out = PathBuf::from(&pos[1]);
+            codec::unpack(&input, &out).map(|s| {
+                println!("regions           {}", s.regions);
+                println!("chunks            {}", s.chunks);
+                println!("archive           {}", human(s.archive_bytes));
+                println!("NBT decompressed  {}", human(s.nbt_bytes));
+                println!("decode            {:.0} ms", s.decode_ms);
+            })
+        }
+        "verify" => {
+            if pos.len() != 1 {
+                usage();
+                return ExitCode::FAILURE;
+            }
+            let input = PathBuf::from(&pos[0]);
+            codec::verify(&input, opts).map(|r| {
+                println!("coder             {}", coder_name(opts));
+                println!("files             {}", r.files);
+                println!("chunks            {}", r.chunks);
+                println!("NBT bytes         {}", human(r.nbt_bytes));
+                println!("archive           {}", human(r.archive_bytes));
+                println!(
+                    "mismatches        {}{}",
+                    r.mismatches,
+                    if r.mismatches == 0 { "  (byte-exact)" } else { "" }
+                );
+                println!("encode            {:.0} ms", r.encode_ms);
+                println!("decode            {:.0} ms", r.decode_ms);
+                println!("verify wall       {:.0} ms", r.compare_ms);
+                if r.mismatches != 0 {
+                    std::process::exit(1);
+                }
+            })
+        }
+        "dump" => {
+            if pos.len() != 2 {
+                usage();
+                return ExitCode::FAILURE;
+            }
+            let input = PathBuf::from(&pos[0]);
+            let out = PathBuf::from(&pos[1]);
+            codec::dump_boxes(&input, &out).map(|s| {
+                println!("chunks            {}", s.chunks);
+                println!("boxes             {}", s.boxes);
+                println!("symbol bytes      {}", human(s.archive_bytes));
+            })
+        }
+        "stat" => {
+            if pos.len() != 1 {
+                usage();
+                return ExitCode::FAILURE;
+            }
+            stat(Path::new(&pos[0]))
+        }
+        _ => {
+            usage();
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
+    let mut data: Option<PathBuf> = None;
+    let mut lib: Option<PathBuf> = None;
+    let mut gpus = 1usize;
+    let mut n_configs = 64usize;
+    let mut seed = 1234u64;
+    let mut max_boxes = 2_000_000u64;
+    let mut chunk_boxes = 4096u64;
+    let mut out: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let mut value = |name: &str| -> std::io::Result<String> {
+            i += 1;
+            args.get(i)
+                .cloned()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{name} needs a value")))
+        };
+        match a {
+            "--lib" => lib = Some(PathBuf::from(value("--lib")?)),
+            "--gpus" => gpus = value("--gpus")?.parse().map_err(bad_num)?,
+            "--configs" => n_configs = value("--configs")?.parse().map_err(bad_num)?,
+            "--seed" => seed = value("--seed")?.parse().map_err(bad_num)?,
+            "--max-boxes" => max_boxes = value("--max-boxes")?.parse().map_err(bad_num)?,
+            "--chunk-boxes" => chunk_boxes = value("--chunk-boxes")?.parse().map_err(bad_num)?,
+            "--out" => out = Some(PathBuf::from(value("--out")?)),
+            other if other.starts_with("--") => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("unknown option {other}"),
+                ))
+            }
+            other => {
+                if data.is_some() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "gpu-search takes one boxes.bin path",
+                    ));
+                }
+                data = Some(PathBuf::from(other));
+            }
+        }
+        i += 1;
+    }
+    let data_path = data.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "gpu-search needs a boxes.bin path")
+    })?;
+    let lib = lib
+        .or_else(|| std::env::var("VOXC_PAQ_LIB").ok().map(PathBuf::from))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "gpu-search needs --lib <libpaq_cuda.so> (or VOXC_PAQ_LIB)",
+            )
+        })?;
+    let mut bytes = std::fs::read(&data_path)?;
+    let limit = max_boxes.saturating_mul(8).min(bytes.len() as u64) as usize;
+    bytes.truncate(limit - limit % 8);
+    if bytes.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "empty box stream",
+        ));
+    }
+    println!(
+        "gpu-search         {} configs, {} GPUs, {} boxes, chunk {}",
+        n_configs,
+        gpus,
+        bytes.len() / 8,
+        chunk_boxes
+    );
+    let rows = voxel_codec::gpu::random_search(
+        &lib,
+        &bytes,
+        n_configs,
+        seed,
+        chunk_boxes,
+        gpus,
+    )?;
+    println!(
+        "{:>4} {:>12} {:>10}  params",
+        "id", "bytes", "bits/box"
+    );
+    for r in rows.iter().take(10) {
+        println!(
+            "{:4} {:12} {:10.4}  tb={} ord={} cross={} blk={} lr={} rate={} w={}",
+            r.id,
+            r.bytes,
+            r.bits_per_box(),
+            r.params.table_bits,
+            r.params.orders,
+            r.params.cross,
+            r.params.block_ctx as u8,
+            r.params.lr_shift,
+            r.params.rate_shift,
+            r.params.weight_init
+        );
+    }
+    if let Some(path) = out {
+        let mut s = String::from(
+            "# id bytes bits_per_box table_bits orders cross block lr rate weight\n",
+        );
+        for r in &rows {
+            s.push_str(&format!(
+                "{} {} {:.6} {} {} {} {} {} {} {}\n",
+                r.id,
+                r.bytes,
+                r.bits_per_box(),
+                r.params.table_bits,
+                r.params.orders,
+                r.params.cross,
+                r.params.block_ctx as u8,
+                r.params.lr_shift,
+                r.params.rate_shift,
+                r.params.weight_init
+            ));
+        }
+        std::fs::write(&path, s)?;
+        println!("wrote {}", path.display());
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn bad_num(e: std::num::ParseIntError) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())
+}
+
+fn stat(input: &Path) -> std::io::Result<()> {
+    let paths: Vec<PathBuf> = if input.is_file() {
+        vec![input.to_path_buf()]
+    } else {
+        let dir = if input.join("region").is_dir() {
+            input.join("region")
+        } else {
+            input.to_path_buf()
+        };
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "mca"))
+            .collect();
+        v.sort();
+        v
+    };
+
+    let mut file_bytes = 0usize;
+    let mut nbt = 0usize;
+    let mut payload = 0usize;
+    let mut chunks = 0usize;
+    for p in paths {
+        let r = region::read_region(&p)?;
+        file_bytes += r.file_bytes;
+        chunks += r.chunks.len();
+        nbt += r.chunks.iter().map(|c| c.nbt.len()).sum::<usize>();
+        payload += r.chunks.iter().map(|c| c.on_disk).sum::<usize>();
+    }
+    println!("chunks            {chunks}");
+    println!("NBT decompressed  {}", human(nbt));
+    println!("region files      {}", human(file_bytes));
+    println!("zlib payloads     {}", human(payload));
+    Ok(())
+}

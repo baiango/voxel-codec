@@ -1,0 +1,1211 @@
+//! Archive codec: a whole Anvil world -> one compact file, and back.
+//!
+//! The world is encoded as one archive. Region files are not independent
+//! containers any more: the block-state palette, the Huffman tables (or the
+//! PAQ model's starting state) and the NBT skeleton stream are shared, which is
+//! what lets cross-region redundancy pay.
+//!
+//! Layout, per chunk:
+//! * `sections[].block_states.data` is decoded to 4096 global block ids,
+//!   decomposed into greedy 3-D boxes, and replaced with a sentinel. Air (id 0)
+//!   is not stored; the decoder starts from an all-air section.
+//! * Everything else in the chunk NBT -- biomes, light, heightmaps, entities,
+//!   block entities, original palettes -- stays in a byte-exact NBT skeleton.
+//!
+//! Entropy layer:
+//! * `huffman`: eight static canonical Huffman streams, one per box field,
+//!   tables shared by the whole world.
+//! * `paq`: a context-mixing bitwise coder (see `paq.rs`). `--paq-scope chunk`
+//!   resets the model and flushes a separate stream per chunk; `--paq-scope
+//!   region` does the same per region.
+//!
+//! A section's `data` is only replaced when the encoder has proved that the
+//! canonical repack of the recovered indices equals the original long array;
+//! otherwise it is left untouched. A chunk whose NBT does not round-trip is
+//! stored raw. Decoding therefore reproduces every decompressed chunk exactly.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
+use xz2::read::XzDecoder;
+use xz2::stream::{Check, Stream};
+use xz2::write::XzEncoder;
+
+use crate::greedy::{self, Box3, VOL};
+use crate::huff::{self, BoxDecoder, BoxEncoder, Codebook, FIELDS, NSYM};
+use crate::nbt::{self, Tag};
+use crate::paq::{PaqModel, PaqParams, RangeDecoder, RangeEncoder};
+use crate::region::{self, Header, OutChunk};
+
+const MAGIC: &[u8; 4] = b"VOXC";
+const VERSION: u8 = 6;
+const SENTINEL: &str = "__data_boxes";
+
+/// The model configuration implemented by the CUDA encoder: the PAQ core
+/// without APM, 15-bit tables. Rust uses the same `PaqParams` to decode.
+pub const GPU_PARAMS: PaqParams = PaqParams {
+    table_bits: 15,
+    orders: 5,
+    cross: 4,
+    block_ctx: true,
+    lr_shift: 13,
+    rate_shift: 2,
+    weight_init: 8192,
+    apm: false,
+    apm_blend: 0,
+    apm_rate_shift: 6,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntropyCoder {
+    Huffman,
+    Paq,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaqScope {
+    /// Reset the model and flush a stream for every chunk. Maximum parallelism
+    /// and random access; the model pays a warm-up cost per chunk.
+    Chunk,
+    /// One model and stream per region.
+    Region,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkeletonCoder {
+    Zlib,
+    Paq,
+    Xz,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    pub coder: EntropyCoder,
+    pub paq_scope: PaqScope,
+    /// How the non-voxel NBT skeleton is compressed. PAQ usually wins here and
+    /// is slow; zlib is the fast choice.
+    pub skeleton: SkeletonCoder,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            coder: EntropyCoder::Huffman,
+            paq_scope: PaqScope::Chunk,
+            skeleton: SkeletonCoder::Xz,
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct Stats {
+    pub region_files: usize,
+    pub regions: usize,
+    pub chunks: usize,
+    pub nbt_bytes: usize,
+    pub on_disk_payload: usize,
+    pub skeleton_bytes: usize,
+    pub skeleton_zlib_bytes: usize,
+    pub boxes: usize,
+    pub box_stream_bytes: usize,
+    pub table_bytes: usize,
+    pub archive_bytes: usize,
+    pub encode_ms: f64,
+    pub decode_ms: f64,
+}
+
+impl Stats {
+    pub fn add(&mut self, o: &Stats) {
+        self.region_files += o.region_files;
+        self.regions += o.regions;
+        self.chunks += o.chunks;
+        self.nbt_bytes += o.nbt_bytes;
+        self.on_disk_payload += o.on_disk_payload;
+        self.skeleton_bytes += o.skeleton_bytes;
+        self.skeleton_zlib_bytes += o.skeleton_zlib_bytes;
+        self.boxes += o.boxes;
+        self.box_stream_bytes += o.box_stream_bytes;
+        self.table_bytes += o.table_bytes;
+        self.archive_bytes += o.archive_bytes;
+        self.encode_ms += o.encode_ms;
+        self.decode_ms += o.decode_ms;
+    }
+}
+
+struct Interner {
+    map: HashMap<String, u16>,
+    names: Vec<String>,
+}
+
+impl Interner {
+    fn new() -> Self {
+        let mut it = Interner {
+            map: HashMap::new(),
+            names: Vec::new(),
+        };
+        it.id("minecraft:air");
+        it
+    }
+    fn id(&mut self, name: &str) -> u16 {
+        if let Some(&id) = self.map.get(name) {
+            return id;
+        }
+        let id = self.names.len() as u16;
+        self.map.insert(name.to_string(), id);
+        self.names.push(name.to_string());
+        id
+    }
+}
+
+#[derive(Clone)]
+struct ChunkRec {
+    index: u16,
+    compression: u8,
+    raw: bool,
+    nbt_len: u32,
+    skel_len: u32,
+}
+
+struct RegionRec {
+    x: i32,
+    z: i32,
+    timestamps: [u32; region::CHUNKS_PER_REGION],
+    first_chunk: u32,
+    n_chunks: u32,
+    first_section: usize,
+}
+
+fn region_dir(path: &Path) -> io::Result<PathBuf> {
+    if path.is_dir() {
+        let direct = path
+            .read_dir()?
+            .filter_map(|e| e.ok())
+            .any(|e| e.path().extension().is_some_and(|x| x == "mca"));
+        if direct {
+            return Ok(path.to_path_buf());
+        }
+        let nested = path.join("region");
+        if nested.is_dir() {
+            return Ok(nested);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("{} is not a region directory", path.display()),
+    ))
+}
+
+fn region_paths(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut v: Vec<PathBuf> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "mca"))
+        .collect();
+    v.sort();
+    Ok(v)
+}
+
+#[inline]
+fn packed_bits(n: usize) -> u32 {
+    debug_assert!(n >= 2);
+    let ceil = (usize::BITS - (n - 1).leading_zeros()).max(4);
+    ceil.min(32)
+}
+
+#[inline]
+fn longs_for(bits: u32) -> usize {
+    let per_long = 64 / bits as usize;
+    VOL.div_ceil(per_long)
+}
+
+fn unpack_indices(data: &[i64], bits: u32, out: &mut [u16; VOL]) -> bool {
+    let per_long = 64 / bits as usize;
+    let mask = (1u64 << bits) - 1;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let li = i / per_long;
+        if li >= data.len() {
+            return false;
+        }
+        let off = ((i % per_long) * bits as usize) as u32;
+        let v = (data[li] as u64) >> off;
+        *slot = (v & mask) as u16;
+    }
+    true
+}
+
+fn pack_indices(indices: &[u16; VOL], bits: u32) -> Vec<i64> {
+    let per_long = 64 / bits as usize;
+    let mut words = vec![0u64; longs_for(bits)];
+    for (i, &idx) in indices.iter().enumerate() {
+        let li = i / per_long;
+        let off = ((i % per_long) * bits as usize) as u32;
+        words[li] |= (idx as u64) << off;
+    }
+    words.into_iter().map(|w| w as i64).collect()
+}
+
+fn palette_ids(palette: &[Tag], interner: &mut Interner) -> Option<Vec<u16>> {
+    let mut ids = Vec::with_capacity(palette.len());
+    for entry in palette {
+        ids.push(interner.id(&nbt::block_state_key(entry)?));
+    }
+    Some(ids)
+}
+
+struct SectionPlan {
+    data_idx: usize,
+    boxes: Vec<Box3>,
+}
+
+fn plan_section(section: &mut Tag, interner: &mut Interner) -> Option<SectionPlan> {
+    let bc = section.get_mut("block_states")?;
+    let Tag::Compound(items) = bc else {
+        return None;
+    };
+
+    let palette_len = match items
+        .iter()
+        .find(|(k, _)| k == "palette")
+        .map(|(_, v)| v)
+        .and_then(Tag::as_list)
+    {
+        Some(p) if p.len() >= 2 => p.len(),
+        _ => return None,
+    };
+    let data_idx = items
+        .iter()
+        .position(|(k, t)| k == "data" && matches!(t, Tag::LongArray(_)))?;
+
+    let bits = packed_bits(palette_len);
+    let data = match &items[data_idx].1 {
+        Tag::LongArray(v) => v,
+        _ => unreachable!(),
+    };
+    if data.len() != longs_for(bits) {
+        return None;
+    }
+
+    let palette: Vec<u16> = items
+        .iter()
+        .find(|(k, _)| k == "palette")
+        .map(|(_, v)| v)
+        .and_then(Tag::as_list)
+        .and_then(|p| palette_ids(p, interner))?;
+
+    let mut indices = [0u16; VOL];
+    if !unpack_indices(data, bits, &mut indices) {
+        return None;
+    }
+    if indices.iter().any(|&i| i as usize >= palette_len) {
+        return None;
+    }
+    if pack_indices(&indices, bits) != *data {
+        return None;
+    }
+    // The decoder maps each global id back to the *first* palette slot with
+    // that id. If a malformed palette has duplicates and the data uses a later
+    // slot, restoring would not reproduce the original array: leave it raw.
+    let mut first_local = vec![u16::MAX; interner.names.len()];
+    for (local, &gid) in palette.iter().enumerate() {
+        if first_local[gid as usize] == u16::MAX {
+            first_local[gid as usize] = local as u16;
+        }
+    }
+    if indices
+        .iter()
+        .any(|&i| first_local[palette[i as usize] as usize] != i)
+    {
+        return None;
+    }
+
+    let mut blocks = [0u16; VOL];
+    for (b, &i) in blocks.iter_mut().zip(indices.iter()) {
+        *b = palette[i as usize];
+    }
+
+    let boxes = greedy::encode(&blocks);
+    let mut back = [0u16; VOL];
+    greedy::decode(&boxes, &mut back);
+    if back != blocks {
+        return None;
+    }
+
+    Some(SectionPlan { data_idx, boxes })
+}
+
+fn restore_section(
+    section: &mut Tag,
+    palette: &HashMap<String, u16>,
+    global_names: &[String],
+    decoder: &mut BoxSource<'_>,
+) -> Result<usize, String> {
+    let Some(bc) = section.get_mut("block_states") else {
+        return Ok(0);
+    };
+    let Tag::Compound(items) = bc else {
+        return Ok(0);
+    };
+    let sentinel_idx = items
+        .iter()
+        .position(|(k, t)| k == SENTINEL && matches!(t, Tag::Int(_)));
+    let Some(sentinel_idx) = sentinel_idx else {
+        return Ok(0);
+    };
+    let count = match items[sentinel_idx].1 {
+        Tag::Int(n) if n >= 0 => n as usize,
+        _ => return Err("bad box count".into()),
+    };
+
+    let palette_list = items
+        .iter()
+        .find(|(k, _)| k == "palette")
+        .map(|(_, v)| v)
+        .and_then(Tag::as_list)
+        .ok_or("missing palette")?;
+    if palette_list.len() < 2 {
+        return Err("box data on a single-entry palette".into());
+    }
+    let bits = packed_bits(palette_list.len());
+    let n_global = global_names.len();
+    let mut local_of = vec![u16::MAX; n_global];
+    for (local, entry) in palette_list.iter().enumerate() {
+        let key = nbt::block_state_key(entry).ok_or("bad palette entry")?;
+        let gid = *palette.get(&key).ok_or("palette entry not in archive palette")?;
+        if local_of[gid as usize] == u16::MAX {
+            local_of[gid as usize] = local as u16;
+        }
+    }
+
+    let mut blocks = [0u16; VOL];
+    let mut prev = Box3::default();
+    for _ in 0..count {
+        let b = decoder.next_box(&prev)?;
+        prev = b;
+        if b.x1 >= greedy::SEC as u16
+            || b.y1 >= greedy::SEC as u16
+            || b.z1 >= greedy::SEC as u16
+            || b.x0 > b.x1
+            || b.y0 > b.y1
+            || b.z0 > b.z1
+        {
+            return Err("box out of range".into());
+        }
+        for z in b.z0..=b.z1 {
+            for y in b.y0..=b.y1 {
+                let base = b.x0 as usize + greedy::SEC * (z as usize + greedy::SEC * y as usize);
+                for x in 0..=(b.x1 - b.x0) as usize {
+                    blocks[base + x] = b.block;
+                }
+            }
+        }
+    }
+
+    let mut indices = [0u16; VOL];
+    for (i, &g) in blocks.iter().enumerate() {
+        let local = *local_of.get(g as usize).unwrap_or(&u16::MAX);
+        indices[i] = if local != u16::MAX {
+            local
+        } else {
+            return Err(format!("global block {g} missing from section palette"));
+        };
+    }
+
+    items[sentinel_idx] = ("data".to_string(), Tag::LongArray(pack_indices(&indices, bits)));
+    Ok(count)
+}
+
+// --------------------------------------------------------------- box source
+
+enum BoxSource<'a> {
+    Huffman {
+        decoder: BoxDecoder<'a>,
+        codebook: &'a Codebook,
+    },
+    Paq {
+        model: PaqModel,
+        decoder: RangeDecoder<'a>,
+    },
+}
+
+impl BoxSource<'_> {
+    fn next_box(&mut self, prev: &Box3) -> Result<Box3, String> {
+        match self {
+            BoxSource::Huffman { decoder, codebook } => Ok(decoder.next(prev, codebook)),
+            BoxSource::Paq { model, decoder } => {
+                let syms = model.decode_box(decoder);
+                Ok(huff::box_from_symbols(&syms, prev))
+            }
+        }
+    }
+}
+
+struct BoxSymbolReader<R: BufRead> {
+    inner: R,
+    buf: [u8; huff::FIELDS],
+}
+
+impl<R: BufRead> BoxSymbolReader<R> {
+    fn new(inner: R) -> Self {
+        BoxSymbolReader {
+            inner,
+            buf: [0; huff::FIELDS],
+        }
+    }
+    fn next(&mut self) -> io::Result<[u8; huff::FIELDS]> {
+        self.inner.read_exact(&mut self.buf)?;
+        Ok(self.buf)
+    }
+}
+
+// -------------------------------------------------------------------- pack
+
+fn temp_path(kind: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("voxel-codec-{}-{n}.{kind}", std::process::id()))
+}
+
+/// Compress a region directory (or one `.mca`) into one archive.
+pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
+    let t0 = Instant::now();
+    let paths = if input.is_file() {
+        vec![input.to_path_buf()]
+    } else {
+        region_paths(&region_dir(input)?)?
+    };
+    if paths.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no .mca files found"));
+    }
+    if let Some(parent) = archive.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut interner = Interner::new();
+    let mut regions: Vec<RegionRec> = Vec::new();
+    let mut chunks: Vec<ChunkRec> = Vec::new();
+    let mut skeleton_blob: Vec<u8> = Vec::new();
+    let mut counts = [[0u32; NSYM]; FIELDS];
+    let mut section_counts: Vec<u32> = Vec::new();
+    let mut chunk_boxes: Vec<u32> = Vec::new();
+    let mut stats = Stats::default();
+
+    let temp = temp_path("boxes");
+    let mut box_out = BufWriter::new(File::create(&temp)?);
+
+    for path in &paths {
+        let Some((x, z)) = region::region_coords(path) else {
+            continue;
+        };
+        let raw = region::read_region(path)?;
+        stats.region_files += raw.file_bytes;
+        stats.regions += 1;
+        let first_chunk = chunks.len() as u32;
+        let first_section = section_counts.len();
+        let mut n_chunks = 0u32;
+
+        for chunk in raw.chunks {
+            let mut boxes_this_chunk = 0u32;
+            stats.chunks += 1;
+            stats.nbt_bytes += chunk.nbt.len();
+            stats.on_disk_payload += chunk.on_disk;
+
+            let mut rec = ChunkRec {
+                index: chunk.index,
+                compression: chunk.compression,
+                raw: true,
+                nbt_len: chunk.nbt.len() as u32,
+                skel_len: 0,
+            };
+
+            let parsed = nbt::parse(&chunk.nbt).ok().filter(|doc| {
+                // Prove the tree is byte-exact before trusting it.
+                nbt::write(doc) == chunk.nbt
+            });
+
+            if let Some(mut doc) = parsed {
+                let mut plans: Vec<Option<SectionPlan>> = Vec::new();
+                if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
+                    for section in sections {
+                        plans.push(plan_section(section, &mut interner));
+                    }
+                }
+                if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
+                    for (section, plan) in sections.iter_mut().zip(plans.iter()) {
+                        if let Some(plan) = plan {
+                            let mut prev = Box3::default();
+                            for b in &plan.boxes {
+                                let syms = huff::symbols(b, &prev);
+                                for k in 0..FIELDS {
+                                    counts[k][syms[k] as usize] += 1;
+                                }
+                                box_out.write_all(&syms)?;
+                                prev = *b;
+                            }
+                            section_counts.push(plan.boxes.len() as u32);
+                            boxes_this_chunk += plan.boxes.len() as u32;
+                            if let Tag::Compound(items) = section.get_mut("block_states").unwrap() {
+                                items[plan.data_idx] =
+                                    (SENTINEL.to_string(), Tag::Int(plan.boxes.len() as i32));
+                            }
+                        }
+                    }
+                }
+                let skel = nbt::write(&doc);
+                rec.raw = false;
+                rec.skel_len = skel.len() as u32;
+                skeleton_blob.extend_from_slice(&skel);
+            } else {
+                rec.skel_len = chunk.nbt.len() as u32;
+                skeleton_blob.extend_from_slice(&chunk.nbt);
+            }
+
+            stats.skeleton_bytes += rec.skel_len as usize;
+            chunks.push(rec);
+            chunk_boxes.push(boxes_this_chunk);
+            n_chunks += 1;
+        }
+
+        regions.push(RegionRec {
+            x,
+            z,
+            timestamps: raw.header.timestamps,
+            first_chunk,
+            n_chunks,
+            first_section,
+        });
+    }
+
+    box_out.flush()?;
+    drop(box_out);
+
+    let total_boxes: usize = section_counts.iter().map(|&n| n as usize).sum();
+    let written = fs::metadata(&temp)?.len() as usize / FIELDS;
+    if total_boxes != written {
+        let _ = fs::remove_file(&temp);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("internal box stream mismatch: {written} written, {total_boxes} referenced"),
+        ));
+    }
+    stats.boxes = total_boxes;
+
+    // Region boundaries in the flat section list, used to reset PAQ models.
+    let mut region_sections: Vec<(usize, usize)> = Vec::with_capacity(regions.len());
+    for (i, r) in regions.iter().enumerate() {
+        let end = if i + 1 < regions.len() {
+            regions[i + 1].first_section
+        } else {
+            section_counts.len()
+        };
+        region_sections.push((r.first_section, end));
+    }
+
+    let paq_params = PaqParams::default();
+    let codebook = if opts.coder == EntropyCoder::Huffman {
+        Some(Codebook::build(&counts))
+    } else {
+        None
+    };
+    let tables = codebook.as_ref().map(|c| c.lens_bytes()).unwrap_or_default();
+    stats.table_bytes = tables.len();
+
+    // Second pass: entropy-code the stored field bytes.
+    let mut reader = BoxSymbolReader::new(BufReader::with_capacity(1 << 20, File::open(&temp)?));
+    let mut streams: Vec<Vec<u8>> = Vec::new();
+    match opts.coder {
+        EntropyCoder::Huffman => {
+            let cb = codebook.as_ref().unwrap();
+            let mut enc = BoxEncoder::new();
+            for &n in &section_counts {
+                for _ in 0..n {
+                    enc.put(&reader.next()?, cb);
+                }
+            }
+            streams = enc.finish();
+        }
+        EntropyCoder::Paq => match opts.paq_scope {
+            PaqScope::Chunk => {
+                for &n in &chunk_boxes {
+                    let mut model = PaqModel::with_params(paq_params);
+                    let mut enc = RangeEncoder::new();
+                    for _ in 0..n {
+                        model.encode_box(&reader.next()?, &mut enc);
+                    }
+                    streams.push(enc.finish());
+                }
+            }
+            PaqScope::Region => {
+                for &(start, end) in &region_sections {
+                    let mut model = PaqModel::with_params(paq_params);
+                    let mut enc = RangeEncoder::new();
+                    for &n in &section_counts[start..end] {
+                        for _ in 0..n {
+                            model.encode_box(&reader.next()?, &mut enc);
+                        }
+                    }
+                    streams.push(enc.finish());
+                }
+            }
+        },
+    }
+    stats.box_stream_bytes = streams.iter().map(|s| s.len()).sum();
+    let _ = fs::remove_file(&temp);
+
+    // Compress the skeleton as one stream so chunks and regions share context.
+    let skeleton_raw_len = skeleton_blob.len();
+    let skeleton_z = match opts.skeleton {
+        SkeletonCoder::Zlib => {
+            let mut z = ZlibEncoder::new(Vec::new(), Compression::new(9));
+            z.write_all(&skeleton_blob)?;
+            z.finish()?
+        }
+        SkeletonCoder::Paq => crate::paq::encode_stream(&skeleton_blob),
+        SkeletonCoder::Xz => {
+            // xz -9e: the extreme preset is what makes the long light/palette
+            // matches across chunks pay off.
+            let stream = Stream::new_easy_encoder(9 | (1 << 31), Check::Crc64)
+                .map_err(io::Error::other)?;
+            let mut enc = XzEncoder::new_stream(Vec::new(), stream);
+            enc.write_all(&skeleton_blob)?;
+            enc.finish()?
+        }
+    };
+    stats.skeleton_zlib_bytes = skeleton_z.len();
+
+    let mut w = BufWriter::new(File::create(archive)?);
+    w.write_all(MAGIC)?;
+    w.write_all(&[VERSION])?;
+    w.write_all(&[match opts.coder {
+        EntropyCoder::Huffman => 0,
+        EntropyCoder::Paq => 1,
+    }])?;
+    w.write_all(&[match opts.paq_scope {
+        PaqScope::Chunk => 0,
+        PaqScope::Region => 1,
+    }])?;
+    w.write_all(&[match opts.skeleton {
+        SkeletonCoder::Zlib => 0,
+        SkeletonCoder::Paq => 1,
+        SkeletonCoder::Xz => 2,
+    }])?;
+    if opts.coder == EntropyCoder::Paq {
+        write_params(&mut w, paq_params)?;
+    }
+
+    put_u32(&mut w, interner.names.len() as u32)?;
+    for name in &interner.names {
+        let b = name.as_bytes();
+        if b.len() > u16::MAX as usize {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "palette name too long"));
+        }
+        w.write_all(&(b.len() as u16).to_le_bytes())?;
+        w.write_all(b)?;
+    }
+
+    if opts.coder == EntropyCoder::Huffman {
+        put_u32(&mut w, FIELDS as u32)?;
+        w.write_all(&tables)?;
+    }
+
+    put_u32(&mut w, regions.len() as u32)?;
+    for r in &regions {
+        w.write_all(&r.x.to_le_bytes())?;
+        w.write_all(&r.z.to_le_bytes())?;
+        for &ts in &r.timestamps {
+            w.write_all(&ts.to_le_bytes())?;
+        }
+        put_u32(&mut w, r.first_chunk)?;
+        put_u32(&mut w, r.n_chunks)?;
+    }
+
+    put_u32(&mut w, chunks.len() as u32)?;
+    for c in &chunks {
+        w.write_all(&c.index.to_le_bytes())?;
+        w.write_all(&[c.compression, c.raw as u8])?;
+        put_u32(&mut w, c.nbt_len)?;
+        put_u32(&mut w, c.skel_len)?;
+    }
+
+    put_u64(&mut w, skeleton_raw_len as u64)?;
+    put_u64(&mut w, skeleton_z.len() as u64)?;
+    w.write_all(&skeleton_z)?;
+
+    put_u32(&mut w, streams.len() as u32)?;
+    for s in &streams {
+        put_u64(&mut w, s.len() as u64)?;
+    }
+    for s in &streams {
+        w.write_all(s)?;
+    }
+    w.flush()?;
+
+    stats.archive_bytes = fs::metadata(archive)?.len() as usize;
+    stats.encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(stats)
+}
+
+/// Write the raw 8-bytes-per-box symbol stream, in the same order the archive
+/// uses. This is the input for the CUDA PAQ search and for offline experiments.
+pub fn dump_boxes(input: &Path, out: &Path) -> io::Result<Stats> {
+    let paths = if input.is_file() {
+        vec![input.to_path_buf()]
+    } else {
+        region_paths(&region_dir(input)?)?
+    };
+    let mut interner = Interner::new();
+    let mut stats = Stats::default();
+    let mut w = BufWriter::with_capacity(1 << 20, File::create(out)?);
+
+    for path in &paths {
+        let raw = region::read_region(path)?;
+        stats.region_files += raw.file_bytes;
+        stats.regions += 1;
+        for chunk in raw.chunks {
+            stats.chunks += 1;
+            stats.nbt_bytes += chunk.nbt.len();
+            let Ok(doc) = nbt::parse(&chunk.nbt) else { continue };
+            let Some(sections) = doc.root.get("sections").and_then(Tag::as_list) else { continue };
+            for section in sections {
+                let mut section = section.clone();
+                let Some(plan) = plan_section(&mut section, &mut interner) else { continue };
+                let mut prev = Box3::default();
+                for b in &plan.boxes {
+                    w.write_all(&huff::symbols(b, &prev))?;
+                    prev = *b;
+                }
+                stats.boxes += plan.boxes.len();
+            }
+        }
+    }
+    w.flush()?;
+    stats.archive_bytes = fs::metadata(out)?.len() as usize;
+    Ok(stats)
+}
+
+// ------------------------------------------------------------------ unpack
+
+struct Rd<'a> {
+    b: &'a [u8],
+    p: usize,
+}
+
+impl<'a> Rd<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        Rd { b, p: 0 }
+    }
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        let e = self.p.checked_add(n).ok_or_else(bad)?;
+        if e > self.b.len() {
+            return Err(bad());
+        }
+        let s = &self.b[self.p..e];
+        self.p = e;
+        Ok(s)
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> io::Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn i32(&mut self) -> io::Result<i32> {
+        Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+}
+
+fn bad() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "truncated or corrupt archive")
+}
+
+/// Decompress one archive into a directory of `.mca` files.
+pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
+    let t0 = Instant::now();
+    let buf = fs::read(archive)?;
+    let mut r = Rd::new(&buf);
+    if r.take(4)? != MAGIC {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a voxel-codec archive"));
+    }
+    if r.u8()? != VERSION {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported archive version"));
+    }
+    let coder = match r.u8()? {
+        0 => EntropyCoder::Huffman,
+        1 => EntropyCoder::Paq,
+        _ => return Err(bad()),
+    };
+    let scope = match r.u8()? {
+        0 => PaqScope::Chunk,
+        1 => PaqScope::Region,
+        _ => return Err(bad()),
+    };
+    let skeleton_coder = match r.u8()? {
+        0 => SkeletonCoder::Zlib,
+        1 => SkeletonCoder::Paq,
+        2 => SkeletonCoder::Xz,
+        _ => return Err(bad()),
+    };
+    let paq_params = if coder == EntropyCoder::Paq {
+        Some(read_params(&mut r)?)
+    } else {
+        None
+    };
+
+    let n_palette = r.u32()? as usize;
+    let mut names = Vec::with_capacity(n_palette);
+    let mut palette = HashMap::with_capacity(n_palette);
+    for i in 0..n_palette {
+        let n = r.u16()? as usize;
+        let s = std::str::from_utf8(r.take(n)?)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "palette name is not UTF-8"))?
+            .to_string();
+        palette.insert(s.clone(), i as u16);
+        names.push(s);
+    }
+
+    let mut codebook = None;
+    if coder == EntropyCoder::Huffman {
+        let n_fields = r.u32()? as usize;
+        if n_fields != FIELDS {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "field count mismatch"));
+        }
+        let tables = r.take(FIELDS * NSYM)?;
+        codebook = Some(
+            Codebook::from_lens(tables)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad Huffman tables"))?,
+        );
+    }
+
+    let n_regions = r.u32()? as usize;
+    struct R {
+        x: i32,
+        z: i32,
+        timestamps: [u32; region::CHUNKS_PER_REGION],
+        first: usize,
+        n: usize,
+    }
+    let mut regions = Vec::with_capacity(n_regions);
+    for _ in 0..n_regions {
+        let x = r.i32()?;
+        let z = r.i32()?;
+        let mut ts = [0u32; region::CHUNKS_PER_REGION];
+        for slot in &mut ts {
+            *slot = r.u32()?;
+        }
+        let first = r.u32()? as usize;
+        let n = r.u32()? as usize;
+        regions.push(R {
+            x,
+            z,
+            timestamps: ts,
+            first,
+            n,
+        });
+    }
+
+    let n_chunks = r.u32()? as usize;
+    struct C {
+        index: u16,
+        compression: u8,
+        raw: bool,
+        nbt_len: u32,
+        skel_len: u32,
+    }
+    let mut chunks = Vec::with_capacity(n_chunks);
+    for _ in 0..n_chunks {
+        let index = r.u16()?;
+        let compression = r.u8()?;
+        let raw = match r.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(bad()),
+        };
+        let nbt_len = r.u32()?;
+        let skel_len = r.u32()?;
+        chunks.push(C {
+            index,
+            compression,
+            raw,
+            nbt_len,
+            skel_len,
+        });
+    }
+
+    let skel_raw_len = r.u64()? as usize;
+    let skel_z_len = r.u64()? as usize;
+    let skel_z = r.take(skel_z_len)?;
+    let skeleton = match skeleton_coder {
+        SkeletonCoder::Zlib => {
+            let mut v = Vec::new();
+            ZlibDecoder::new(skel_z).read_to_end(&mut v)?;
+            v
+        }
+        SkeletonCoder::Paq => crate::paq::decode_stream(skel_z, skel_raw_len),
+        SkeletonCoder::Xz => {
+            let mut v = Vec::new();
+            XzDecoder::new(skel_z).read_to_end(&mut v)?;
+            v
+        }
+    };
+
+    let n_streams = r.u32()? as usize;
+    if coder == EntropyCoder::Huffman && n_streams != FIELDS {
+        return Err(bad());
+    }
+    if coder == EntropyCoder::Paq {
+        let want = match scope {
+            PaqScope::Region => n_regions,
+            PaqScope::Chunk => n_chunks,
+        };
+        if n_streams != want {
+            return Err(bad());
+        }
+    }
+    let mut lens = vec![0usize; n_streams];
+    for l in &mut lens {
+        *l = r.u64()? as usize;
+    }
+    let rest_len = r.b.len() - r.p;
+    let mut rest = r.take(rest_len)?;
+    let mut stream_slices: Vec<&[u8]> = Vec::with_capacity(n_streams);
+    for &len in &lens {
+        if rest.len() < len {
+            return Err(bad());
+        }
+        let (a, b) = rest.split_at(len);
+        stream_slices.push(a);
+        rest = b;
+    }
+
+    let mut stats = Stats {
+        archive_bytes: buf.len(),
+        regions: n_regions,
+        chunks: n_chunks,
+        ..Stats::default()
+    };
+    let mut skel_pos = 0usize;
+
+    // One persistent coder state. Huffman streams run across the whole world;
+    // a world-scope PAQ model does too, while a region-scope PAQ gets a fresh
+    // model and stream per region.
+    let mut world_source: Option<BoxSource<'_>> = match coder {
+        EntropyCoder::Huffman => Some(BoxSource::Huffman {
+            decoder: BoxDecoder::new(std::array::from_fn(|k| stream_slices[k])),
+            codebook: codebook.as_ref().unwrap(),
+        }),
+        EntropyCoder::Paq => None,
+    };
+
+    if regions.iter().any(|r| r.first.checked_add(r.n).map_or(true, |e| e > chunks.len())) {
+        return Err(bad());
+    }
+    fs::create_dir_all(out_dir)?;
+    for (ri, reg) in regions.iter().enumerate() {
+        let mut region_source = if coder == EntropyCoder::Paq && scope == PaqScope::Region {
+            Some(BoxSource::Paq {
+                model: PaqModel::new(),
+                decoder: RangeDecoder::new(stream_slices[ri]),
+            })
+        } else {
+            None
+        };
+
+        let mut out_chunks: Vec<(u16, u8, Vec<u8>)> = Vec::with_capacity(reg.n);
+        for (ci, c) in chunks[reg.first..reg.first + reg.n].iter().enumerate() {
+            let end = skel_pos + c.skel_len as usize;
+            if end > skeleton.len() {
+                return Err(bad());
+            }
+            let skel = &skeleton[skel_pos..end];
+            skel_pos = end;
+            stats.skeleton_bytes += skel.len();
+
+            let mut chunk_source = if coder == EntropyCoder::Paq && scope == PaqScope::Chunk {
+                Some(BoxSource::Paq {
+                    model: PaqModel::with_params(paq_params.unwrap()),
+                    decoder: RangeDecoder::new(stream_slices[reg.first + ci]),
+                })
+            } else {
+                None
+            };
+            let nbt = if c.raw {
+                skel.to_vec()
+            } else {
+                let mut doc = nbt::parse(skel)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                let source: &mut BoxSource<'_> = match region_source.as_mut() {
+                    Some(s) => s,
+                    None => match chunk_source.as_mut() {
+                        Some(s) => s,
+                        None => world_source.as_mut().unwrap(),
+                    },
+                };
+                if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
+                    for section in sections {
+                        let n = restore_section(section, &palette, &names, source)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        stats.boxes += n;
+                    }
+                }
+                nbt::write(&doc)
+            };
+            if nbt.len() != c.nbt_len as usize {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "chunk {} decoded to {} bytes, expected {}",
+                        c.index,
+                        nbt.len(),
+                        c.nbt_len
+                    ),
+                ));
+            }
+            stats.nbt_bytes += nbt.len();
+            out_chunks.push((c.index, c.compression, nbt));
+        }
+        let outs: Vec<OutChunk<'_>> = out_chunks
+            .iter()
+            .map(|(index, compression, nbt)| OutChunk {
+                index: *index,
+                compression: *compression,
+                nbt,
+            })
+            .collect();
+        let path = out_dir.join(region::region_filename(reg.x, reg.z));
+        region::write_region(&path, &header_for(reg.timestamps), &outs)?;
+    }
+
+    stats.decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(stats)
+}
+
+fn write_params(w: &mut impl Write, p: PaqParams) -> io::Result<()> {
+    for v in [
+        p.table_bits as u16,
+        p.orders as u16,
+        p.cross as u16,
+        p.block_ctx as u16,
+        p.apm as u16,
+        p.apm_blend as u16,
+        p.apm_rate_shift as u16,
+        p.lr_shift as u16,
+        p.rate_shift as u16,
+        p.weight_init as u16,
+    ] {
+        put_u16(w, v)?;
+    }
+    Ok(())
+}
+
+fn read_params(r: &mut Rd<'_>) -> io::Result<PaqParams> {
+    let v: Vec<u16> = (0..10).map(|_| r.u16()).collect::<io::Result<_>>()?;
+    let p = PaqParams {
+        table_bits: v[0] as u32,
+        orders: v[1] as usize,
+        cross: v[2] as usize,
+        block_ctx: v[3] != 0,
+        apm: v[4] != 0,
+        apm_blend: v[5] as i32,
+        apm_rate_shift: v[6] as i32,
+        lr_shift: v[7] as i32,
+        rate_shift: v[8] as i32,
+        weight_init: v[9] as i32,
+    };
+    if !p.validate() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "bad PAQ params"));
+    }
+    Ok(p)
+}
+
+fn header_for(timestamps: [u32; region::CHUNKS_PER_REGION]) -> Header {
+    Header {
+        locations: [0; region::CHUNKS_PER_REGION],
+        timestamps,
+    }
+}
+
+fn put_u16(w: &mut impl Write, v: u16) -> io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+fn put_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+fn put_u64(w: &mut impl Write, v: u64) -> io::Result<()> {
+    w.write_all(&v.to_le_bytes())
+}
+
+#[derive(Default)]
+pub struct VerifyReport {
+    pub files: usize,
+    pub chunks: usize,
+    pub mismatches: usize,
+    pub nbt_bytes: usize,
+    pub archive_bytes: usize,
+    pub encode_ms: f64,
+    pub decode_ms: f64,
+    pub compare_ms: f64,
+}
+
+/// Pack the whole input, unpack it, and compare every decompressed chunk byte
+/// for byte. Timestamps and the present-chunk set are compared too.
+pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
+    let t_cmp = Instant::now();
+    let archive = temp_path("voxc");
+    let out_dir = temp_path("decoded");
+    let s = pack(input, &archive, opts)?;
+    let d = unpack(&archive, &out_dir)?;
+
+    let paths: Vec<PathBuf> = if input.is_file() {
+        vec![input.to_path_buf()]
+    } else {
+        region_paths(&region_dir(input)?)?
+    };
+    let mut rep = VerifyReport {
+        encode_ms: s.encode_ms,
+        decode_ms: d.decode_ms,
+        archive_bytes: s.archive_bytes,
+        ..VerifyReport::default()
+    };
+    for path in paths {
+        let orig = region::read_region(&path)?;
+        let (x, z) = region::region_coords(&path).unwrap();
+        let back = region::read_region(&out_dir.join(region::region_filename(x, z)))?;
+        rep.files += 1;
+        rep.chunks += orig.chunks.len();
+        rep.nbt_bytes += orig.chunks.iter().map(|c| c.nbt.len()).sum::<usize>();
+        if orig.header.timestamps != back.header.timestamps {
+            rep.mismatches += 1;
+        }
+        let mut by_index: HashMap<u16, &[u8]> = HashMap::new();
+        for c in &back.chunks {
+            by_index.insert(c.index, &c.nbt);
+        }
+        for c in &orig.chunks {
+            match by_index.get(&c.index) {
+                Some(nbt) if *nbt == c.nbt.as_slice() => {}
+                _ => rep.mismatches += 1,
+            }
+        }
+        if orig.chunks.len() != back.chunks.len() {
+            rep.mismatches += 1;
+        }
+    }
+    rep.compare_ms = t_cmp.elapsed().as_secs_f64() * 1000.0;
+    let _ = fs::remove_file(&archive);
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(rep)
+}

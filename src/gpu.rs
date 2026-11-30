@@ -1,0 +1,331 @@
+//! Rust side of the CUDA PAQ FFI, plus the random-configuration search.
+//!
+//! The CUDA library (`libpaq_cuda.so`) exports one function per device. Rust
+//! loads it with `libloading`, so the codec still builds and runs without CUDA
+//! installed; the GPU path is opt-in by passing a library path.
+//!
+//! `gpu-search` generates random GPU-compatible PAQ configurations, splits them
+//! across devices, encodes the box stream through the C ABI, and ranks the
+//! configurations by compressed size. No Python is involved.
+
+use std::ffi::c_char;
+use std::io;
+use std::path::Path;
+
+use libloading::{Library, Symbol};
+
+use crate::paq::PaqParams;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PaqCfgC {
+    table_bits: i32,
+    orders: i32,
+    cross: i32,
+    block_ctx: i32,
+    lr_shift: i32,
+    rate_shift: i32,
+    weight_init: i32,
+    apm: i32,
+}
+
+type EncodeFn = unsafe extern "C" fn(
+    *const u8,
+    u64,
+    *const u64,
+    i32,
+    *const PaqCfgC,
+    i32,
+    *mut u8,
+    *const u64,
+    u64,
+    *mut u64,
+    *mut c_char,
+    i32,
+) -> i32;
+
+fn cfg_from(p: PaqParams) -> PaqCfgC {
+    PaqCfgC {
+        table_bits: p.table_bits as i32,
+        orders: p.orders as i32,
+        cross: p.cross as i32,
+        block_ctx: p.block_ctx as i32,
+        lr_shift: p.lr_shift,
+        rate_shift: p.rate_shift,
+        weight_init: p.weight_init,
+        apm: p.apm as i32,
+    }
+}
+
+fn validate_gpu(p: &PaqParams) -> Result<(), String> {
+    if p.apm {
+        return Err("the CUDA model does not implement APM".into());
+    }
+    if p.table_bits > 15 {
+        return Err("CUDA search tables are capped at 15 bits".into());
+    }
+    if p.orders + p.cross > 10 {
+        return Err("too many context models for the CUDA kernel".into());
+    }
+    if !p.validate() {
+        return Err(format!("invalid PAQ params: {p:?}"));
+    }
+    Ok(())
+}
+
+/// Encode chunks with one configuration on one CUDA device.
+///
+/// `data` is the concatenated 8-bytes-per-box stream. `box_offsets` has
+/// `chunks + 1` entries and is measured in boxes. Returns the compressed size
+/// of every chunk.
+pub fn encode_chunk_lens(
+    lib_path: &Path,
+    data: &[u8],
+    box_offsets: &[u64],
+    device: i32,
+    params: PaqParams,
+) -> io::Result<Vec<u64>> {
+    validate_gpu(&params).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if box_offsets.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let n_chunks = box_offsets.len() - 1;
+    let mut out_offsets = Vec::with_capacity(n_chunks);
+    let mut total = 0u64;
+    for i in 0..n_chunks {
+        let boxes = box_offsets[i + 1].saturating_sub(box_offsets[i]);
+        out_offsets.push(total);
+        // A range-coded stream is at most 8 bytes per symbol in the worst
+        // case; 9 bytes per box leaves room for the 5-byte flush.
+        total = total
+            .checked_add(boxes.saturating_mul(9).saturating_add(16))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "output size overflow"))?;
+    }
+    let mut out = vec![0u8; total as usize];
+    let mut lens = vec![0u64; n_chunks];
+    let cfg = cfg_from(params);
+
+    // Keep the library alive for the duration of the call.
+    let lib = unsafe { Library::new(lib_path) }.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("cannot load {}: {e}", lib_path.display()),
+        )
+    })?;
+    let func: Symbol<EncodeFn> =
+        unsafe { lib.get(b"paq_encode_chunks_cuda\0") }.map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("paq_encode_chunks_cuda missing: {e}"),
+            )
+        })?;
+    let mut err = [0i8; 512];
+    let rc = unsafe {
+        func(
+            data.as_ptr(),
+            data.len() as u64,
+            box_offsets.as_ptr(),
+            n_chunks as i32,
+            &cfg,
+            device,
+            out.as_mut_ptr(),
+            out_offsets.as_ptr(),
+            total,
+            lens.as_mut_ptr(),
+            err.as_mut_ptr() as *mut c_char,
+            err.len() as i32,
+        )
+    };
+    if rc != 0 {
+        let msg = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("CUDA PAQ failed ({rc}): {msg}"),
+        ));
+    }
+    Ok(lens)
+}
+
+/// Deterministic xorshift for configuration sampling; no external RNG.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn range(&mut self, lo: u64, hi: u64) -> u64 {
+        lo + self.next() % (hi - lo + 1)
+    }
+    fn choice<T: Copy>(&mut self, v: &[T]) -> T {
+        v[(self.next() as usize) % v.len()]
+    }
+}
+
+/// The baseline configuration, then `n - 1` random GPU-compatible configs.
+pub fn random_configs(n: usize, seed: u64) -> Vec<PaqParams> {
+    let mut out = Vec::with_capacity(n);
+    if n == 0 {
+        return out;
+    }
+    out.push(crate::codec::GPU_PARAMS);
+    let mut rng = Rng(seed | 1);
+    while out.len() < n {
+        out.push(PaqParams {
+            table_bits: rng.range(11, 15) as u32,
+            orders: rng.range(2, 6) as usize,
+            cross: rng.range(0, 4) as usize,
+            block_ctx: rng.range(0, 1) == 1,
+            lr_shift: rng.range(10, 15) as i32,
+            rate_shift: rng.range(1, 4) as i32,
+            weight_init: rng.choice(&[0, 2048, 4096, 8192, 12000, 16384]),
+            apm: false,
+            apm_blend: 0,
+            apm_rate_shift: 6,
+        });
+    }
+    out
+}
+
+/// One configuration's result over the sampled stream.
+#[derive(Clone, Debug)]
+pub struct SearchRow {
+    pub id: usize,
+    pub params: PaqParams,
+    pub bytes: u64,
+    pub boxes: u64,
+}
+
+impl SearchRow {
+    pub fn bits_per_box(&self) -> f64 {
+        8.0 * self.bytes as f64 / self.boxes.max(1) as f64
+    }
+}
+
+/// Encode every config over the sampled box stream, split across `gpus`
+/// devices, and return rows sorted by compressed size.
+pub fn search(
+    lib_path: &Path,
+    data: &[u8],
+    total_boxes: u64,
+    configs: Vec<PaqParams>,
+    chunk_boxes: u64,
+    gpus: usize,
+) -> io::Result<Vec<SearchRow>> {
+    if chunk_boxes == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "chunk-boxes must be > 0"));
+    }
+    let n_chunks = ((total_boxes + chunk_boxes - 1) / chunk_boxes) as usize;
+    if n_chunks == 0 {
+        return Ok(Vec::new());
+    }
+    let mut offsets = Vec::with_capacity(n_chunks + 1);
+    offsets.push(0);
+    for i in 1..n_chunks {
+        offsets.push((i as u64 * chunk_boxes).min(total_boxes));
+    }
+    offsets.push(total_boxes);
+
+    let gpus = gpus.max(1);
+    let mut rows = Vec::with_capacity(configs.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for g in 0..gpus {
+            let slice = &configs[g..];
+            let chunk: Vec<(usize, PaqParams)> = slice
+                .iter()
+                .enumerate()
+                .step_by(gpus)
+                .map(|(i, &p)| (g + i, p))
+                .collect();
+            if chunk.is_empty() {
+                continue;
+            }
+            let data = data;
+            let offsets = &offsets;
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::with_capacity(chunk.len());
+                for (id, params) in chunk {
+                    match encode_chunk_lens(lib_path, data, offsets, g as i32, params) {
+                        Ok(lens) => {
+                            let bytes: u64 = lens.iter().sum();
+                            out.push(Ok(SearchRow {
+                                id,
+                                params,
+                                bytes,
+                                boxes: total_boxes,
+                            }));
+                        }
+                        Err(e) => out.push(Err(e)),
+                    }
+                }
+                out
+            }));
+        }
+        for h in handles {
+            for r in h.join().expect("search thread panicked") {
+                rows.push(r?);
+            }
+        }
+        Ok::<(), io::Error>(())
+    })?;
+    rows.sort_by_key(|r| r.bytes);
+    Ok(rows)
+}
+
+/// Convenience wrapper used by the CLI: generate configs and search.
+pub fn random_search(
+    lib_path: &Path,
+    data: &[u8],
+    n_configs: usize,
+    seed: u64,
+    chunk_boxes: u64,
+    gpus: usize,
+) -> io::Result<Vec<SearchRow>> {
+    if data.len() % 8 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "box stream length is not a multiple of 8",
+        ));
+    }
+    let total_boxes = (data.len() / 8) as u64;
+    let configs = random_configs(n_configs, seed);
+    search(lib_path, data, total_boxes, configs, chunk_boxes, gpus)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_configs_are_gpu_compatible() {
+        let v = random_configs(64, 1234);
+        assert_eq!(v.len(), 64);
+        assert_eq!(v[0].apm, false);
+        for p in &v {
+            assert!(!p.apm);
+            assert!(p.table_bits >= 11 && p.table_bits <= 15);
+            assert!(p.orders >= 2 && p.orders <= 6);
+            assert!(p.cross <= 4);
+            assert!(p.validate());
+        }
+    }
+
+    #[test]
+    fn missing_library_is_a_clean_error() {
+        let r = encode_chunk_lens(
+            Path::new("/definitely/not/libpaq_cuda.so"),
+            &[0u8; 8],
+            &[0, 1],
+            0,
+            crate::codec::GPU_PARAMS,
+        );
+        assert!(r.is_err());
+    }
+}

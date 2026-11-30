@@ -1,0 +1,15 @@
+# Rust build output
+/target/
+
+# Local sample data and generated archives (large binaries)
+/worlds/
+*.voxc
+*.boxes
+*.so
+*.mca
+
+# Generated GPU search output
+/gpu/results/
+
+# macOS
+.DS_Store
