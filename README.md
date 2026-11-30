@@ -48,10 +48,11 @@ cargo run --release --features cuda -- pack <region-dir> out.voxc \
   --transform boxes --coder paq --paq-scope chunk \
   --gpu-lib /path/to/libpaq_cuda.so --gpus 1
 
-# Dump uncompressed NBT and search PAQ configurations over it
-voxel-codec dump-nbt <region-dir> world.nbt
+# Dump transformed NBT with Minecraft-chunk offsets, then search PAQ
+voxel-codec dump-nbt <region-dir> world.nbt --transform idxy
 cargo run --release --features cuda -- gpu-search world.nbt \
-  --mode bytes --lib /path/to/libpaq_cuda.so --configs 64 --gpus 1
+  --offsets world.nbt.chunks --mode bytes \
+  --lib /path/to/libpaq_cuda.so --configs 64 --gpus 1
 
 # GPU PAQ configuration search over box symbols
 cargo run --release --features cuda -- gpu-search world.boxes \
