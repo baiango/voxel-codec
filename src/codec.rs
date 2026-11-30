@@ -46,6 +46,8 @@ use crate::region::{self, Header, OutChunk};
 const MAGIC: &[u8; 4] = b"VOXC";
 const VERSION: u8 = 6;
 const SENTINEL: &str = "__data_boxes";
+const RLE1: &str = "__data_rle1";
+const RLE2: &str = "__data_rle2";
 
 /// The model configuration implemented by the CUDA encoder: the PAQ core
 /// without APM, 15-bit tables. Rust uses the same `PaqParams` to decode.
@@ -78,6 +80,14 @@ pub enum PaqScope {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transform {
+    None,
+    Boxes,
+    Rle1,
+    Rle2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SkeletonCoder {
     Zlib,
     Paq,
@@ -91,10 +101,9 @@ pub struct Options {
     /// How the non-voxel NBT skeleton is compressed. PAQ usually wins here and
     /// is slow; zlib is the fast choice.
     pub skeleton: SkeletonCoder,
-    /// Replace section `data` arrays with greedy boxes. Off by default: on the
-    /// real overworld, xz over the complete NBT is smaller than any box
-    /// configuration measured (19.44 MB vs 27.06 MB at the best threshold).
-    pub transform: bool,
+    /// Section transform. `None` keeps the complete NBT; the transform variants
+    /// are opt-in because xz over complete NBT was smaller on the real world.
+    pub transform: Transform,
     /// Encode the per-chunk PAQ streams with the CUDA library named by
     /// `VOXC_PAQ_LIB`. Requires the `cuda` feature, boxes, and chunk scope.
     pub gpu: bool,
@@ -106,7 +115,7 @@ impl Default for Options {
             coder: EntropyCoder::Huffman,
             paq_scope: PaqScope::Chunk,
             skeleton: SkeletonCoder::Xz,
-            transform: false,
+            transform: Transform::None,
             gpu: false,
         }
     }
@@ -347,6 +356,83 @@ fn plan_section(section: &mut Tag, interner: &mut Interner) -> Option<SectionPla
     Some(SectionPlan { data_idx, boxes })
 }
 
+fn rle_encode(indices: &[u16; VOL], mode: u8) -> Option<Vec<u8>> {
+    let (max_run, max_idx) = if mode == 1 { (16usize, 15u16) } else { (256usize, 255u16) };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < VOL {
+        let v = indices[i];
+        if v > max_idx {
+            return None;
+        }
+        let mut n = 1;
+        while i + n < VOL && indices[i + n] == v && n < max_run {
+            n += 1;
+        }
+        if mode == 1 {
+            out.push((((n - 1) as u8) << 4) | v as u8);
+        } else {
+            out.push((n - 1) as u8);
+            out.push(v as u8);
+        }
+        i += n;
+    }
+    Some(out)
+}
+
+/// Replace a section's packed indices with a 1-byte or 2-byte run stream.
+fn plan_rle(section: &mut Tag, mode: u8) -> bool {
+    let Some(bc) = section.get_mut("block_states") else {
+        return false;
+    };
+    let Tag::Compound(items) = bc else {
+        return false;
+    };
+    let limit = if mode == 1 { 16 } else { 256 };
+    let palette_len = match items
+        .iter()
+        .find(|(k, _)| k == "palette")
+        .map(|(_, v)| v)
+        .and_then(Tag::as_list)
+    {
+        Some(p) if p.len() >= 2 && p.len() <= limit => p.len(),
+        _ => return false,
+    };
+    let Some(data_idx) = items
+        .iter()
+        .position(|(k, t)| k == "data" && matches!(t, Tag::LongArray(_)))
+    else {
+        return false;
+    };
+    let bits = packed_bits(palette_len);
+    let data = match &items[data_idx].1 {
+        Tag::LongArray(v) => v,
+        _ => unreachable!(),
+    };
+    if data.len() != longs_for(bits) {
+        return false;
+    }
+    let mut indices = [0u16; VOL];
+    if !unpack_indices(data, bits, &mut indices) {
+        return false;
+    }
+    if indices.iter().any(|&i| i as usize >= palette_len) {
+        return false;
+    }
+    if pack_indices(&indices, bits) != *data {
+        return false;
+    }
+    let Some(bytes) = rle_encode(&indices, mode) else {
+        return false;
+    };
+    let key = if mode == 1 { RLE1 } else { RLE2 };
+    items[data_idx] = (
+        key.to_string(),
+        Tag::ByteArray(bytes.into_iter().map(|b| b as i8).collect()),
+    );
+    true
+}
+
 fn restore_section(
     section: &mut Tag,
     palette: &HashMap<String, u16>,
@@ -359,6 +445,65 @@ fn restore_section(
     let Tag::Compound(items) = bc else {
         return Ok(0);
     };
+    for (key, mode) in [(RLE1, 1u8), (RLE2, 2u8)] {
+        let Some(pos) = items
+            .iter()
+            .position(|(k, t)| k == key && matches!(t, Tag::ByteArray(_)))
+        else {
+            continue;
+        };
+        let palette_list = items
+            .iter()
+            .find(|(k, _)| k == "palette")
+            .map(|(_, v)| v)
+            .and_then(Tag::as_list)
+            .ok_or("missing palette")?;
+        let limit = if mode == 1 { 16 } else { 256 };
+        if palette_list.len() < 2 || palette_list.len() > limit {
+            return Err("RLE run data with an out-of-range palette".into());
+        }
+        let bytes = match &items[pos].1 {
+            Tag::ByteArray(v) => v,
+            _ => unreachable!(),
+        };
+        let mut indices = [0u16; VOL];
+        let mut at = 0usize;
+        if mode == 1 {
+            for &b in bytes {
+                let b = b as u8;
+                let n = ((b >> 4) + 1) as usize;
+                let v = (b & 0xF) as u16;
+                if v as usize >= palette_list.len() || at + n > VOL {
+                    return Err("bad 1-byte RLE run".into());
+                }
+                for _ in 0..n {
+                    indices[at] = v;
+                    at += 1;
+                }
+            }
+        } else {
+            if bytes.len() % 2 != 0 {
+                return Err("odd 2-byte RLE stream".into());
+            }
+            for pair in bytes.chunks_exact(2) {
+                let n = (pair[0] as u8 as usize) + 1;
+                let v = pair[1] as u8 as u16;
+                if v as usize >= palette_list.len() || at + n > VOL {
+                    return Err("bad 2-byte RLE run".into());
+                }
+                for _ in 0..n {
+                    indices[at] = v;
+                    at += 1;
+                }
+            }
+        }
+        if at != VOL {
+            return Err("RLE stream does not cover the section".into());
+        }
+        let bits = packed_bits(palette_list.len());
+        items[pos] = ("data".to_string(), Tag::LongArray(pack_indices(&indices, bits)));
+        return Ok(0);
+    }
     let sentinel_idx = items
         .iter()
         .position(|(k, t)| k == SENTINEL && matches!(t, Tag::Int(_)));
@@ -534,7 +679,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 skel_len: 0,
             };
 
-            let parsed = if opts.transform {
+            let parsed = if opts.transform != Transform::None {
                 nbt::parse(&chunk.nbt).ok().filter(|doc| {
                     // Prove the tree is byte-exact before trusting it.
                     nbt::write(doc) == chunk.nbt
@@ -544,30 +689,39 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
             };
 
             if let Some(mut doc) = parsed {
-                let mut plans: Vec<Option<SectionPlan>> = Vec::new();
-                if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
-                    for section in sections {
-                        plans.push(plan_section(section, &mut interner));
+                if opts.transform == Transform::Boxes {
+                    let mut plans: Vec<Option<SectionPlan>> = Vec::new();
+                    if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
+                        for section in sections {
+                            plans.push(plan_section(section, &mut interner));
+                        }
                     }
-                }
-                if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
-                    for (section, plan) in sections.iter_mut().zip(plans.iter()) {
-                        if let Some(plan) = plan {
-                            let mut prev = Box3::default();
-                            for b in &plan.boxes {
-                                let syms = huff::symbols(b, &prev);
-                                for k in 0..FIELDS {
-                                    counts[k][syms[k] as usize] += 1;
+                    if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
+                        for (section, plan) in sections.iter_mut().zip(plans.iter()) {
+                            if let Some(plan) = plan {
+                                let mut prev = Box3::default();
+                                for b in &plan.boxes {
+                                    let syms = huff::symbols(b, &prev);
+                                    for k in 0..FIELDS {
+                                        counts[k][syms[k] as usize] += 1;
+                                    }
+                                    box_out.write_all(&syms)?;
+                                    prev = *b;
                                 }
-                                box_out.write_all(&syms)?;
-                                prev = *b;
+                                section_counts.push(plan.boxes.len() as u32);
+                                boxes_this_chunk += plan.boxes.len() as u32;
+                                if let Tag::Compound(items) = section.get_mut("block_states").unwrap() {
+                                    items[plan.data_idx] =
+                                        (SENTINEL.to_string(), Tag::Int(plan.boxes.len() as i32));
+                                }
                             }
-                            section_counts.push(plan.boxes.len() as u32);
-                            boxes_this_chunk += plan.boxes.len() as u32;
-                            if let Tag::Compound(items) = section.get_mut("block_states").unwrap() {
-                                items[plan.data_idx] =
-                                    (SENTINEL.to_string(), Tag::Int(plan.boxes.len() as i32));
-                            }
+                        }
+                    }
+                } else {
+                    let mode = if opts.transform == Transform::Rle1 { 1 } else { 2 };
+                    if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
+                        for section in sections {
+                            plan_rle(section, mode);
                         }
                     }
                 }
@@ -637,7 +791,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     // Second pass: entropy-code the stored field bytes.
     let mut streams: Vec<Vec<u8>> = Vec::new();
     if opts.gpu {
-        if !opts.transform
+        if opts.transform != Transform::Boxes
             || opts.coder != EntropyCoder::Paq
             || opts.paq_scope != PaqScope::Chunk
         {

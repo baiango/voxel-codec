@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use voxel_codec::codec::{self, EntropyCoder, Options, PaqScope, SkeletonCoder, Stats};
+use voxel_codec::codec::{
+    self, EntropyCoder, Options, PaqScope, SkeletonCoder, Stats, Transform,
+};
 use voxel_codec::region;
 
 fn human(n: usize) -> String {
@@ -102,8 +104,7 @@ fn usage() {
          \x20 --paq-scope chunk|region   PAQ model reset per chunk or per region\n\
          \x20                            (default chunk)\n\
          \x20 --skeleton zlib|xz|paq    codec for non-voxel NBT (default xz)\n\
-         \x20 --transform boxes|none     replace section data with greedy boxes\n\
-         \x20                            (default none; xz on full NBT is smaller)\n\
+         \x20 --transform none|boxes|rle1|rle2  section transform (default none; xz on full NBT is smaller)\n\
          \x20 --gpu-lib <libpaq_cuda.so>  encode per-chunk PAQ streams on CUDA\n\
          \x20 --gpus <n>                devices to use for --gpu-lib (default 1)"
     );
@@ -135,10 +136,12 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
             }
             "--transform" => {
                 i += 1;
-                let v = args.get(i).ok_or("--transform needs boxes|none")?;
+                let v = args.get(i).ok_or("--transform needs none|boxes|rle1|rle2")?;
                 opts.transform = match v.as_str() {
-                    "boxes" => true,
-                    "none" => false,
+                    "none" => Transform::None,
+                    "boxes" => Transform::Boxes,
+                    "rle1" => Transform::Rle1,
+                    "rle2" => Transform::Rle2,
                     _ => return Err(format!("unknown transform {v}")),
                 };
             }
@@ -147,7 +150,7 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
                 let v = args.get(i).ok_or("--gpu-lib needs a path")?;
                 std::env::set_var("VOXC_PAQ_LIB", v);
                 opts.gpu = true;
-                opts.transform = true;
+                opts.transform = Transform::Boxes;
             }
             "--gpus" => {
                 i += 1;

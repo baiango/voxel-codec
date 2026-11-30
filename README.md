@@ -9,10 +9,14 @@ byte-exact stream and compressed with `xz -9e`. On `New World` that is
 **19.28 MB** against 32.49 MB of Minecraft zlib payloads and 52.59 MB of
 `.mca` files.
 
-An optional box transform (`--transform boxes`) replaces each section's packed
-`data` array with greedy 3-D boxes, entropy-coded by Huffman or PAQ. It is off
-by default because the measurements say it loses: the best box configuration
-found was 27.06 MB, and the ordinary PAQ variants were 28.86-31.67 MB.
+Optional section transforms:
+* `--transform boxes`: greedy 3-D boxes, entropy-coded by Huffman or PAQ.
+* `--transform rle1` / `rle2`: 1-byte or 2-byte run-length encoding of the
+  section palette indices.
+
+All are off by default because the measurements say they lose: the best box
+configuration found was 27.06 MB, RLE2 was 19.50 MB, and xz over the complete
+NBT is 19.28 MB.
 
 ## Usage
 
@@ -28,6 +32,9 @@ cargo run --release -- unpack "New World.voxc" /tmp/region-out
 # Pack + unpack + compare every decompressed chunk
 cargo run --release -- verify \
   "worlds/New World/dimensions/minecraft/overworld/region"
+
+# Optional 2-byte RLE transform
+cargo run --release -- pack <region-dir> <out.voxc> --transform rle2
 
 # Optional box transform + PAQ (per region)
 cargo run --release -- pack <region-dir> <out.voxc> \
@@ -47,7 +54,7 @@ Options:
 
 | option | values | meaning |
 |---|---|---|
-| `--transform` | `none` (default), `boxes` | replace section data with greedy boxes |
+| `--transform` | `none` (default), `boxes`, `rle1`, `rle2` | section transform |
 | `--coder` | `huffman` (default), `paq` | box-stream entropy coder (only with `--transform boxes`) |
 | `--paq-scope` | `chunk` (default), `region` | reset the PAQ model per chunk or per region |
 | `--skeleton` | `xz` (default), `zlib`, `paq` | coder for the NBT stream |
@@ -68,6 +75,8 @@ Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
 | Minecraft zlib payloads | 32.49 MB | 1.62x | 1.00x |
 | zstd -19 on tar of `.mca` files | 35.26 MB | 1.49x | 0.92x |
 | **default: xz -9e over complete NBT** | **19.28 MB** | **2.73x** | **1.68x** |
+| 2-byte RLE + xz skeleton | 19.50 MB | 2.70x | 1.67x |
+| 1-byte RLE + xz skeleton | 21.11 MB | 2.49x | 1.54x |
 | boxes + best cost threshold | 27.06 MB | 1.94x | 1.20x |
 | boxes + PAQ per region + xz skeleton | 28.86 MB | 1.82x | 1.13x |
 | boxes + PAQ per chunk + xz skeleton | 31.67 MB | 1.66x | 1.03x |
@@ -101,6 +110,24 @@ The curve is monotonic toward **no transform**. Keeping the complete NBT and
 letting xz find cross-section/cross-chunk matches beats every box variant
 tested. The transform remains in the tree for box/PAQ/CUDA experiments and for
 worlds where a different distribution might favour it.
+
+### RLE path
+
+`--transform rle1` and `--transform rle2` replace `data` with runs of local
+palette indices, scanned in the section's flat `x + 16*(z + 16*y)` order:
+
+- **rle1**: one byte per run, high nibble `length - 1` (1..16), low nibble
+  palette index. Only sections with a palette of at most 16 entries.
+- **rle2**: two bytes per run, `length - 1` (1..256) then palette index. Only
+  sections with a palette of at most 256 entries.
+
+Sections that do not fit the palette limit are left raw. The run bytes replace
+`data` as a `ByteArray` in the skeleton, so they share the xz stream; decoding
+expands them back to 4,096 indices and repacks the original long array.
+
+RLE2 nearly matches plain xz on this world (19.50 vs 19.28 MB) and encodes
+faster, but no transform is still smaller. RLE1 loses more because most
+sections have more than 16 palette entries and stay raw.
 
 ### Box path details
 

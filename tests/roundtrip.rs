@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use voxel_codec::codec::{self, EntropyCoder, Options, PaqScope, SkeletonCoder};
+use voxel_codec::codec::{self, EntropyCoder, Options, PaqScope, SkeletonCoder, Transform};
 use voxel_codec::nbt::{self, Document, Tag, TAG_COMPOUND};
 use voxel_codec::region::{self, Header, OutChunk};
 
@@ -112,7 +112,7 @@ fn whole_archive_round_trips_a_synthetic_region() {
             coder,
             paq_scope: scope,
             skeleton: SkeletonCoder::Xz,
-            transform: true,
+            transform: Transform::Boxes,
             gpu: false,
         };
         codec::pack(&mca, &archive, opts).unwrap();
@@ -123,6 +123,22 @@ fn whole_archive_round_trips_a_synthetic_region() {
         assert_eq!(back.chunks[0].nbt, nbt);
     }
 
+    for transform in [Transform::Rle1, Transform::Rle2] {
+        let archive = dir.join("world-rle.voxc");
+        let out = tmp("out-rle");
+        let opts = Options {
+            coder: EntropyCoder::Huffman,
+            paq_scope: PaqScope::Chunk,
+            skeleton: SkeletonCoder::Xz,
+            transform,
+            gpu: false,
+        };
+        codec::pack(&mca, &archive, opts).unwrap();
+        codec::unpack(&archive, &out).unwrap();
+        let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+        assert_eq!(back.chunks[0].nbt, nbt);
+    }
+
     // Default path: no box transform, complete NBT in the skeleton.
     let archive = dir.join("world-none.voxc");
     let out = tmp("out-none");
@@ -130,7 +146,7 @@ fn whole_archive_round_trips_a_synthetic_region() {
         coder: EntropyCoder::Huffman,
         paq_scope: PaqScope::Chunk,
         skeleton: SkeletonCoder::Xz,
-        transform: false,
+        transform: Transform::None,
         gpu: false,
     };
     codec::pack(&mca, &archive, opts).unwrap();
