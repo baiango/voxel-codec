@@ -35,6 +35,9 @@ cargo run --release -- unpack "New World.voxc" /tmp/region-out
 cargo run --release -- verify \
   "worlds/New World/dimensions/minecraft/overworld/region"
 
+# Compare an already-unpacked directory with the original region (no repack)
+cargo run --release -- compare <region-dir> <decoded-region-dir>
+
 # GPU voxel-PAQ: encode/decode, plus a configuration search
 cargo run --release --features cuda -- pack <region-dir> out.voxc \
   --coder vpaq --gpu-lib /path/to/libpaq_cuda.so
@@ -66,6 +69,7 @@ Options:
 | `--gpus` | `1` (default), `2`, ... | devices used by `--gpu-lib` |
 | `--vpaq-search` | `0` disables; default 16 | configurations tested per chunk |
 | `--vpaq-search-units` | `0` (whole world) | optional chunk limit for the search |
+| `--vpaq-search-sched` | `queue` (default), `static` | global atomic job queue or old fixed chunk ranges |
 
 `pack` also accepts a single `.mca`; it just produces a one-region archive.
 `stat <dir>` prints the uncompressed/on-disk baseline without packing.
@@ -140,25 +144,67 @@ Measured: **14.15 MB** with a fixed per-chunk model, full-world verification
 The CUDA configuration search is per unit: every searched chunk is tested with
 N configurations, and the winning configuration is stored for that chunk. The
 parallel job is a (configuration, chunk) pair, so one config on ten chunks and
-ten configs on one chunk are both ten jobs. The grid is sized to the device and
-grid-strides over every pair, which keeps the GPU loaded until the last wave.
-The search spans the whole world: every chunk is tested with 16 configs by
-default. Each generated config independently chooses a random number of context
-models from 1 to 16, so the search covers small and large models in the same
-pass. The world defines the job space; the GPU decides how many jobs run at
-once. The model family runs out of useful diversity well before 17k configs;
-16 already produces only a handful of distinct winners. Search models use up
-to 2^15 tables; the fixed baseline keeps up to 2^17 and wins per chunk whenever
-the tuned stream is not smaller, so the search cannot regress.
+ten configs on one chunk are both ten jobs. The search spans the whole world:
+every chunk is tested with 16 configs by default. Each generated config
+independently chooses a random number of context models from 1 to 16, so the
+search covers small and large models in the same pass. The model family runs
+out of useful diversity well before 17k configs; 16 already produces only a
+handful of distinct winners. Search models use up to 2^15 tables; the fixed
+baseline keeps up to 2^17 and wins per chunk whenever the tuned stream is not
+smaller, so the search cannot regress.
 
-Measured with the search over the whole world: **14.09 MB**, 0 mismatches.
-Full-world encode was 279.3 s (search, tuned and baseline encodes, xz); GPU
-decode was 22.7 s on an RTX 5070. The search itself runs at about **54,000
-config-chunk tests per minute**, or **7.4 complete-world config passes per
-minute**.
+### Global atomic search queue
+
+The default scheduler is one **global (config, chunk) job queue** shared by all
+usable GPUs. It replaces the old static split in which each GPU was assigned a
+fixed contiguous range of chunks and ran every configuration on that range.
+
+* A single host `AtomicU64` is the job counter. Each device's producer thread
+  claims a contiguous range with `fetch_add` and launches one batch kernel; no
+  mutex is used and no chunk or config is pre-assigned to a GPU.
+* Inside a batch, every resident thread claims its next job with a device-local
+  `atomicAdd` and exits on its own when the batch is drained. There is no
+  `__syncthreads()` in the job loop: a thread running a 16-context config cannot
+  stall a thread running a 1-context config.
+* Logical job indices are multiplied by a stride coprime with the job count
+  before they are used, so a batch is spread over the whole world instead of
+  being a contiguous run of chunks with similar cost.
+* Each device's worker grid is sized from its own SM count and occupancy, not
+  from an even split over devices. A larger or faster GPU has more resident
+  threads and claims proportionally more work.
+* The queue reports per-GPU jobs, worker busy seconds, wall time, worker idle
+  (tail), the cross-GPU last-wave idle, and the measured cost of the host
+  `fetch_add` and device `atomicAdd` claims. `nvidia-smi` is sampled during the
+  search window to report both GPUs' utilisation.
+* Results are still stored per (config, chunk), so every chunk keeps its own
+  winning configuration.
+
+`--vpaq-search-sched queue` is the default; `--vpaq-search-sched static` keeps
+the old range split for A/B comparison on the same region.
+`scripts/ab_search.sh` packs, unpacks and compares both modes on the same
+region (override `ROOT`, `OUT`, `GPUS`, `SEARCH`). Compare the two archives
+with `sha256sum`: both schedulers must choose the same per-chunk winners.
+
 `--vpaq-search-units` selects how many chunks are searched; `--vpaq-search`
 selects how many configurations each of those chunks sees. Reducing either
 reduces total (config, chunk) jobs.
+
+### Search scheduler A/B on 2 x RTX 5070
+
+Same region (12 region files, 7,314 chunks, 117,024 config-chunk jobs, 16
+configs per chunk), same seed. Full details and raw logs are in
+[`results/AB_RESULTS.md`](results/AB_RESULTS.md).
+
+| scheduler | search | tests/min | archive | mismatches | GPU 0 / GPU 1 util |
+|---|---:|---:|---:|---:|---:|
+| **queue** (default) | **55.1 s** | **127,492** | **14.09 MB** | **0** | 97% / 84% |
+| static chunk ranges | 63.6 s | 110,396 | 14.09 MB | 0 | 99% / 98% |
+
+The queue is 13.4% faster in search and its archive is byte-identical to the
+static one (`sha256 68a4f208...`), so the scheduler changes only distribution,
+not winners. Queue job split was 62,240 / 54,784 (53.2% / 46.8%) with a 7.0 s
+cross-GPU tail. Global host `fetch_add` cost 0.022 ms over 11 claims; device
+per-job `atomicAdd` averaged 0.399 us and 0.0735% of aggregate GPU wall time.
 
 ## Archive format
 

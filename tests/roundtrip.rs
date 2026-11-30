@@ -142,6 +142,7 @@ fn vpaq_archive_round_trips_a_synthetic_world() {
             vpaq_params,
             vpaq_search: 0,
             vpaq_search_chunks: 0,
+            vpaq_search_sched: voxel_codec::codec::SearchSched::Queue,
         };
         codec::pack(&dir, &archive, opts).unwrap();
         codec::unpack(&archive, &out).unwrap();

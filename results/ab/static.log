@@ -1,0 +1,20 @@
+vpaq gpu util      gpu0=99%, gpu1=98% (search window)
+vpaq search        16 configs per chunk on 7314 chunks (117024 jobs, 6144 cores, static chunk ranges) -> 2 distinct winners, global VpaqParams { table_bits: 14, ctx_mask: 65535, table_shift: 3, weight_shift: 13, weight_init: 8192, flags: 0 }, 4585970 B
+vpaq search sched  static
+vpaq search speed  63.6 s, 110396 config-chunk tests/min
+  7306 chunks  table=2^14 ctx=0xffff ts=3 ws=13 init=8192
+     8 chunks  table=2^13 ctx=0x8ce2 ts=3 ws=12 init=16384
+coder             voxel-aware PAQ, one model per Minecraft chunk; xz skeleton
+vpaq model        table=2^14 ctx=0xffff table_shift=3 weight_shift=13 init=8192 flags=0
+regions           12
+chunks            7314
+NBT decompressed  241.50 MB
+region files      52.59 MB
+zlib payloads     32.49 MB
+archive           14.09 MB (26.8%)
+vs region files   3.73x smaller
+vs zlib payload   2.31x smaller
+skeleton (NBT)    133.70 MB
+skeleton (coded)  4.57 MB
+voxel stream      9.27 MB
+encode            198858 ms

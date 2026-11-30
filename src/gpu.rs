@@ -500,6 +500,35 @@ pub struct VpaqSearch {
     pub global: crate::vpaq::VpaqParams,
     /// Coded bytes for the global best over the sample.
     pub global_bytes: u64,
+    /// Populated by the global queue scheduler; `None` for the static split.
+    pub queue: Option<QueueMetrics>,
+}
+
+/// Measurements from the global atomic (config, chunk) queue.
+#[derive(Clone, Debug, Default)]
+pub struct QueueMetrics {
+    /// Jobs completed by each device, in device-list order.
+    pub device_jobs: Vec<u64>,
+    /// Sum over threads of clock cycles spent actually encoding.
+    pub device_busy_cycles: Vec<u64>,
+    /// Per-device worker wall time in milliseconds.
+    pub device_ms: Vec<f64>,
+    /// Search worker slots (resident threads) per device.
+    pub device_slots: Vec<usize>,
+    /// SM clock in kHz, used to turn busy cycles into seconds.
+    pub device_clock_khz: Vec<u64>,
+    /// Jobs per device batch, in device-list order.
+    pub device_batch_jobs: Vec<u64>,
+    /// Device-local per-job claims, summed over devices.
+    pub worker_claims: u64,
+    /// Device clock cycles spent inside the device-local `atomicAdd`.
+    pub worker_atomic_cycles: u64,
+    /// Host `fetch_add` calls that claimed a job range.
+    pub global_claims: u64,
+    /// Time spent inside the host atomic `fetch_add`, in milliseconds.
+    pub global_atomic_ms: f64,
+    /// Jobs per resident thread in one device batch.
+    pub batch: u32,
 }
 
 /// Run `configs` on every sampled unit. Each config is one CUDA core.
@@ -530,6 +559,7 @@ pub fn vpaq_search(
             best: Vec::new(),
             global: p,
             global_bytes: 0,
+            queue: None,
         });
     }
     let units = if max_units == 0 {
@@ -604,6 +634,185 @@ pub fn vpaq_search(
         best,
         global: configs[gi],
         global_bytes: global_totals[gi],
+        queue: None,
+    })
+}
+
+type VpaqSearchQueueFn = unsafe extern "C" fn(
+    *const u8,
+    u64,
+    *const u16,
+    *const u32,
+    i32,
+    *const VpaqParamsC,
+    i32,
+    *const i32,
+    i32,
+    *mut u64,
+    *mut u64,
+    *mut u64,
+    *mut f64,
+    *mut i32,
+    *mut i32,
+    *mut i32,
+    *mut u64,
+    *mut u64,
+    *mut u64,
+    *mut f64,
+    *mut i32,
+    *mut c_char,
+    i32,
+) -> i32;
+
+/// Run the whole config x unit search through one global atomic job queue
+/// shared by every device. Each thread claims the next job with `atomicAdd`
+/// on a host-mapped counter, so faster devices and threads take more work and
+/// slower jobs do not block them. Results are returned per (config, unit).
+pub fn vpaq_search_queue(
+    lib_path: &Path,
+    indices: &[u8],
+    palettes: &[u16],
+    unit_sections: &[u32],
+    configs: &[crate::vpaq::VpaqParams],
+    max_units: usize,
+    devices: &[i32],
+) -> io::Result<VpaqSearch> {
+    vpaq_check(indices, palettes, unit_sections)?;
+    for c in configs {
+        if !c.validate() || c.table_bits > 15 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "search configs need valid voxel-PAQ params with table_bits <= 15",
+            ));
+        }
+    }
+    let n_units = unit_sections.len() - 1;
+    if n_units == 0 || configs.is_empty() || devices.is_empty() {
+        let p = configs.first().copied().unwrap_or_default();
+        return Ok(VpaqSearch {
+            units: 0,
+            ids: Vec::new(),
+            best: Vec::new(),
+            global: p,
+            global_bytes: 0,
+            queue: Some(QueueMetrics {
+                device_jobs: vec![0; devices.len()],
+                ..QueueMetrics::default()
+            }),
+        });
+    }
+    let units = if max_units == 0 {
+        n_units
+    } else {
+        max_units.min(n_units)
+    };
+    let ids: Vec<usize> = (0..units).map(|i| i * n_units / units).collect();
+    let mut sample_indices = Vec::new();
+    let mut sample_palettes = Vec::new();
+    let mut sample_sec = vec![0u32];
+    for &unit in &ids {
+        let a = unit_sections[unit] as usize;
+        let b = unit_sections[unit + 1] as usize;
+        sample_indices.extend_from_slice(&indices[a * 4096..b * 4096]);
+        sample_palettes.extend_from_slice(&palettes[a..b]);
+        sample_sec.push(sample_palettes.len() as u32);
+    }
+    let cfgs: Vec<VpaqParamsC> = configs.iter().copied().map(Into::into).collect();
+    let n_jobs = cfgs.len() * units;
+    let mut sizes = vec![0u64; n_jobs];
+    let mut device_jobs = vec![0u64; devices.len()];
+    let mut device_busy = vec![0u64; devices.len()];
+    let mut device_ms = vec![0f64; devices.len()];
+    let mut device_slots = vec![0i32; devices.len()];
+    let mut device_clock = vec![0i32; devices.len()];
+    let mut device_batch = vec![0i32; devices.len()];
+    let mut worker_claims = 0u64;
+    let mut worker_atomic_cycles = 0u64;
+    let mut global_claims = 0u64;
+    let mut global_atomic_ms = 0f64;
+    let mut batch = 0i32;
+    let lib = vpaq_lib(lib_path)?;
+    let func: Symbol<VpaqSearchQueueFn> = unsafe { lib.get(b"vpaq_search_queue_multi_cuda\0") }
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("vpaq_search_queue_multi_cuda missing: {e}"),
+            )
+        })?;
+    let mut err = [0i8; 512];
+    let rc = unsafe {
+        func(
+            sample_indices.as_ptr(),
+            sample_indices.len() as u64,
+            sample_palettes.as_ptr(),
+            sample_sec.as_ptr(),
+            units as i32,
+            cfgs.as_ptr(),
+            cfgs.len() as i32,
+            devices.as_ptr(),
+            devices.len() as i32,
+            sizes.as_mut_ptr(),
+            device_jobs.as_mut_ptr(),
+            device_busy.as_mut_ptr(),
+            device_ms.as_mut_ptr(),
+            device_slots.as_mut_ptr(),
+            device_clock.as_mut_ptr(),
+            device_batch.as_mut_ptr(),
+            &mut worker_claims,
+            &mut worker_atomic_cycles,
+            &mut global_claims,
+            &mut global_atomic_ms,
+            &mut batch,
+            err.as_mut_ptr() as *mut c_char,
+            err.len() as i32,
+        )
+    };
+    if rc != 0 {
+        return Err(vpaq_err(&err, rc));
+    }
+    let mut best = Vec::with_capacity(units);
+    let mut global_totals = vec![0u64; configs.len()];
+    for u in 0..units {
+        let row = &sizes[u * configs.len()..(u + 1) * configs.len()];
+        let mut bi = 0usize;
+        for i in 1..row.len() {
+            if row[i] < row[bi] {
+                bi = i;
+            }
+        }
+        for (i, &v) in row.iter().enumerate() {
+            global_totals[i] += v;
+        }
+        best.push(configs[bi]);
+    }
+    let mut gi = 0usize;
+    for i in 1..global_totals.len() {
+        if global_totals[i] < global_totals[gi] {
+            gi = i;
+        }
+    }
+    Ok(VpaqSearch {
+        units,
+        ids,
+        best,
+        global: configs[gi],
+        global_bytes: global_totals[gi],
+        queue: Some(QueueMetrics {
+            device_jobs,
+            device_busy_cycles: device_busy,
+            device_ms,
+            device_slots: device_slots
+                .into_iter()
+                .map(|v| v.max(0) as usize)
+                .collect(),
+            device_clock_khz: device_clock.into_iter().map(|v| v.max(0) as u64).collect(),
+            device_batch_jobs: device_batch.into_iter().map(|v| v.max(0) as u64).collect(),
+            worker_claims,
+            worker_atomic_cycles,
+            global_claims,
+            global_atomic_ms,
+            batch: batch.max(0) as u32,
+        }),
     })
 }
 

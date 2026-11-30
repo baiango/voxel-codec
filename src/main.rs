@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use voxel_codec::codec::{self, Options, PaqScope, SkeletonCoder, Stats};
+use voxel_codec::codec::{self, Options, PaqScope, SearchSched, SkeletonCoder, Stats};
 #[cfg(feature = "cuda")]
 use voxel_codec::gpu::GpuMode;
 use voxel_codec::region;
@@ -92,6 +92,7 @@ fn usage() {
          \x20 voxel-codec pack   <region-dir|file.mca> <out.voxc> [options]\n\
          \x20 voxel-codec unpack <archive.voxc> <out-region-dir>\n\
          \x20 voxel-codec verify <region-dir|file.mca> [options]\n\
+         \x20 voxel-codec compare <region-dir> <decoded-dir>\n\
          \x20 voxel-codec stat   <region-dir|file.mca>\n\
          \x20 voxel-codec dump   <region-dir|file.mca> <boxes.bin>\n\
          \x20 voxel-codec dump-nbt <region-dir|file.mca> <nbt.bin>\n\
@@ -107,6 +108,8 @@ fn usage() {
          \x20 --gpus <n>                devices to use for --gpu-lib (default 1)\n\
          \x20 --vpaq-search <n>         configs per chunk (default 16, 0 off)\n\
          \x20 --vpaq-search-units <n>   limit chunks searched (default 0 = whole world)\n\
+         \x20 --vpaq-search-sched <s>   queue (global atomic job queue, default) or\n\
+         \x20                            static (pre-assigned chunk ranges)\n\
          \x20 --vpaq-params <k=v,...>   set table_bits,ctx_mask,table_shift,weight_shift,weight_init,flags"
     );
 }
@@ -167,6 +170,17 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
                 i += 1;
                 let v = args.get(i).ok_or("--vpaq-search-units needs a number")?;
                 opts.vpaq_search_chunks = v.parse().map_err(|_| "bad --vpaq-search-units")?;
+            }
+            "--vpaq-search-sched" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--vpaq-search-sched needs static|queue")?;
+                opts.vpaq_search_sched = match v.as_str() {
+                    "queue" => SearchSched::Queue,
+                    "static" => SearchSched::Static,
+                    _ => return Err(format!("unknown search scheduler {v}")),
+                };
             }
             "--vpaq-params" => {
                 i += 1;
@@ -256,6 +270,31 @@ fn main() -> ExitCode {
                 println!("archive           {}", human(s.archive_bytes));
                 println!("NBT decompressed  {}", human(s.nbt_bytes));
                 println!("decode            {:.0} ms", s.decode_ms);
+            })
+        }
+        "compare" => {
+            if pos.len() != 2 {
+                usage();
+                return ExitCode::FAILURE;
+            }
+            let input = PathBuf::from(&pos[0]);
+            let decoded = PathBuf::from(&pos[1]);
+            codec::compare(&input, &decoded).map(|r| {
+                println!("files             {}", r.files);
+                println!("chunks            {}", r.chunks);
+                println!("NBT bytes         {}", human(r.nbt_bytes));
+                println!(
+                    "mismatches        {}{}",
+                    r.mismatches,
+                    if r.mismatches == 0 {
+                        "  (byte-exact)"
+                    } else {
+                        ""
+                    }
+                );
+                if r.mismatches != 0 {
+                    std::process::exit(1);
+                }
             })
         }
         "verify" => {

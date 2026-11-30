@@ -17,6 +17,8 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -24,8 +26,10 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <numeric>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define FIELDS 8
@@ -437,6 +441,12 @@ struct VpaqParamsC {
 #define VPAQ_MIX_SETS 8
 #define VPAQ_APM_CTX 8
 #define VPAQ_APM_NODES 33
+// Default jobs per resident thread in one device batch. Jobs have very
+// different costs (a configuration can use 1--16 context models), so inside a
+// batch each thread claims its next job with a device-local atomicAdd: a fast
+// lane takes more work without waiting for a slow lane. A batch bigger than one
+// job per thread amortises the host-side global claim and softens the tail.
+#define VPAQ_QUEUE_BATCH 2
 
 __device__ __forceinline__ uint32_t vpaq_tindex(int slot, uint64_t ctx, uint32_t prefix,
                                                  uint32_t tmask) {
@@ -796,6 +806,67 @@ __global__ void vpaq_search_kernel(const uint8_t* idx, const uint16_t* palettes,
     }
 }
 
+// One batch of global job indices, handed to one device by the host scheduler.
+// The device-local counter starts at 0 for every batch; each thread claims its
+// next job with atomicAdd and exits on its own when the batch is drained. There
+// is no __syncthreads() and no fixed job-per-lane assignment, so a thread with
+// an expensive configuration (up to 16 context models) cannot stall a fast
+// neighbour. Claims, busy cycles and jobs are accumulated into per-device
+// counters across all batches.
+__global__ void vpaq_search_batch_kernel(
+    const uint8_t* idx, const uint16_t* palettes, const uint32_t* chunk_sec,
+    int n_chunks, const VpaqParamsC* cfgs, int n_cfgs,
+    uint64_t job_start, uint64_t job_end, uint64_t n_jobs,
+    uint64_t perm_stride, unsigned long long* batch_counter,
+    unsigned long long* sizes, unsigned long long* device_jobs,
+    unsigned long long* device_busy_cycles,
+    uint16_t* tables, int* weights, uint16_t* apms,
+    const int16_t* stretch, const int16_t* squash,
+    unsigned long long* claims, unsigned long long* atomic_cycles) {
+    uint64_t slot = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    int ctx_stride = (int)VPAQ_SEARCH_TSIZE;
+    uint16_t* tbase = tables + slot * (VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE;
+    int* wslot = weights + slot * 8 * VPAQ_MIX_SETS * VPAQ_NIN;
+    uint16_t* apm = apms + slot * 8 * VPAQ_APM_CTX * VPAQ_APM_NODES;
+    uint64_t local_jobs = 0, local_busy = 0;
+    uint64_t local_claims = 0, local_atomic = 0;
+
+    for (;;) {
+        unsigned long long t0 = clock64();
+        uint64_t off = atomicAdd(batch_counter, 1ULL);
+        local_atomic += clock64() - t0;
+        local_claims++;
+        uint64_t logical = job_start + off;
+        if (logical >= job_end) break;
+        // Scatter consecutive logical job indices across the whole job space.
+        // Without this, one batch would be a contiguous group of chunks whose
+        // costs can be very different from another batch's. The stride is
+        // coprime with n_jobs, so the map is a bijection and no job is missed.
+        uint64_t job = (logical * perm_stride) % n_jobs;
+        int unit = (int)(job / (uint64_t)n_cfgs);
+        int cfg = (int)(job % (uint64_t)n_cfgs);
+        VpaqParamsC p = cfgs[cfg];
+        uint32_t tsize = 1u << p.table_bits;
+        uint32_t tmask = tsize - 1;
+        uint32_t a = chunk_sec[unit], b = chunk_sec[unit + 1];
+        unsigned long long j0 = clock64();
+        uint64_t n = vpaq_encode_chunk(idx, a, b, palettes, p, tbase,
+                                       ctx_stride, tsize, tmask, wslot, apm,
+                                       stretch, squash, nullptr);
+        local_busy += clock64() - j0;
+        sizes[job] = n;
+        local_jobs++;
+    }
+    if (local_jobs) {
+        atomicAdd(device_jobs, local_jobs);
+        atomicAdd(device_busy_cycles, local_busy);
+    }
+    if (local_claims) {
+        atomicAdd(claims, local_claims);
+        atomicAdd(atomic_cycles, local_atomic);
+    }
+}
+
 __global__ void vpaq_decode_kernel(const uint8_t* streams, const uint64_t* stream_off,
                                    const uint64_t* stream_len, const uint16_t* palettes,
                                    const uint32_t* chunk_sec, int n_chunks,
@@ -975,6 +1046,283 @@ extern "C" int vpaq_search_chunks_cuda(
     cudaFree(d_idx); cudaFree(d_pal); cudaFree(d_sec); cudaFree(d_cfgs);
     cudaFree(d_sizes); cudaFree(d_tables); cudaFree(d_w); cudaFree(d_apm);
     cudaFree(d_st); cudaFree(d_sq);
+    return 0;
+}
+
+// Per-device state for the global queue. Every device gets its own copy of the
+// immutable job inputs, its own result array, and a device-local batch counter.
+// The only cross-device state is the host scheduler's atomic job counter.
+struct VpaqQueueDev {
+    int dev = -1;
+    uint8_t* idx = nullptr;
+    uint16_t* pal = nullptr;
+    uint32_t* sec = nullptr;
+    VpaqParamsC* cfgs = nullptr;
+    uint64_t* sizes = nullptr;
+    uint64_t* jobs = nullptr;
+    uint64_t* busy = nullptr;
+    uint64_t* claims = nullptr;
+    uint64_t* atomic_cycles = nullptr;
+    uint64_t* batch_counter = nullptr;
+    uint16_t* tables = nullptr;
+    int* weights = nullptr;
+    uint16_t* apm = nullptr;
+    int16_t* stretch = nullptr;
+    int16_t* squash = nullptr;
+    int slots = 0;
+    int clock_khz = 0;
+    int batch_jobs = 0;
+    // Host-worker only.
+    double ms = 0.0;
+    uint64_t host_claims = 0;
+    uint64_t host_atomic_ns = 0;
+    cudaError_t thread_err = cudaSuccess;
+};
+
+// Global atomic (config, unit) job queue across all usable devices.
+//
+// The single global counter is a host `std::atomic<uint64_t>`. One host worker
+// thread per device repeatedly claims a contiguous range with fetch_add and
+// launches one batch kernel; inside the kernel, resident threads pull the next
+// job from the batch with a device-local atomicAdd until the batch is empty.
+// The host never splits chunks or configurations across devices: a larger or
+// faster GPU has more resident threads and therefore claims proportionally
+// more jobs. There is no mutex.
+extern "C" int vpaq_search_queue_multi_cuda(
+    const uint8_t* idx, uint64_t idx_bytes,
+    const uint16_t* palettes, const uint32_t* chunk_sec, int n_chunks,
+    const VpaqParamsC* cfgs, int n_cfgs,
+    const int* devices, int n_devices,
+    uint64_t* sizes, uint64_t* device_jobs, uint64_t* device_busy_cycles,
+    double* device_ms, int* device_slots, int* device_clock_khz,
+    int* device_batch_jobs,
+    uint64_t* worker_claims, uint64_t* worker_atomic_cycles,
+    uint64_t* global_claims, double* global_atomic_ms,
+    int* queue_batch,
+    char* err, int err_len) {
+    auto fail = [&](const char* msg, cudaError_t e) {
+        if (err && err_len > 0) snprintf(err, err_len, "%s: %s", msg, cudaGetErrorString(e));
+        return 1;
+    };
+    auto failmsg = [&](const char* msg) {
+        if (err && err_len > 0) snprintf(err, err_len, "%s", msg);
+        return 1;
+    };
+    *worker_claims = 0;
+    *worker_atomic_cycles = 0;
+    *global_claims = 0;
+    *global_atomic_ms = 0.0;
+    if (n_chunks <= 0 || n_cfgs <= 0) {
+        *queue_batch = 0;
+        return 0;
+    }
+    if (n_devices <= 0) return failmsg("no CUDA devices for the global queue");
+
+    // Jobs per resident thread in one device batch. Larger batches amortise the
+    // host claim; smaller batches make the cross-device tail finer.
+    int batch_per_thread = VPAQ_QUEUE_BATCH;
+    if (const char* s = getenv("VOXC_VPAQ_QUEUE_BATCH")) {
+        int v = atoi(s);
+        if (v >= 1 && v <= 64) batch_per_thread = v;
+    }
+    *queue_batch = batch_per_thread;
+
+    uint64_t n_jobs = (uint64_t)n_chunks * (uint64_t)n_cfgs;
+    std::vector<VpaqQueueDev> d(n_devices);
+    cudaError_t e;
+    if ((e = cudaSetDevice(devices[0])) != cudaSuccess) return fail("set device", e);
+
+    auto release = [&]() {
+        for (auto& b : d) {
+            if (b.dev < 0) continue;
+            cudaSetDevice(b.dev);
+            if (b.idx) cudaFree(b.idx);
+            if (b.pal) cudaFree(b.pal);
+            if (b.sec) cudaFree(b.sec);
+            if (b.cfgs) cudaFree(b.cfgs);
+            if (b.sizes) cudaFree(b.sizes);
+            if (b.jobs) cudaFree(b.jobs);
+            if (b.busy) cudaFree(b.busy);
+            if (b.claims) cudaFree(b.claims);
+            if (b.atomic_cycles) cudaFree(b.atomic_cycles);
+            if (b.batch_counter) cudaFree(b.batch_counter);
+            if (b.tables) cudaFree(b.tables);
+            if (b.weights) cudaFree(b.weights);
+            if (b.apm) cudaFree(b.apm);
+            if (b.stretch) cudaFree(b.stretch);
+            if (b.squash) cudaFree(b.squash);
+        }
+    };
+
+    auto stretch = make_stretch();
+    auto squash = make_squash();
+    uint64_t n_sections = idx_bytes / 4096;
+    int block = 32;
+    for (int i = 0; i < n_devices; i++) {
+        auto& b = d[i];
+        b.dev = devices[i];
+        if ((e = cudaSetDevice(b.dev)) != cudaSuccess) { release(); return fail("set device", e); }
+        if ((e = cudaMalloc(&b.idx, idx_bytes ? idx_bytes : 1)) != cudaSuccess) { release(); return fail("malloc idx", e); }
+        if ((e = cudaMemcpy(b.idx, idx, idx_bytes, cudaMemcpyHostToDevice)) != cudaSuccess) { release(); return fail("copy idx", e); }
+        if ((e = cudaMalloc(&b.pal, (n_sections ? n_sections : 1) * sizeof(uint16_t))) != cudaSuccess) { release(); return fail("malloc pal", e); }
+        if ((e = cudaMemcpy(b.pal, palettes, n_sections * sizeof(uint16_t), cudaMemcpyHostToDevice)) != cudaSuccess) { release(); return fail("copy pal", e); }
+        if ((e = cudaMalloc(&b.sec, sizeof(uint32_t) * (n_chunks + 1))) != cudaSuccess) { release(); return fail("malloc sec", e); }
+        if ((e = cudaMemcpy(b.sec, chunk_sec, sizeof(uint32_t) * (n_chunks + 1), cudaMemcpyHostToDevice)) != cudaSuccess) { release(); return fail("copy sec", e); }
+        if ((e = cudaMalloc(&b.cfgs, sizeof(VpaqParamsC) * n_cfgs)) != cudaSuccess) { release(); return fail("malloc cfgs", e); }
+        if ((e = cudaMemcpy(b.cfgs, cfgs, sizeof(VpaqParamsC) * n_cfgs, cudaMemcpyHostToDevice)) != cudaSuccess) { release(); return fail("copy cfgs", e); }
+        if ((e = cudaMalloc(&b.sizes, sizeof(uint64_t) * n_jobs)) != cudaSuccess) { release(); return fail("malloc sizes", e); }
+        if ((e = cudaMemset(b.sizes, 0xFF, sizeof(uint64_t) * n_jobs)) != cudaSuccess) { release(); return fail("clear sizes", e); }
+        if ((e = cudaMalloc(&b.jobs, sizeof(uint64_t))) != cudaSuccess) { release(); return fail("malloc jobs", e); }
+        if ((e = cudaMemset(b.jobs, 0, sizeof(uint64_t))) != cudaSuccess) { release(); return fail("clear jobs", e); }
+        if ((e = cudaMalloc(&b.busy, sizeof(uint64_t))) != cudaSuccess) { release(); return fail("malloc busy", e); }
+        if ((e = cudaMemset(b.busy, 0, sizeof(uint64_t))) != cudaSuccess) { release(); return fail("clear busy", e); }
+        if ((e = cudaMalloc(&b.claims, sizeof(uint64_t))) != cudaSuccess) { release(); return fail("malloc claims", e); }
+        if ((e = cudaMemset(b.claims, 0, sizeof(uint64_t))) != cudaSuccess) { release(); return fail("clear claims", e); }
+        if ((e = cudaMalloc(&b.atomic_cycles, sizeof(uint64_t))) != cudaSuccess) { release(); return fail("malloc atomic", e); }
+        if ((e = cudaMemset(b.atomic_cycles, 0, sizeof(uint64_t))) != cudaSuccess) { release(); return fail("clear atomic", e); }
+        if ((e = cudaMalloc(&b.batch_counter, sizeof(uint64_t))) != cudaSuccess) { release(); return fail("malloc batch counter", e); }
+        if ((e = cudaMemset(b.batch_counter, 0, sizeof(uint64_t))) != cudaSuccess) { release(); return fail("clear batch counter", e); }
+        if ((e = cudaMalloc(&b.stretch, sizeof(int16_t) * 4096)) != cudaSuccess) { release(); return fail("malloc stretch", e); }
+        if ((e = cudaMalloc(&b.squash, sizeof(int16_t) * 4096)) != cudaSuccess) { release(); return fail("malloc squash", e); }
+        if ((e = cudaMemcpy(b.stretch, stretch.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) { release(); return fail("copy stretch", e); }
+        if ((e = cudaMemcpy(b.squash, squash.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) { release(); return fail("copy squash", e); }
+
+        int khz = 0;
+        cudaDeviceGetAttribute(&khz, cudaDevAttrClockRate, b.dev);
+        b.clock_khz = khz;
+
+        size_t per_thread = (size_t)(VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE * sizeof(uint16_t)
+            + 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int)
+            + 8 * VPAQ_APM_CTX * VPAQ_APM_NODES * sizeof(uint16_t);
+        size_t free_mem = 0, total_mem = 0;
+        if ((e = cudaMemGetInfo(&free_mem, &total_mem)) != cudaSuccess) { release(); return fail("mem info", e); }
+        // Size this device's worker grid from its own SM count and occupancy,
+        // not from an even split over the GPUs. A device with more resident
+        // threads claims proportionally more jobs from the shared queue.
+        int sms = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, b.dev);
+        int occ = 0;
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &occ, vpaq_search_batch_kernel, block, 0);
+        if (occ < 1) occ = 1;
+        uint64_t core_fit = (uint64_t)(sms > 0 ? sms : 1) * (uint64_t)occ * (uint64_t)block;
+        uint64_t mem_fit = ((uint64_t)free_mem * 3 / 5) / per_thread;
+        uint64_t fit = core_fit < mem_fit ? core_fit : mem_fit;
+        if (fit > n_jobs) fit = n_jobs;
+        if (fit < (uint64_t)block) fit = (uint64_t)block;
+        if (fit > 8192) fit = 8192;
+        int grid = (int)((fit + block - 1) / block);
+        if (grid < 1) grid = 1;
+        b.slots = grid * block;
+        uint64_t batch = (uint64_t)b.slots * (uint64_t)batch_per_thread;
+        // Stop one huge first claim from taking the whole queue on a small
+        // world. Each device can claim at most one fair share, so every device
+        // gets a chance to pull and the cross-device tail stays fine-grained.
+        uint64_t max_claim = n_jobs / (uint64_t)n_devices;
+        if (max_claim < 1) max_claim = 1;
+        if (batch > max_claim) batch = max_claim;
+        if (batch > n_jobs) batch = n_jobs;
+        if (batch < 1) batch = 1;
+        b.batch_jobs = (int)batch;
+        if ((e = cudaMalloc(&b.tables, (size_t)b.slots * (VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE * sizeof(uint16_t))) != cudaSuccess) { release(); return fail("malloc tables", e); }
+        if ((e = cudaMalloc(&b.weights, (size_t)b.slots * 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int))) != cudaSuccess) { release(); return fail("malloc weights", e); }
+        if ((e = cudaMalloc(&b.apm, (size_t)b.slots * 8 * VPAQ_APM_CTX * VPAQ_APM_NODES * sizeof(uint16_t))) != cudaSuccess) { release(); return fail("malloc apm", e); }
+    }
+
+    // Coprime stride for the logical -> physical job permutation.
+    uint64_t perm_stride = 2654435761ULL;
+    while (std::gcd(perm_stride, n_jobs) != 1) perm_stride++;
+
+    // The one global job counter. fetch_add hands out disjoint ranges; no lock.
+    std::atomic<uint64_t> next_job{0};
+    std::vector<std::thread> workers;
+    workers.reserve(n_devices);
+    for (int i = 0; i < n_devices; i++) {
+        workers.emplace_back([&, i]() {
+            auto& b = d[i];
+            cudaError_t te = cudaSetDevice(b.dev);
+            if (te != cudaSuccess) { b.thread_err = te; return; }
+            auto t_start = std::chrono::steady_clock::now();
+            for (;;) {
+                auto ta = std::chrono::steady_clock::now();
+                uint64_t start = next_job.fetch_add((uint64_t)b.batch_jobs,
+                                                    std::memory_order_relaxed);
+                b.host_atomic_ns += (uint64_t)std::chrono::duration_cast<
+                    std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ta).count();
+                b.host_claims++;
+                if (start >= n_jobs) break;
+                uint64_t end = start + (uint64_t)b.batch_jobs;
+                if (end > n_jobs) end = n_jobs;
+                te = cudaMemsetAsync(b.batch_counter, 0, sizeof(uint64_t), 0);
+                if (te != cudaSuccess) { b.thread_err = te; break; }
+                vpaq_search_batch_kernel<<<b.slots / block, block>>>(
+                    b.idx, b.pal, b.sec, n_chunks, b.cfgs, n_cfgs, start, end,
+                    n_jobs, perm_stride,
+                    (unsigned long long*)b.batch_counter,
+                    (unsigned long long*)b.sizes,
+                    (unsigned long long*)b.jobs,
+                    (unsigned long long*)b.busy,
+                    b.tables, b.weights, b.apm, b.stretch, b.squash,
+                    (unsigned long long*)b.claims,
+                    (unsigned long long*)b.atomic_cycles);
+                te = cudaGetLastError();
+                if (te != cudaSuccess) { b.thread_err = te; break; }
+                te = cudaDeviceSynchronize();
+                if (te != cudaSuccess) { b.thread_err = te; break; }
+            }
+            b.ms = std::chrono::duration_cast<std::chrono::duration<double, std::milli>>(
+                       std::chrono::steady_clock::now() - t_start).count();
+        });
+    }
+    for (auto& w : workers) w.join();
+    for (auto& b : d) {
+        if (b.thread_err != cudaSuccess) {
+            release();
+            return fail("queue worker", b.thread_err);
+        }
+    }
+
+    std::memset(sizes, 0xFF, sizeof(uint64_t) * n_jobs);
+    std::vector<uint64_t> tmp(n_jobs);
+    uint64_t missing = 0, duplicates = 0;
+    uint64_t host_claims_total = 0, host_atomic_ns_total = 0;
+    for (int i = 0; i < n_devices; i++) {
+        auto& b = d[i];
+        if ((e = cudaSetDevice(b.dev)) != cudaSuccess) { release(); return fail("set device", e); }
+        device_ms[i] = b.ms;
+        device_slots[i] = b.slots;
+        device_clock_khz[i] = b.clock_khz;
+        device_batch_jobs[i] = b.batch_jobs;
+        host_claims_total += b.host_claims;
+        host_atomic_ns_total += b.host_atomic_ns;
+        if ((e = cudaMemcpy(tmp.data(), b.sizes, sizeof(uint64_t) * n_jobs, cudaMemcpyDeviceToHost)) != cudaSuccess) { release(); return fail("copy sizes", e); }
+        for (uint64_t j = 0; j < n_jobs; j++) {
+            if (tmp[j] == ~0ULL) continue;
+            if (sizes[j] != ~0ULL) {
+                duplicates++;
+            } else {
+                sizes[j] = tmp[j];
+            }
+        }
+        if ((e = cudaMemcpy(&device_jobs[i], b.jobs, sizeof(uint64_t), cudaMemcpyDeviceToHost)) != cudaSuccess) { release(); return fail("copy jobs", e); }
+        if ((e = cudaMemcpy(&device_busy_cycles[i], b.busy, sizeof(uint64_t), cudaMemcpyDeviceToHost)) != cudaSuccess) { release(); return fail("copy busy", e); }
+        uint64_t c = 0, cyc = 0;
+        if ((e = cudaMemcpy(&c, b.claims, sizeof(uint64_t), cudaMemcpyDeviceToHost)) != cudaSuccess) { release(); return fail("copy claims", e); }
+        if ((e = cudaMemcpy(&cyc, b.atomic_cycles, sizeof(uint64_t), cudaMemcpyDeviceToHost)) != cudaSuccess) { release(); return fail("copy atomic", e); }
+        *worker_claims += c;
+        *worker_atomic_cycles += cyc;
+    }
+    for (uint64_t j = 0; j < n_jobs; j++) if (sizes[j] == ~0ULL) missing++;
+    if (missing || duplicates) {
+        char msg[192];
+        snprintf(msg, sizeof(msg), "global queue did not cover the jobs (missing %llu, duplicate %llu)",
+                 (unsigned long long)missing, (unsigned long long)duplicates);
+        release();
+        return failmsg(msg);
+    }
+    *global_claims = host_claims_total;
+    *global_atomic_ms = (double)host_atomic_ns_total / 1e6;
+    release();
     return 0;
 }
 

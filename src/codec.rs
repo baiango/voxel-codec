@@ -78,6 +78,24 @@ pub enum SkeletonCoder {
     Xz,
 }
 
+/// How the (config, chunk) search jobs are distributed over the usable GPUs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchSched {
+    /// One global atomic job queue shared by every device (default).
+    Queue,
+    /// Contiguous chunk ranges pre-assigned to devices (the old behaviour).
+    Static,
+}
+
+impl SearchSched {
+    pub fn name(self) -> &'static str {
+        match self {
+            SearchSched::Queue => "queue",
+            SearchSched::Static => "static",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     pub paq_scope: PaqScope,
@@ -95,6 +113,9 @@ pub struct Options {
     /// Number of chunks used for the configuration search; zero means every
     /// chunk in the world.
     pub vpaq_search_chunks: u32,
+    /// Distribute search jobs through one global atomic queue or with the old
+    /// pre-assigned chunk ranges.
+    pub vpaq_search_sched: SearchSched,
 }
 
 impl Default for Options {
@@ -106,6 +127,7 @@ impl Default for Options {
             vpaq_params: VpaqParams::default(),
             vpaq_search: 16,
             vpaq_search_chunks: 0,
+            vpaq_search_sched: SearchSched::Queue,
         }
     }
 }
@@ -566,7 +588,14 @@ fn search_multi(
     configs: &[crate::vpaq::VpaqParams],
     max_units: usize,
     gpus: usize,
+    sched: SearchSched,
 ) -> io::Result<crate::gpu::VpaqSearch> {
+    if sched == SearchSched::Queue {
+        let devices: Vec<i32> = (0..gpus.max(1) as i32).collect();
+        return crate::gpu::vpaq_search_queue(
+            lib, indices, palettes, units, configs, max_units, &devices,
+        );
+    }
     let n = units.len() - 1;
     if gpus <= 1 || max_units != 0 {
         return crate::gpu::vpaq_search(lib, indices, palettes, units, configs, max_units, 0);
@@ -609,6 +638,7 @@ fn search_multi(
         best,
         global: global.unwrap_or_default(),
         global_bytes,
+        queue: None,
     })
 }
 
@@ -656,6 +686,165 @@ fn temp_path(kind: &str) -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     std::env::temp_dir().join(format!("voxel-codec-{}-{n}.{kind}", std::process::id()))
+}
+
+/// Sample `nvidia-smi` while the search kernels run. Returns average SM
+/// utilisation per GPU. A/B runs use this to report both GPUs' busy time.
+#[cfg(feature = "cuda")]
+type UtilSamples = Vec<(i32, f64)>;
+
+#[cfg(feature = "cuda")]
+fn start_gpu_util() -> Option<(
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<UtilSamples>,
+)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let handle = std::thread::spawn(move || {
+        let mut sum: HashMap<i32, (f64, u64)> = HashMap::new();
+        std::thread::sleep(Duration::from_millis(150));
+        while !flag.load(Ordering::Relaxed) {
+            if let Ok(out) = std::process::Command::new("nvidia-smi")
+                .args([
+                    "--query-gpu=index,utilization.gpu",
+                    "--format=csv,noheader,nounits",
+                ])
+                .output()
+            {
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let mut it = line.split(',');
+                    let (Some(i), Some(u)) = (it.next(), it.next()) else {
+                        continue;
+                    };
+                    if let (Ok(i), Ok(u)) = (i.trim().parse::<i32>(), u.trim().parse::<f64>()) {
+                        let e = sum.entry(i).or_insert((0.0, 0));
+                        e.0 += u;
+                        e.1 += 1;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        let mut v: Vec<(i32, f64)> = sum
+            .into_iter()
+            .map(|(i, (s, n))| (i, s / n.max(1) as f64))
+            .collect();
+        v.sort_by_key(|x| x.0);
+        v
+    });
+    Some((stop, handle))
+}
+
+#[cfg(feature = "cuda")]
+fn report_queue_metrics(q: &crate::gpu::QueueMetrics, search_s: f64) {
+    if q.device_jobs.is_empty() {
+        return;
+    }
+    let total_jobs: u64 = q.device_jobs.iter().sum();
+    let max_ms = q.device_ms.iter().copied().fold(0.0f64, f64::max);
+    let min_ms = q.device_ms.iter().copied().fold(f64::MAX, f64::min);
+    let mut busy_s = Vec::with_capacity(q.device_jobs.len());
+    let mut idle_pct = Vec::with_capacity(q.device_jobs.len());
+    for i in 0..q.device_jobs.len() {
+        let hz = q.device_clock_khz.get(i).copied().unwrap_or(0) as f64 * 1000.0;
+        let busy = if hz > 0.0 {
+            q.device_busy_cycles.get(i).copied().unwrap_or(0) as f64 / hz
+        } else {
+            0.0
+        };
+        let slots = q.device_slots.get(i).copied().unwrap_or(0) as f64;
+        let wall = q.device_ms.get(i).copied().unwrap_or(0.0) / 1000.0;
+        busy_s.push(busy);
+        idle_pct.push(if slots > 0.0 && wall > 0.0 {
+            (100.0 * (1.0 - busy / (slots * wall))).clamp(0.0, 100.0)
+        } else {
+            0.0
+        });
+    }
+    let aggregate_wall_s: f64 = q.device_ms.iter().map(|v| v / 1000.0).sum();
+    let clock_khz: f64 = q
+        .device_clock_khz
+        .iter()
+        .map(|&v| v as f64)
+        .fold(0.0, f64::max);
+    let worker_atomic_us = if q.worker_claims > 0 && clock_khz > 0.0 {
+        q.worker_atomic_cycles as f64 / (clock_khz * 1000.0) * 1e6
+    } else {
+        0.0
+    };
+    let worker_atomic_pct = if aggregate_wall_s > 0.0 {
+        100.0 * (worker_atomic_us / 1e6) / aggregate_wall_s
+    } else {
+        0.0
+    };
+    let global_atomic_pct = if search_s > 0.0 {
+        100.0 * (q.global_atomic_ms / 1000.0) / search_s
+    } else {
+        0.0
+    };
+    let jobs_s: Vec<String> = q
+        .device_jobs
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| {
+            format!(
+                "gpu{i}={n} ({:.1}%)",
+                100.0 * n as f64 / total_jobs.max(1) as f64
+            )
+        })
+        .collect();
+    let busy_text: Vec<String> = busy_s
+        .iter()
+        .enumerate()
+        .map(|(i, &s)| {
+            format!(
+                "gpu{i}={s:.1}s wall={:.1}s slots={} idle={:.1}%",
+                q.device_ms.get(i).copied().unwrap_or(0.0) / 1000.0,
+                q.device_slots.get(i).copied().unwrap_or(0),
+                idle_pct[i]
+            )
+        })
+        .collect();
+    let batch_text: Vec<String> = q
+        .device_batch_jobs
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| format!("gpu{i}={n}"))
+        .collect();
+    eprintln!(
+        "vpaq queue jobs    {} (batch {} jobs/thread, ranges: {}): {}",
+        total_jobs,
+        q.batch,
+        batch_text.join(", "),
+        jobs_s.join(", ")
+    );
+    eprintln!(
+        "vpaq queue busy    {}; last-wave idle {}",
+        busy_text.join(", "),
+        if max_ms > min_ms {
+            format!("{:.1}s across GPUs", (max_ms - min_ms) / 1000.0)
+        } else {
+            "0.0s".into()
+        }
+    );
+    eprintln!(
+        "vpaq queue atomics global {} fetches, {:.3} ms, {:.5}% of search; worker {} claims, {:.2} us summed, {:.3} us mean, {:.4}% of GPU wall",
+        q.global_claims,
+        q.global_atomic_ms,
+        global_atomic_pct,
+        q.worker_claims,
+        worker_atomic_us,
+        if q.worker_claims > 0 {
+            worker_atomic_us / q.worker_claims as f64
+        } else {
+            0.0
+        },
+        worker_atomic_pct
+    );
 }
 
 /// Compress a region directory (or one `.mca`) into one archive.
@@ -807,8 +996,9 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 // enough diversity for this model family.
                 let want = opts.vpaq_search as usize;
                 let configs = crate::vpaq::search_configs(want, seed);
+                let util = start_gpu_util();
                 let search_started = Instant::now();
-                let search = search_multi(
+                let search_res = search_multi(
                     &lib,
                     &vpaq_indices,
                     &vpaq_palettes,
@@ -816,8 +1006,28 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                     &configs,
                     opts.vpaq_search_chunks as usize,
                     gpus,
-                )?;
+                    opts.vpaq_search_sched,
+                );
                 let search_ms = search_started.elapsed().as_secs_f64() * 1000.0;
+                let util_samples = if let Some((stop, handle)) = util {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    handle.join().ok()
+                } else {
+                    None
+                };
+                let search = search_res?;
+                if let Some(q) = search.queue.as_ref() {
+                    report_queue_metrics(q, search_ms / 1000.0);
+                }
+                if let Some(samples) = util_samples {
+                    let text: Vec<String> = samples
+                        .iter()
+                        .map(|(i, u)| format!("gpu{i}={u:.0}%"))
+                        .collect();
+                    if !text.is_empty() {
+                        eprintln!("vpaq gpu util      {} (search window)", text.join(", "));
+                    }
+                }
                 let mut pv = vec![search.global; chunks.len()];
                 for (pos, (&id, &p)) in search.ids.iter().zip(&search.best).enumerate() {
                     let _ = pos;
@@ -843,21 +1053,32 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 distinct.sort_by_key(|p| format!("{p:?}"));
                 distinct.dedup();
                 let jobs = configs.len() * search.units;
+                let workers = search
+                    .queue
+                    .as_ref()
+                    .map(|q| q.device_slots.iter().sum::<usize>())
+                    .unwrap_or(cores);
                 let per_min = if search_ms > 0.0 {
                     jobs as f64 * 60_000.0 / search_ms
                 } else {
                     0.0
                 };
                 eprintln!(
-                    "vpaq search        {} configs per chunk on {} chunks ({} jobs, {} cores, grid-stride) -> {} distinct winners, global {:?}, {} B",
+                    "vpaq search        {} configs per chunk on {} chunks ({} jobs, {} {}) -> {} distinct winners, global {:?}, {} B",
                     configs.len(),
                     search.units,
                     jobs,
-                    cores,
+                    workers,
+                    if opts.vpaq_search_sched == SearchSched::Queue {
+                        "worker threads, global atomic queue"
+                    } else {
+                        "cores, static chunk ranges"
+                    },
                     distinct.len(),
                     search.global,
                     search.global_bytes
                 );
+                eprintln!("vpaq search sched  {}", opts.vpaq_search_sched.name());
                 eprintln!(
                     "vpaq search speed  {:.1} s, {:.0} config-chunk tests/min",
                     search_ms / 1000.0,
@@ -1603,23 +1824,47 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
     let s = pack(input, &archive, opts)?;
     let d = unpack(&archive, &out_dir)?;
 
-    let paths: Vec<PathBuf> = if input.is_file() {
-        vec![input.to_path_buf()]
-    } else {
-        region_paths(&region_dir(input)?)?
-    };
+    let cmp = compare(input, &out_dir)?;
     let mut rep = VerifyReport {
         encode_ms: s.encode_ms,
         decode_ms: d.decode_ms,
         archive_bytes: s.archive_bytes,
         vpaq_params: s.vpaq_params,
         vpaq_variants: s.vpaq_variants,
+        files: cmp.files,
+        chunks: cmp.chunks,
+        mismatches: cmp.mismatches,
+        nbt_bytes: cmp.nbt_bytes,
         ..VerifyReport::default()
     };
+    rep.compare_ms = t_cmp.elapsed().as_secs_f64() * 1000.0;
+    let _ = fs::remove_file(&archive);
+    let _ = fs::remove_dir_all(&out_dir);
+    Ok(rep)
+}
+
+/// Result of comparing an original region directory with one that was decoded
+/// from an archive. Used by `verify` and by the A/B benchmark, which compares
+/// the already-written archive instead of packing it a second time.
+#[derive(Default)]
+pub struct CompareReport {
+    pub files: usize,
+    pub chunks: usize,
+    pub mismatches: usize,
+    pub nbt_bytes: usize,
+}
+
+pub fn compare(input: &Path, decoded_dir: &Path) -> io::Result<CompareReport> {
+    let paths: Vec<PathBuf> = if input.is_file() {
+        vec![input.to_path_buf()]
+    } else {
+        region_paths(&region_dir(input)?)?
+    };
+    let mut rep = CompareReport::default();
     for path in paths {
         let orig = region::read_region(&path)?;
         let (x, z) = region::region_coords(&path).unwrap();
-        let back = region::read_region(&out_dir.join(region::region_filename(x, z)))?;
+        let back = region::read_region(&decoded_dir.join(region::region_filename(x, z)))?;
         rep.files += 1;
         rep.chunks += orig.chunks.len();
         rep.nbt_bytes += orig.chunks.iter().map(|c| c.nbt.len()).sum::<usize>();
@@ -1640,8 +1885,5 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
             rep.mismatches += 1;
         }
     }
-    rep.compare_ms = t_cmp.elapsed().as_secs_f64() * 1000.0;
-    let _ = fs::remove_file(&archive);
-    let _ = fs::remove_dir_all(&out_dir);
     Ok(rep)
 }
