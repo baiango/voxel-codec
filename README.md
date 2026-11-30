@@ -74,6 +74,8 @@ Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
 | original `.mca` files | 52.59 MB | 1.00x | 0.62x |
 | Minecraft zlib payloads | 32.49 MB | 1.62x | 1.00x |
 | zstd -19 on tar of `.mca` files | 35.26 MB | 1.49x | 0.92x |
+| Linear V1, zstd 6 (default) | 28.03 MB | 1.88x | 1.16x |
+| Linear V1, zstd 19 | 22.48 MB | 2.34x | 1.45x |
 | **default: xz -9e over complete NBT** | **19.28 MB** | **2.73x** | **1.68x** |
 | 2-byte RLE + xz skeleton | 19.50 MB | 2.70x | 1.67x |
 | 1-byte RLE + xz skeleton | 21.11 MB | 2.49x | 1.54x |
@@ -89,6 +91,12 @@ path as everything else; no voxel transform is needed.
 The zstd row is the 12 `.mca` files tarred into one stream (52.61 MB tar) and
 compressed with `zstd -19`, giving 35.26 MB. Almost all of its gain over the raw
 files is removing the 4 KiB sector padding.
+
+The Linear rows are the classic xymb Linear V1 format, converted from the same
+12 `.mca` files with `LinearTools/convert_region_files.py mca2linear` at zstd
+levels 6 (the tool default) and 19. Level 6 gives 28.03 MB; level 19 gives
+22.48 MB. The default codec is 1.17x smaller than Linear at level 19, and 1.45x
+smaller than Linear's default level 6.
 
 ### Why the box transform is off
 
