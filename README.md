@@ -36,7 +36,12 @@ cargo run --release -- verify \
 # Fast entropy coder
 cargo run --release -- pack <region-dir> <out.voxc> --coder huffman
 
-# GPU PAQ configuration search (optional feature + built libpaq_cuda.so)
+# GPU-encoded archive (CUDA produces the per-chunk PAQ bitstreams)
+cargo run --release --features cuda -- pack <region-dir> out.voxc \
+  --coder paq --paq-scope chunk \
+  --gpu-lib /path/to/libpaq_cuda.so --gpus 1
+
+# GPU PAQ configuration search
 cargo run --release --features cuda -- gpu-search world.boxes \
   --lib /path/to/libpaq_cuda.so --configs 64 --gpus 1
 
@@ -52,6 +57,8 @@ Options:
 | `--coder` | `huffman` (default), `paq` | voxel-box entropy coder |
 | `--paq-scope` | `chunk` (default), `region` | reset the PAQ model per chunk or per region |
 | `--skeleton` | `xz` (default), `zlib`, `paq` | coder for non-voxel NBT |
+| `--gpu-lib` | path to `libpaq_cuda.so` | encode per-chunk PAQ streams on CUDA; needs `--features cuda`, `--coder paq --paq-scope chunk` |
+| `--gpus` | `1` (default), `2`, ... | devices used by `--gpu-lib` |
 
 `pack` also accepts a single `.mca`; it just produces a one-region archive.
 `stat <dir>` prints the uncompressed/on-disk baseline without packing.
@@ -68,6 +75,7 @@ Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
 | zstd -19 on tar of `.mca` files | 35.26 MB | 1.49x | 0.92x |
 | **PAQ per region + xz skeleton** | **28.86 MB** | **1.82x** | **1.13x** |
 | PAQ per chunk + xz skeleton | 31.67 MB | 1.66x | 1.03x |
+| PAQ per chunk, CUDA + xz skeleton | 31.46 MB | 1.67x | 1.03x |
 | Huffman + xz skeleton | 40.01 MB | 1.31x | 0.81x |
 
 Full-world PAQ round-trip: **7,314 chunks, 0 mismatches, byte-exact** in both
@@ -77,6 +85,11 @@ against 28.86 MB for per-region, but it is still 21% below Huffman's 40.01 MB. H
 xz skeleton takes ~72 s to encode
 (about 52 s of that is `xz -9e`) and ~4 s to decode; with `--skeleton zlib` the
 whole Huffman encode is under 6 s.
+
+The CUDA row was produced by the FFI path on an RTX 3080 and decoded by the
+normal Rust decoder: 7,314 chunks, 0 mismatches. Encode 112 s (including
+`xz -9e`), decode 184 s. The GPU model has no APM and 15-bit tables; its
+parameters are stored in the archive so decoding needs no GPU.
 
 For reference, the same world's on-disk layout wastes 20 MB in 4 KiB sector
 padding (52.59 MB of files against 32.49 MB of actual zlib payload), which is
@@ -94,6 +107,7 @@ VOXC, version 6
 u8  box coder       0 = huffman, 1 = paq
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz
+paq params          10 x u16 (PAQ only; includes APM/table settings)
 palette             u16-length strings, id 0 is minecraft:air
 huffman tables      8 x 257 code lengths (huffman only)
 regions             x, z, 1024 timestamps, first chunk, chunk count

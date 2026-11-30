@@ -76,8 +76,29 @@ fn validate_gpu(p: &PaqParams) -> Result<(), String> {
 /// Encode chunks with one configuration on one CUDA device.
 ///
 /// `data` is the concatenated 8-bytes-per-box stream. `box_offsets` has
-/// `chunks + 1` entries and is measured in boxes. Returns the compressed size
-/// of every chunk.
+/// `chunks + 1` entries and is measured in boxes. Returns one compressed
+/// stream per chunk, in order.
+pub fn encode_chunks(
+    lib_path: &Path,
+    data: &[u8],
+    box_offsets: &[u64],
+    device: i32,
+    params: PaqParams,
+) -> io::Result<Vec<Vec<u8>>> {
+    let (lens, out, out_offsets) = encode_raw(lib_path, data, box_offsets, device, params)?;
+    let mut streams = Vec::with_capacity(lens.len());
+    for (i, &len) in lens.iter().enumerate() {
+        let a = out_offsets[i] as usize;
+        let b = a + len as usize;
+        if b > out.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "CUDA returned a bad length"));
+        }
+        streams.push(out[a..b].to_vec());
+    }
+    Ok(streams)
+}
+
+/// Encode chunks and return only their compressed sizes.
 pub fn encode_chunk_lens(
     lib_path: &Path,
     data: &[u8],
@@ -85,9 +106,20 @@ pub fn encode_chunk_lens(
     device: i32,
     params: PaqParams,
 ) -> io::Result<Vec<u64>> {
+    let (lens, _out, _offsets) = encode_raw(lib_path, data, box_offsets, device, params)?;
+    Ok(lens)
+}
+
+fn encode_raw(
+    lib_path: &Path,
+    data: &[u8],
+    box_offsets: &[u64],
+    device: i32,
+    params: PaqParams,
+) -> io::Result<(Vec<u64>, Vec<u8>, Vec<u64>)> {
     validate_gpu(&params).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     if box_offsets.len() < 2 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     let n_chunks = box_offsets.len() - 1;
     let mut out_offsets = Vec::with_capacity(n_chunks);
@@ -95,10 +127,12 @@ pub fn encode_chunk_lens(
     for i in 0..n_chunks {
         let boxes = box_offsets[i + 1].saturating_sub(box_offsets[i]);
         out_offsets.push(total);
-        // A range-coded stream is at most 8 bytes per symbol in the worst
-        // case; 9 bytes per box leaves room for the 5-byte flush.
+        // A binary range coder costs at most 12 bits per bit when a model
+        // probability is clamped to 1/4096: 96 bytes per 8-symbol box plus the
+        // 5-byte flush. Allocating this worst case means the GPU can never
+        // write past a chunk's buffer, even on adversarial input.
         total = total
-            .checked_add(boxes.saturating_mul(9).saturating_add(16))
+            .checked_add(boxes.saturating_mul(96).saturating_add(16))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "output size overflow"))?;
     }
     let mut out = vec![0u8; total as usize];
@@ -145,7 +179,53 @@ pub fn encode_chunk_lens(
             format!("CUDA PAQ failed ({rc}): {msg}"),
         ));
     }
-    Ok(lens)
+    Ok((lens, out, out_offsets))
+}
+
+/// Encode every chunk across `gpus` devices, splitting the chunk list into
+/// contiguous ranges. Returns streams in original chunk order.
+pub fn encode_chunks_multi(
+    lib_path: &Path,
+    data: &[u8],
+    box_offsets: &[u64],
+    params: PaqParams,
+    gpus: usize,
+) -> io::Result<Vec<Vec<u8>>> {
+    let n = box_offsets.len().saturating_sub(1);
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let gpus = gpus.max(1).min(n);
+    let mut parts: Vec<Option<Vec<u8>>> = (0..n).map(|_| None).collect();
+    let mut errors: Vec<io::Error> = Vec::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for g in 0..gpus {
+            let start = n * g / gpus;
+            let end = n * (g + 1) / gpus;
+            if start == end {
+                continue;
+            }
+            let offs = &box_offsets[start..=end];
+            handles.push((start, scope.spawn(move || {
+                encode_chunks(lib_path, data, offs, g as i32, params)
+            })));
+        }
+        for (start, h) in handles {
+            match h.join().expect("GPU encode thread panicked") {
+                Ok(v) => {
+                    for (i, s) in v.into_iter().enumerate() {
+                        parts[start + i] = Some(s);
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+    });
+    if let Some(e) = errors.into_iter().next() {
+        return Err(e);
+    }
+    Ok(parts.into_iter().map(|x| x.unwrap()).collect())
 }
 
 /// Deterministic xorshift for configuration sampling; no external RNG.

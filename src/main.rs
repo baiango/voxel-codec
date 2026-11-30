@@ -101,7 +101,9 @@ fn usage() {
          \x20 --coder huffman|paq        entropy coder for the box stream (default huffman)\n\
          \x20 --paq-scope chunk|region   PAQ model reset per chunk or per region\n\
          \x20                            (default chunk)\n\
-         \x20 --skeleton zlib|xz|paq    codec for non-voxel NBT (default xz)"
+         \x20 --skeleton zlib|xz|paq    codec for non-voxel NBT (default xz)\n\
+         \x20 --gpu-lib <libpaq_cuda.so>  encode per-chunk PAQ streams on CUDA\n\
+         \x20 --gpus <n>                devices to use for --gpu-lib (default 1)"
     );
 }
 
@@ -128,6 +130,17 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
                     "region" => PaqScope::Region,
                     _ => return Err(format!("unknown PAQ scope {v}")),
                 };
+            }
+            "--gpu-lib" => {
+                i += 1;
+                let v = args.get(i).ok_or("--gpu-lib needs a path")?;
+                std::env::set_var("VOXC_PAQ_LIB", v);
+                opts.gpu = true;
+            }
+            "--gpus" => {
+                i += 1;
+                let v = args.get(i).ok_or("--gpus needs a number")?;
+                std::env::set_var("VOXC_GPUS", v);
             }
             "--skeleton" => {
                 i += 1;

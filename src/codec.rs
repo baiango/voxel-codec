@@ -91,6 +91,9 @@ pub struct Options {
     /// How the non-voxel NBT skeleton is compressed. PAQ usually wins here and
     /// is slow; zlib is the fast choice.
     pub skeleton: SkeletonCoder,
+    /// Encode the per-chunk PAQ streams with the CUDA library named by
+    /// `VOXC_PAQ_LIB`. Requires the `cuda` feature and `--paq-scope chunk`.
+    pub gpu: bool,
 }
 
 impl Default for Options {
@@ -99,6 +102,7 @@ impl Default for Options {
             coder: EntropyCoder::Huffman,
             paq_scope: PaqScope::Chunk,
             skeleton: SkeletonCoder::Xz,
+            gpu: false,
         }
     }
 }
@@ -609,7 +613,11 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         region_sections.push((r.first_section, end));
     }
 
-    let paq_params = PaqParams::default();
+    let paq_params = if opts.gpu {
+        GPU_PARAMS
+    } else {
+        PaqParams::default()
+    };
     let codebook = if opts.coder == EntropyCoder::Huffman {
         Some(Codebook::build(&counts))
     } else {
@@ -619,43 +627,83 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     stats.table_bytes = tables.len();
 
     // Second pass: entropy-code the stored field bytes.
-    let mut reader = BoxSymbolReader::new(BufReader::with_capacity(1 << 20, File::open(&temp)?));
     let mut streams: Vec<Vec<u8>> = Vec::new();
-    match opts.coder {
-        EntropyCoder::Huffman => {
-            let cb = codebook.as_ref().unwrap();
-            let mut enc = BoxEncoder::new();
-            for &n in &section_counts {
-                for _ in 0..n {
-                    enc.put(&reader.next()?, cb);
-                }
-            }
-            streams = enc.finish();
+    if opts.gpu {
+        if opts.coder != EntropyCoder::Paq || opts.paq_scope != PaqScope::Chunk {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "GPU encoding requires --coder paq --paq-scope chunk",
+            ));
         }
-        EntropyCoder::Paq => match opts.paq_scope {
-            PaqScope::Chunk => {
-                for &n in &chunk_boxes {
-                    let mut model = PaqModel::with_params(paq_params);
-                    let mut enc = RangeEncoder::new();
-                    for _ in 0..n {
-                        model.encode_box(&reader.next()?, &mut enc);
-                    }
-                    streams.push(enc.finish());
-                }
+        #[cfg(not(feature = "cuda"))]
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "GPU encoding needs a build with --features cuda",
+            ));
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let lib = std::env::var_os("VOXC_PAQ_LIB")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "VOXC_PAQ_LIB is not set (or pass --gpu-lib)",
+                    )
+                })?;
+            let gpus: usize = std::env::var("VOXC_GPUS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1);
+            let data = fs::read(&temp)?;
+            let mut offsets = Vec::with_capacity(chunk_boxes.len() + 1);
+            offsets.push(0u64);
+            let mut acc = 0u64;
+            for &n in &chunk_boxes {
+                acc += n as u64;
+                offsets.push(acc);
             }
-            PaqScope::Region => {
-                for &(start, end) in &region_sections {
-                    let mut model = PaqModel::with_params(paq_params);
-                    let mut enc = RangeEncoder::new();
-                    for &n in &section_counts[start..end] {
+            streams = crate::gpu::encode_chunks_multi(&lib, &data, &offsets, paq_params, gpus)?;
+        }
+    } else {
+        let mut reader = BoxSymbolReader::new(BufReader::with_capacity(1 << 20, File::open(&temp)?));
+        match opts.coder {
+            EntropyCoder::Huffman => {
+                let cb = codebook.as_ref().unwrap();
+                let mut enc = BoxEncoder::new();
+                for &n in &section_counts {
+                    for _ in 0..n {
+                        enc.put(&reader.next()?, cb);
+                    }
+                }
+                streams = enc.finish();
+            }
+            EntropyCoder::Paq => match opts.paq_scope {
+                PaqScope::Chunk => {
+                    for &n in &chunk_boxes {
+                        let mut model = PaqModel::with_params(paq_params);
+                        let mut enc = RangeEncoder::new();
                         for _ in 0..n {
                             model.encode_box(&reader.next()?, &mut enc);
                         }
+                        streams.push(enc.finish());
                     }
-                    streams.push(enc.finish());
                 }
-            }
-        },
+                PaqScope::Region => {
+                    for &(start, end) in &region_sections {
+                        let mut model = PaqModel::with_params(paq_params);
+                        let mut enc = RangeEncoder::new();
+                        for &n in &section_counts[start..end] {
+                            for _ in 0..n {
+                                model.encode_box(&reader.next()?, &mut enc);
+                            }
+                        }
+                        streams.push(enc.finish());
+                    }
+                }
+            },
+        }
     }
     stats.box_stream_bytes = streams.iter().map(|s| s.len()).sum();
     let _ = fs::remove_file(&temp);

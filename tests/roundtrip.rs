@@ -112,6 +112,7 @@ fn whole_archive_round_trips_a_synthetic_region() {
             coder,
             paq_scope: scope,
             skeleton: SkeletonCoder::Xz,
+            gpu: false,
         };
         codec::pack(&mca, &archive, opts).unwrap();
         codec::unpack(&archive, &out).unwrap();
