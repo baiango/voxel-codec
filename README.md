@@ -85,9 +85,8 @@ encode, and xz.
 |---|---:|---|---:|---:|---:|---:|
 | original `.mca` files | 52.59 MB | — | — | — | 1.00x | 0.62x |
 | Minecraft zlib payloads | 32.49 MB | — | — | — | 1.62x | 1.00x |
-| zstd -19 on tar of `.mca` files | 35.26 MB | Apple M4 | — | — | 1.49x | 0.92x |
-| Linear V1, zstd 6 (default) | 28.03 MB | Apple M4 | — | — | 1.88x | 1.16x |
-| Linear V1, zstd 19 | 22.48 MB | Apple M4 | — | — | 2.34x | 1.45x |
+| Linear V1, zstd 6 (default) | 28.03 MB | Apple M4 | 1.31 s | 1.62 s | 1.88x | 1.16x |
+| Linear V1, zstd 19 | 22.48 MB | Apple M4 | 15.94 s | 1.79 s | 2.34x | 1.45x |
 | **default: voxel-aware PAQ, queued GPU config search + xz** | **14.09 MB** | **2× RTX 5070** | **191.6 s** | **19.0 s** | **3.73x** | **2.30x** |
 | voxel-aware PAQ, 500 configs/chunk (search-heavy) | 14.09 MB | 2× RTX 5070 | ~31 min (projected) | 19.0 s | 3.73x | 2.30x |
 | voxel-aware PAQ, fixed 16-context model | 14.04 MB | Apple M4 (CPU) | 156.2 s | 99.7 s | 3.75x | 2.31x |
