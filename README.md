@@ -77,8 +77,8 @@ Options:
 ## Measured on `New World`
 
 Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
-241.50 MB of decompressed chunk NBT. External baselines were measured on an Apple M4; PAQ rows use one RTX 5070
-with CUDA. Encode includes the GPU config search, tuned encode, baseline
+241.50 MB of decompressed chunk NBT. External baselines were measured on an Apple M4; the default PAQ row uses two
+RTX 5070s with CUDA, the fixed-model row uses one RTX 5070. Encode includes the GPU config search, tuned encode, baseline
 encode, and xz.
 
 | | bytes | device | encode | decode | vs region files | vs zlib payload |
@@ -88,8 +88,7 @@ encode, and xz.
 | zstd -19 on tar of `.mca` files | 35.26 MB | Apple M4 | — | — | 1.49x | 0.92x |
 | Linear V1, zstd 6 (default) | 28.03 MB | Apple M4 | — | — | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | Apple M4 | — | — | 2.34x | 1.45x |
-| **default: voxel-aware PAQ, GPU config search + xz** | **14.09 MB** | **2× RTX 5070** | **199.9 s** | **18.6 s** | **3.73x** | **2.30x** |
-| same, 1× RTX 5070 | 14.09 MB | 1× RTX 5070 | 279.3 s | 22.7 s | 3.73x | 2.30x |
+| **default: voxel-aware PAQ, queued GPU config search + xz** | **14.09 MB** | **2× RTX 5070** | **191.6 s** | **19.0 s** | **3.73x** | **2.30x** |
 | voxel-aware PAQ, fixed model + xz | 14.04 MB | RTX 5070 (1 GPU) | 137.4 s | 23.3 s | 3.75x | 2.31x |
 
 The default is one xz stream over all chunk NBT. It is decoded by the same NBT
