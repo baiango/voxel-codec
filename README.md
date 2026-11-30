@@ -100,19 +100,23 @@ encode, and xz.
 | Linear V1, zstd 19 | 22.48 MB | Apple M4 | 15.94 s | 1.79 s | 2.34x | 1.45x |
 | **default (v12): voxel-aware PAQ, queued GPU config search + xz** | **13.61 MB** | **RTX 4070 Ti SUPER** | **288.1 s** | **32.0 s** | **3.86x** | **2.39x** |
 | voxel-aware PAQ, fixed default model (v12, `flags=60`) | 13.55 MB | RTX 4070 Ti SUPER | 120.9 s | 32.7 s | 3.88x | 2.40x |
-| voxel-aware PAQ, fixed previous model (v11, `flags=0`) | 13.97 MB | RTX 4070 Ti SUPER | 118.1 s | — | 3.76x | 2.33x |
-| voxel-aware PAQ, queued GPU config search (v11) | 14.09 MB | 2× RTX 5070 | 191.6 s | 19.0 s | 3.73x | 2.30x |
-| voxel-aware PAQ, 500 configs/chunk (v11) | 14.00 MB | 2× RTX 5070 | 1586.7 s | 16.2 s | 3.76x | 2.32x |
-| voxel-aware PAQ, fixed 16-context model (v11) | 14.04 MB | Apple M4 (CPU) | 156.2 s | 99.7 s | 3.75x | 2.31x |
-| voxel-aware PAQ, tiny 4-context model (v11) | 15.38 MB | Apple M4 (CPU) | 121.7 s | 61.4 s | 3.42x | 2.11x |
-| voxel-aware PAQ, fixed 16-context model (v11) | 14.04 MB | RTX 5070 (1 GPU) | 137.4 s | 23.3 s | 3.75x | 2.31x |
+| voxel-aware PAQ, fixed default model (v12, `flags=60`) | 13.55 MB | Apple M4 (CPU, threads) | 92.9 s | 35.2 s | 3.88x | 2.40x |
+
+### Previous model (v11, `flags=0`)
+
+Kept for comparison; these are not the current default.
+
+| | bytes | device | encode | decode | vs region files | vs zlib payload |
+|---|---:|---|---:|---:|---:|---:|
+| voxel-aware PAQ, fixed 16-context model | 13.97 MB | RTX 4070 Ti SUPER | 118.1 s | — | 3.76x | 2.33x |
+| voxel-aware PAQ, queued GPU config search | 14.09 MB | 2× RTX 5070 | 191.6 s | 19.0 s | 3.73x | 2.30x |
+| voxel-aware PAQ, 500 configs/chunk | 14.00 MB | 2× RTX 5070 | 1586.7 s | 16.2 s | 3.76x | 2.32x |
+| voxel-aware PAQ, fixed 16-context model | 14.04 MB | Apple M4 (CPU) | 156.2 s | 99.7 s | 3.75x | 2.31x |
+| voxel-aware PAQ, tiny 4-context model | 15.38 MB | Apple M4 (CPU) | 121.7 s | 61.4 s | 3.42x | 2.11x |
+| voxel-aware PAQ, fixed 16-context model | 14.04 MB | RTX 5070 (1 GPU) | 137.4 s | 23.3 s | 3.75x | 2.31x |
 
 The default is one xz stream over all chunk NBT. It is decoded by the same NBT
 path as everything else; no voxel transform is needed.
-
-The zstd row is the 12 `.mca` files tarred into one stream (52.61 MB tar) and
-compressed with `zstd -19`, giving 35.26 MB. Almost all of its gain over the raw
-files is removing the 4 KiB sector padding.
 
 The Linear rows are the classic xymb Linear V1 format, converted from the same
 12 `.mca` files with `LinearTools/convert_region_files.py mca2linear` at zstd
