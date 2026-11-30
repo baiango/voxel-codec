@@ -4,24 +4,27 @@ A lossless packer for Minecraft Java Anvil worlds. It reads a `region/`
 directory, packs the **whole world** into one archive, and rebuilds every
 region file byte-for-byte at the uncompressed-NBT level.
 
-**Default: no voxel transform.** Every chunk's decompressed NBT is kept as one
-byte-exact stream and compressed with `xz -9e`. On `New World` that is
-**19.28 MB** against 32.49 MB of Minecraft zlib payloads and 52.59 MB of
-`.mca` files.
+**Default: vertical index unpacking (`idxy`) + xz.** Each 16^3 section's
+packed palette indices are expanded to one byte per voxel in vertical-column
+order, then the whole NBT stream is compressed with `xz -9e`. On `New World`
+that is **17.50 MB** against 32.49 MB of Minecraft zlib payloads and 52.59 MB
+of `.mca` files.
 
-Optional section transforms:
-* `--transform boxes`: greedy 3-D boxes, entropy-coded by Huffman or PAQ.
-* `--transform rle1` / `rle2`: 1-byte or 2-byte run-length encoding of the
-  section palette indices.
+Other section transforms are selectable:
+* `--transform none`: keep the original packed NBT; 19.28 MB.
+* `--transform idx` / `idxz`: flat / Morton index order; 17.74 MB for `idx`.
+* `--transform rle1` / `rle2` / `rle2y` / `rle2z`: run-length variants.
+* `--transform boxes`: greedy 3-D boxes, entropy-coded by Huffman or PAQ;
+  best measured box result was 27.06 MB.
 
-All are off by default because the measurements say they lose: the best box
-configuration found was 27.06 MB, RLE2 was 19.50 MB, and xz over the complete
-NBT is 19.28 MB.
+A **chunk** below means one Minecraft chunk (a 16 x height x 16 NBT column),
+not a 16^3 section. The transforms operate per section; PAQ scopes and GPU
+offsets operate per Minecraft chunk or per region.
 
 ## Usage
 
 ```sh
-# Whole world -> one archive (default: xz over complete NBT)
+# Whole world -> one archive (default: idxy index unpacking + xz)
 cargo run --release -- pack \
   "worlds/New World/dimensions/minecraft/overworld/region" \
   "New World.voxc"
@@ -59,7 +62,7 @@ Options:
 
 | option | values | meaning |
 |---|---|---|
-| `--transform` | `none` (default), `boxes`, `rle1`, `rle2` | section transform |
+| `--transform` | `idxy` (default), `none`, `idx`, `idxz`, `idxd`, `idxdz`, `rle1`, `rle2`, `rle2y`, `rle2z`, `boxes` | section transform |
 | `--coder` | `huffman` (default), `paq` | box-stream entropy coder (only with `--transform boxes`) |
 | `--paq-scope` | `chunk` (default), `region` | reset the PAQ model per chunk or per region |
 | `--skeleton` | `xz` (default), `zlib`, `paq` | coder for the NBT stream |
@@ -81,7 +84,9 @@ Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
 | zstd -19 on tar of `.mca` files | 35.26 MB | 1.49x | 0.92x |
 | Linear V1, zstd 6 (default) | 28.03 MB | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | 2.34x | 1.45x |
-| **default: xz -9e over complete NBT** | **19.28 MB** | **2.73x** | **1.68x** |
+| **default: idxy index unpacking + xz** | **17.50 MB** | **3.01x** | **1.86x** |
+| idx index unpacking + xz | 17.74 MB | 2.96x | 1.83x |
+| xz -9e over complete NBT (no transform) | 19.28 MB | 2.73x | 1.68x |
 | 2-byte RLE + xz skeleton | 19.50 MB | 2.70x | 1.67x |
 | 1-byte RLE + xz skeleton | 21.11 MB | 2.49x | 1.54x |
 | boxes + best cost threshold | 27.06 MB | 1.94x | 1.20x |
@@ -126,10 +131,27 @@ for zstd -19 on the same sample. On the complete NBT, CPU PAQ produces 21.25 MB
 against xz's 19.28 MB archive. The GPU byte model is table-limited and has no
 APM, but the gap is large enough that xz remains the right choice.
 
-The curve is monotonic toward **no transform**. Keeping the complete NBT and
-letting xz find cross-section/cross-chunk matches beats every box variant
-tested. The transform remains in the tree for box/PAQ/CUDA experiments and for
-worlds where a different distribution might favour it.
+Boxes lose to index unpacking. The box path remains for PAQ/CUDA experiments,
+but `idxy` + xz is the shipping default.
+
+### Index-unpacking path
+
+`--transform idxy` (the default) converts each section's packed indices into
+one byte per voxel, in vertical-column order (`x`, `z`, then `y` fastest). `idx`
+uses the flat `x + 16*(z + 16*y)` order and `idxz` a Morton order. Sections
+with a palette above 256 entries stay raw.
+
+Expanding the bits makes the index sequence explicit, and vertical order turns
+soil/stone/air columns into long byte runs that xz compresses well. This is the
+first transform that beats plain xz on the complete NBT:
+
+| transform | archive |
+|---|---:|
+| idxy | **17.50 MB** |
+| idx | 17.74 MB |
+| none | 19.28 MB |
+
+Verified full-world: 7,314 Minecraft chunks, 0 mismatches, byte-exact.
 
 ### RLE path
 

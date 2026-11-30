@@ -28,7 +28,7 @@ pub struct Box3 {
 }
 
 #[inline]
-fn idx(x: usize, y: usize, z: usize) -> usize {
+pub(crate) fn idx(x: usize, y: usize, z: usize) -> usize {
     x + SEC * (z + SEC * y)
 }
 

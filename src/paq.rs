@@ -23,7 +23,7 @@ pub const FIELDS: usize = 8;
 pub const MAX_ORDERS: usize = 6;
 pub const MAX_CROSS: usize = 4;
 pub const MAX_TABLES: usize = MAX_ORDERS + MAX_CROSS + 1;
-pub const MAX_NIN: usize = MAX_TABLES + 1;
+pub const MAX_NIN: usize = MAX_TABLES + 2;
 const MAX_TABLE_BITS: u32 = 19;
 
 /// Model parameters. `Default` is the CPU model used for normal PAQ archives.
@@ -40,6 +40,9 @@ pub struct PaqParams {
     /// Weight of the APM output out of 8 (0 = ignore, 6 = the CPU default).
     pub apm_blend: i32,
     pub apm_rate_shift: i32,
+    /// Enable a match model (LZP-style prediction from the last occurrence of
+    /// the previous 4 symbols). Useful for byte streams; off for boxes.
+    pub match_model: bool,
 }
 
 impl Default for PaqParams {
@@ -55,6 +58,7 @@ impl Default for PaqParams {
             apm: true,
             apm_blend: 6,
             apm_rate_shift: 6,
+            match_model: false,
         }
     }
 }
@@ -77,6 +81,7 @@ impl PaqParams {
             && (1..=15).contains(&self.lr_shift)
             && (1..=8).contains(&self.rate_shift)
             && (1..=8).contains(&self.apm_rate_shift)
+            && self.orders + self.cross + self.block_ctx as usize + 1 <= MAX_NIN - 1
     }
 }
 
@@ -91,6 +96,12 @@ pub struct PaqModel {
     prev_block: u16,
     /// Secondary symbol estimation: per field/bit/previous-symbol curve.
     apm: Vec<u16>,
+    history: Vec<u8>,
+    match_table: Vec<u32>,
+    match_pos: usize,
+    match_len: u32,
+    match_active: bool,
+    match_mismatch: bool,
 }
 
 impl PaqModel {
@@ -109,6 +120,12 @@ impl PaqModel {
             last_stream: 0,
             prev_block: 0,
             apm: Vec::new(),
+            history: Vec::new(),
+            match_table: Vec::new(),
+            match_pos: 0,
+            match_len: 0,
+            match_active: false,
+            match_mismatch: false,
         };
         m.reset();
         m
@@ -141,6 +158,17 @@ impl PaqModel {
         } else {
             self.apm.clear();
         }
+        if self.p.match_model {
+            self.history.clear();
+            self.match_table = vec![0u32; 1 << 20];
+            self.match_pos = 0;
+            self.match_len = 0;
+            self.match_active = false;
+        } else {
+            self.history.clear();
+            self.match_table.clear();
+        }
+        self.match_mismatch = false;
         let nin = self.p.nin();
         for w in &mut self.weights {
             for (i, x) in w.iter_mut().enumerate() {
@@ -199,7 +227,8 @@ impl PaqModel {
         prefix: u32,
         block_ctx: u16,
     ) -> (i32, i32, [i32; MAX_NIN], usize, i32) {
-        let st = self.inputs(field, prefix, block_ctx);
+        let mut st = self.inputs(field, prefix, block_ctx);
+        st[MAX_NIN - 1] = self.match_input(bitpos);
         let nin = self.p.nin();
         let w = &self.weights[field * 8 + bitpos];
         let mut dot: i64 = 0;
@@ -238,10 +267,14 @@ impl PaqModel {
         apm_idx: usize,
         apm_w: i32,
     ) {
-        let nin = self.p.nin();
+        if let Some(pred) = self.match_pred(bitpos) {
+            if pred != bit {
+                self.match_mismatch = true;
+            }
+        }
         let err = ((bit as i32) << 12) - p_mix;
         let w = &mut self.weights[field * 8 + bitpos];
-        for i in 0..nin {
+        for i in 0..MAX_NIN {
             let delta = (err * st[i]) >> self.p.lr_shift;
             w[i] = (w[i] + delta).clamp(-(1 << 22), 1 << 22);
         }
@@ -286,6 +319,65 @@ impl PaqModel {
     fn push_history(&mut self, field: usize, sym: u8) {
         self.hist[field] = (self.hist[field] << 8) | sym as u64;
         self.last_stream = (self.last_stream << 8) | sym as u64;
+        if !self.p.match_model {
+            return;
+        }
+        let mut h = 0u64;
+        let n = self.history.len();
+        for i in n.saturating_sub(4)..n {
+            h = (h << 8) | self.history[i] as u64;
+        }
+        h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let slot = ((h >> 32) as usize) & ((1 << 20) - 1);
+        let prev = self.match_table[slot];
+        if self.match_active && !self.match_mismatch {
+            self.match_len = self.match_len.saturating_add(1);
+            if self.match_pos < self.history.len() {
+                self.match_pos += 1;
+            } else {
+                self.match_active = false;
+            }
+        } else if prev != 0 {
+            self.match_pos = (prev - 1) as usize;
+            self.match_len = 1;
+            self.match_active = true;
+        } else {
+            self.match_active = false;
+        }
+        self.match_table[slot] = (self.history.len() + 1) as u32;
+        self.match_mismatch = false;
+        self.history.push(sym);
+    }
+
+    #[inline]
+    fn match_pred(&self, bitpos: usize) -> Option<u8> {
+        if !self.p.match_model
+            || !self.match_active
+            || self.match_mismatch
+            || self.match_pos >= self.history.len()
+        {
+            return None;
+        }
+        Some((self.history[self.match_pos] >> (7 - bitpos)) & 1)
+    }
+
+    #[inline]
+    fn match_input(&self, bitpos: usize) -> i32 {
+        let Some(bit) = self.match_pred(bitpos) else {
+            return 0;
+        };
+        let conf = match self.match_len {
+            0..=1 => 0,
+            2..=3 => 256,
+            4..=7 => 640,
+            8..=15 => 1024,
+            _ => 1600,
+        };
+        if bit == 1 {
+            conf
+        } else {
+            -conf
+        }
     }
 
     pub fn encode_bytes(&mut self, bytes: &[u8], enc: &mut RangeEncoder) {
@@ -337,6 +429,7 @@ impl PaqModel {
         block_ctx: u16,
         enc: &mut RangeEncoder,
     ) {
+        self.match_mismatch = false;
         let mut prefix = 1u32;
         for bitpos in 0..8 {
             let bit = (sym >> (7 - bitpos)) & 1;
@@ -350,6 +443,7 @@ impl PaqModel {
     }
 
     fn decode_symbol(&mut self, field: usize, block_ctx: u16, dec: &mut RangeDecoder<'_>) -> u8 {
+        self.match_mismatch = false;
         let mut prefix = 1u32;
         let mut sym = 0u8;
         for bitpos in 0..8 {
@@ -491,7 +585,12 @@ impl<'a> RangeDecoder<'a> {
 
 /// Compress a flat byte stream (the NBT skeleton) with the default model.
 pub fn encode_stream(data: &[u8]) -> Vec<u8> {
-    let mut model = PaqModel::new();
+    let p = PaqParams {
+        orders: 6,
+        match_model: true,
+        ..PaqParams::default()
+    };
+    let mut model = PaqModel::with_params(p);
     let mut enc = RangeEncoder::new();
     for &b in data {
         model.encode_symbol(0, b, 0, &mut enc);
@@ -501,7 +600,12 @@ pub fn encode_stream(data: &[u8]) -> Vec<u8> {
 
 /// Decode `n` bytes written by [`encode_stream`].
 pub fn decode_stream(enc: &[u8], n: usize) -> Vec<u8> {
-    PaqModel::new().decode_stream(enc, n)
+    let p = PaqParams {
+        orders: 6,
+        match_model: true,
+        ..PaqParams::default()
+    };
+    PaqModel::with_params(p).decode_stream(enc, n)
 }
 
 fn stretch_table() -> &'static [i32; 4096] {

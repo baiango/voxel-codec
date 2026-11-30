@@ -284,6 +284,7 @@ pub fn random_configs(n: usize, seed: u64) -> Vec<PaqParams> {
             apm: false,
             apm_blend: 0,
             apm_rate_shift: 6,
+            match_model: false,
         });
     }
     out
@@ -304,8 +305,67 @@ impl SearchRow {
     }
 }
 
-/// Encode every config over the sampled box stream, split across `gpus`
-/// devices, and return rows sorted by compressed size.
+/// Encode every config over an explicit chunk/region offset list, split across
+/// `gpus` devices, and return rows sorted by compressed size.
+pub fn search_offsets(
+    lib_path: &Path,
+    data: &[u8],
+    offsets: &[u64],
+    configs: Vec<PaqParams>,
+    gpus: usize,
+    mode: GpuMode,
+) -> io::Result<Vec<SearchRow>> {
+    if offsets.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let total_items = offsets[offsets.len() - 1];
+    let gpus = gpus.max(1);
+    let mut rows = Vec::with_capacity(configs.len());
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for g in 0..gpus {
+            let slice = &configs[g..];
+            let chunk: Vec<(usize, PaqParams)> = slice
+                .iter()
+                .enumerate()
+                .step_by(gpus)
+                .map(|(i, &p)| (g + i, p))
+                .collect();
+            if chunk.is_empty() {
+                continue;
+            }
+            let data = data;
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::with_capacity(chunk.len());
+                for (id, params) in chunk {
+                    match encode_chunk_lens(lib_path, data, offsets, g as i32, params, mode) {
+                        Ok(lens) => {
+                            let bytes: u64 = lens.iter().sum();
+                            out.push(Ok(SearchRow {
+                                id,
+                                params,
+                                bytes,
+                                items: total_items,
+                            }));
+                        }
+                        Err(e) => out.push(Err(e)),
+                    }
+                }
+                out
+            }));
+        }
+        for h in handles {
+            for r in h.join().expect("search thread panicked") {
+                rows.push(r?);
+            }
+        }
+        Ok::<(), io::Error>(())
+    })?;
+    rows.sort_by_key(|r| r.bytes);
+    Ok(rows)
+}
+
+/// Uniform chunking helper used when no offset file is supplied.
 pub fn search(
     lib_path: &Path,
     data: &[u8],
@@ -328,52 +388,7 @@ pub fn search(
         offsets.push((i as u64 * chunk_boxes).min(total_boxes));
     }
     offsets.push(total_boxes);
-
-    let gpus = gpus.max(1);
-    let mut rows = Vec::with_capacity(configs.len());
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for g in 0..gpus {
-            let slice = &configs[g..];
-            let chunk: Vec<(usize, PaqParams)> = slice
-                .iter()
-                .enumerate()
-                .step_by(gpus)
-                .map(|(i, &p)| (g + i, p))
-                .collect();
-            if chunk.is_empty() {
-                continue;
-            }
-            let data = data;
-            let offsets = &offsets;
-            handles.push(scope.spawn(move || {
-                let mut out = Vec::with_capacity(chunk.len());
-                for (id, params) in chunk {
-                    match encode_chunk_lens(lib_path, data, offsets, g as i32, params, mode) {
-                        Ok(lens) => {
-                            let bytes: u64 = lens.iter().sum();
-                            out.push(Ok(SearchRow {
-                                id,
-                                params,
-                                bytes,
-                                items: total_boxes,
-                            }));
-                        }
-                        Err(e) => out.push(Err(e)),
-                    }
-                }
-                out
-            }));
-        }
-        for h in handles {
-            for r in h.join().expect("search thread panicked") {
-                rows.push(r?);
-            }
-        }
-        Ok::<(), io::Error>(())
-    })?;
-    rows.sort_by_key(|r| r.bytes);
-    Ok(rows)
+    search_offsets(lib_path, data, &offsets, configs, gpus, mode)
 }
 
 /// Convenience wrapper used by the CLI: generate configs and search.
@@ -402,6 +417,26 @@ pub fn random_search(
         }
     }
     search(lib_path, data, total_boxes, configs, chunk_boxes, gpus, mode)
+}
+
+/// Generate configs and search over an explicit offset list.
+pub fn random_search_offsets(
+    lib_path: &Path,
+    data: &[u8],
+    offsets: &[u64],
+    n_configs: usize,
+    seed: u64,
+    gpus: usize,
+    mode: GpuMode,
+) -> io::Result<Vec<SearchRow>> {
+    let mut configs = random_configs(n_configs, seed);
+    if mode == GpuMode::Bytes {
+        for c in &mut configs {
+            c.block_ctx = false;
+            c.apm = false;
+        }
+    }
+    search_offsets(lib_path, data, offsets, configs, gpus, mode)
 }
 
 #[cfg(test)]

@@ -123,7 +123,7 @@ fn whole_archive_round_trips_a_synthetic_region() {
         assert_eq!(back.chunks[0].nbt, nbt);
     }
 
-    for transform in [Transform::Rle1, Transform::Rle2] {
+    for transform in [Transform::Rle1, Transform::Rle2, Transform::IdxY, Transform::Idx] {
         let archive = dir.join("world-rle.voxc");
         let out = tmp("out-rle");
         let opts = Options {

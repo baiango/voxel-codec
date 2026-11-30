@@ -48,6 +48,13 @@ const VERSION: u8 = 6;
 const SENTINEL: &str = "__data_boxes";
 const RLE1: &str = "__data_rle1";
 const RLE2: &str = "__data_rle2";
+const RLE2Y: &str = "__data_rle2y";
+const RLE2Z: &str = "__data_rle2z";
+const IDX: &str = "__data_idx";
+const IDXY: &str = "__data_idxy";
+const IDXZ: &str = "__data_idxz";
+const IDXD: &str = "__data_idxd";
+const IDXDZ: &str = "__data_idxdz";
 
 /// The model configuration implemented by the CUDA encoder: the PAQ core
 /// without APM, 15-bit tables. Rust uses the same `PaqParams` to decode.
@@ -62,6 +69,7 @@ pub const GPU_PARAMS: PaqParams = PaqParams {
     apm: false,
     apm_blend: 0,
     apm_rate_shift: 6,
+    match_model: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,8 +80,9 @@ pub enum EntropyCoder {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaqScope {
-    /// Reset the model and flush a stream for every chunk. Maximum parallelism
-    /// and random access; the model pays a warm-up cost per chunk.
+    /// Reset the model and flush a stream for every Minecraft chunk (one
+    /// 16 x height x 16 column, not a 16^3 section). Maximum parallelism and
+    /// random access; the model pays a warm-up cost per chunk.
     Chunk,
     /// One model and stream per region.
     Region,
@@ -85,6 +94,13 @@ pub enum Transform {
     Boxes,
     Rle1,
     Rle2,
+    Rle2Y,
+    Rle2Z,
+    Idx,
+    IdxY,
+    IdxZ,
+    IdxD,
+    IdxDZ,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,7 +131,7 @@ impl Default for Options {
             coder: EntropyCoder::Huffman,
             paq_scope: PaqScope::Chunk,
             skeleton: SkeletonCoder::Xz,
-            transform: Transform::None,
+            transform: Transform::IdxY,
             gpu: false,
         }
     }
@@ -356,17 +372,75 @@ fn plan_section(section: &mut Tag, interner: &mut Interner) -> Option<SectionPla
     Some(SectionPlan { data_idx, boxes })
 }
 
-fn rle_encode(indices: &[u16; VOL], mode: u8) -> Option<Vec<u8>> {
+fn morton_coord(m: usize) -> (usize, usize, usize) {
+    let mut c = [0usize; 3];
+    for b in 0..12 {
+        let bit = (m >> b) & 1;
+        c[b % 3] |= bit << (b / 3);
+    }
+    (c[0], c[1], c[2])
+}
+
+fn ordered_indices(indices: &[u16; VOL], order: u8) -> [u16; VOL] {
+    let mut out = [0u16; VOL];
+    match order {
+        1 => {
+            let mut k = 0;
+            for z in 0..greedy::SEC {
+                for x in 0..greedy::SEC {
+                    for y in 0..greedy::SEC {
+                        out[k] = indices[greedy::idx(x, y, z)];
+                        k += 1;
+                    }
+                }
+            }
+        }
+        2 => {
+            for (m, slot) in out.iter_mut().enumerate() {
+                let (x, y, z) = morton_coord(m);
+                *slot = indices[greedy::idx(x, y, z)];
+            }
+        }
+        _ => out.copy_from_slice(indices),
+    }
+    out
+}
+
+fn unordered_indices(ordered: &[u16; VOL], order: u8, out: &mut [u16; VOL]) {
+    match order {
+        1 => {
+            let mut k = 0;
+            for z in 0..greedy::SEC {
+                for x in 0..greedy::SEC {
+                    for y in 0..greedy::SEC {
+                        out[greedy::idx(x, y, z)] = ordered[k];
+                        k += 1;
+                    }
+                }
+            }
+        }
+        2 => {
+            for (m, &v) in ordered.iter().enumerate() {
+                let (x, y, z) = morton_coord(m);
+                out[greedy::idx(x, y, z)] = v;
+            }
+        }
+        _ => out.copy_from_slice(ordered),
+    }
+}
+
+fn rle_encode(indices: &[u16; VOL], mode: u8, order: u8) -> Option<Vec<u8>> {
+    let ordered = ordered_indices(indices, order);
     let (max_run, max_idx) = if mode == 1 { (16usize, 15u16) } else { (256usize, 255u16) };
     let mut out = Vec::new();
     let mut i = 0;
     while i < VOL {
-        let v = indices[i];
+        let v = ordered[i];
         if v > max_idx {
             return None;
         }
         let mut n = 1;
-        while i + n < VOL && indices[i + n] == v && n < max_run {
+        while i + n < VOL && ordered[i + n] == v && n < max_run {
             n += 1;
         }
         if mode == 1 {
@@ -381,7 +455,7 @@ fn rle_encode(indices: &[u16; VOL], mode: u8) -> Option<Vec<u8>> {
 }
 
 /// Replace a section's packed indices with a 1-byte or 2-byte run stream.
-fn plan_rle(section: &mut Tag, mode: u8) -> bool {
+fn plan_rle(section: &mut Tag, mode: u8, order: u8, key: &str) -> bool {
     let Some(bc) = section.get_mut("block_states") else {
         return false;
     };
@@ -422,10 +496,116 @@ fn plan_rle(section: &mut Tag, mode: u8) -> bool {
     if pack_indices(&indices, bits) != *data {
         return false;
     }
-    let Some(bytes) = rle_encode(&indices, mode) else {
+    let Some(bytes) = rle_encode(&indices, mode, order) else {
         return false;
     };
-    let key = if mode == 1 { RLE1 } else { RLE2 };
+    items[data_idx] = (
+        key.to_string(),
+        Tag::ByteArray(bytes.into_iter().map(|b| b as i8).collect()),
+    );
+    true
+}
+
+/// Replace `data` with one byte per voxel (local palette index), optionally
+/// reordered by a spatial scan.
+fn plan_idx(section: &mut Tag, order: u8, key: &str) -> bool {
+    let Some(bc) = section.get_mut("block_states") else {
+        return false;
+    };
+    let Tag::Compound(items) = bc else {
+        return false;
+    };
+    let palette_len = match items
+        .iter()
+        .find(|(k, _)| k == "palette")
+        .map(|(_, v)| v)
+        .and_then(Tag::as_list)
+    {
+        Some(p) if p.len() >= 2 && p.len() <= 256 => p.len(),
+        _ => return false,
+    };
+    let Some(data_idx) = items
+        .iter()
+        .position(|(k, t)| k == "data" && matches!(t, Tag::LongArray(_)))
+    else {
+        return false;
+    };
+    let bits = packed_bits(palette_len);
+    let data = match &items[data_idx].1 {
+        Tag::LongArray(v) => v,
+        _ => unreachable!(),
+    };
+    if data.len() != longs_for(bits) {
+        return false;
+    }
+    let mut indices = [0u16; VOL];
+    if !unpack_indices(data, bits, &mut indices) {
+        return false;
+    }
+    if indices.iter().any(|&i| i as usize >= palette_len) {
+        return false;
+    }
+    if pack_indices(&indices, bits) != *data {
+        return false;
+    }
+    let ordered = ordered_indices(&indices, order);
+    items[data_idx] = (
+        key.to_string(),
+        Tag::ByteArray(ordered.iter().map(|&v| v as i8).collect()),
+    );
+    true
+}
+
+/// Like `plan_idx`, but stores the difference from the previous voxel in the
+/// scan order. Runs become zeros.
+fn plan_idx_delta(section: &mut Tag, order: u8, key: &str) -> bool {
+    let Some(bc) = section.get_mut("block_states") else {
+        return false;
+    };
+    let Tag::Compound(items) = bc else {
+        return false;
+    };
+    let palette_len = match items
+        .iter()
+        .find(|(k, _)| k == "palette")
+        .map(|(_, v)| v)
+        .and_then(Tag::as_list)
+    {
+        Some(p) if p.len() >= 2 && p.len() <= 256 => p.len(),
+        _ => return false,
+    };
+    let Some(data_idx) = items
+        .iter()
+        .position(|(k, t)| k == "data" && matches!(t, Tag::LongArray(_)))
+    else {
+        return false;
+    };
+    let bits = packed_bits(palette_len);
+    let data = match &items[data_idx].1 {
+        Tag::LongArray(v) => v,
+        _ => unreachable!(),
+    };
+    if data.len() != longs_for(bits) {
+        return false;
+    }
+    let mut indices = [0u16; VOL];
+    if !unpack_indices(data, bits, &mut indices) {
+        return false;
+    }
+    if indices.iter().any(|&i| i as usize >= palette_len) {
+        return false;
+    }
+    if pack_indices(&indices, bits) != *data {
+        return false;
+    }
+    let ordered = ordered_indices(&indices, order);
+    let mut prev = 0u8;
+    let mut bytes = Vec::with_capacity(VOL);
+    for &v in &ordered {
+        let v = v as u8;
+        bytes.push(v.wrapping_sub(prev));
+        prev = v;
+    }
     items[data_idx] = (
         key.to_string(),
         Tag::ByteArray(bytes.into_iter().map(|b| b as i8).collect()),
@@ -445,7 +625,88 @@ fn restore_section(
     let Tag::Compound(items) = bc else {
         return Ok(0);
     };
-    for (key, mode) in [(RLE1, 1u8), (RLE2, 2u8)] {
+    for (key, order) in [(IDXD, 0u8), (IDXDZ, 2)] {
+        let Some(pos) = items
+            .iter()
+            .position(|(k, t)| k == key && matches!(t, Tag::ByteArray(_)))
+        else {
+            continue;
+        };
+        let palette_list = items
+            .iter()
+            .find(|(k, _)| k == "palette")
+            .map(|(_, v)| v)
+            .and_then(Tag::as_list)
+            .ok_or("missing palette")?;
+        if palette_list.len() < 2 || palette_list.len() > 256 {
+            return Err("delta index stream with an out-of-range palette".into());
+        }
+        let bytes = match &items[pos].1 {
+            Tag::ByteArray(v) => v,
+            _ => unreachable!(),
+        };
+        if bytes.len() != VOL {
+            return Err("bad delta index stream length".into());
+        }
+        let mut ordered = [0u16; VOL];
+        let mut prev = 0u8;
+        for (i, &b) in bytes.iter().enumerate() {
+            let v = prev.wrapping_add(b as u8);
+            prev = v;
+            if v as usize >= palette_list.len() {
+                return Err("delta index out of palette range".into());
+            }
+            ordered[i] = v as u16;
+        }
+        let mut indices = [0u16; VOL];
+        unordered_indices(&ordered, order, &mut indices);
+        let bits = packed_bits(palette_list.len());
+        items[pos] = ("data".to_string(), Tag::LongArray(pack_indices(&indices, bits)));
+        return Ok(0);
+    }
+    for (key, order) in [(IDX, 0u8), (IDXY, 1), (IDXZ, 2)] {
+        let Some(pos) = items
+            .iter()
+            .position(|(k, t)| k == key && matches!(t, Tag::ByteArray(_)))
+        else {
+            continue;
+        };
+        let palette_list = items
+            .iter()
+            .find(|(k, _)| k == "palette")
+            .map(|(_, v)| v)
+            .and_then(Tag::as_list)
+            .ok_or("missing palette")?;
+        if palette_list.len() < 2 || palette_list.len() > 256 {
+            return Err("index stream with an out-of-range palette".into());
+        }
+        let bytes = match &items[pos].1 {
+            Tag::ByteArray(v) => v,
+            _ => unreachable!(),
+        };
+        if bytes.len() != VOL {
+            return Err("bad index stream length".into());
+        }
+        let mut ordered = [0u16; VOL];
+        for (i, &b) in bytes.iter().enumerate() {
+            let v = b as u8 as u16;
+            if v as usize >= palette_list.len() {
+                return Err("index out of palette range".into());
+            }
+            ordered[i] = v;
+        }
+        let mut indices = [0u16; VOL];
+        unordered_indices(&ordered, order, &mut indices);
+        let bits = packed_bits(palette_list.len());
+        items[pos] = ("data".to_string(), Tag::LongArray(pack_indices(&indices, bits)));
+        return Ok(0);
+    }
+    for (key, mode, order) in [
+        (RLE1, 1u8, 0u8),
+        (RLE2, 2, 0),
+        (RLE2Y, 2, 1),
+        (RLE2Z, 2, 2),
+    ] {
         let Some(pos) = items
             .iter()
             .position(|(k, t)| k == key && matches!(t, Tag::ByteArray(_)))
@@ -466,7 +727,7 @@ fn restore_section(
             Tag::ByteArray(v) => v,
             _ => unreachable!(),
         };
-        let mut indices = [0u16; VOL];
+        let mut ordered = [0u16; VOL];
         let mut at = 0usize;
         if mode == 1 {
             for &b in bytes {
@@ -477,7 +738,7 @@ fn restore_section(
                     return Err("bad 1-byte RLE run".into());
                 }
                 for _ in 0..n {
-                    indices[at] = v;
+                    ordered[at] = v;
                     at += 1;
                 }
             }
@@ -492,7 +753,7 @@ fn restore_section(
                     return Err("bad 2-byte RLE run".into());
                 }
                 for _ in 0..n {
-                    indices[at] = v;
+                    ordered[at] = v;
                     at += 1;
                 }
             }
@@ -501,6 +762,8 @@ fn restore_section(
             return Err("RLE stream does not cover the section".into());
         }
         let bits = packed_bits(palette_list.len());
+        let mut indices = [0u16; VOL];
+        unordered_indices(&ordered, order, &mut indices);
         items[pos] = ("data".to_string(), Tag::LongArray(pack_indices(&indices, bits)));
         return Ok(0);
     }
@@ -718,10 +981,50 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                         }
                     }
                 } else {
-                    let mode = if opts.transform == Transform::Rle1 { 1 } else { 2 };
-                    if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
-                        for section in sections {
-                            plan_rle(section, mode);
+                    if matches!(opts.transform, Transform::IdxD | Transform::IdxDZ) {
+                        let (order, key) = match opts.transform {
+                            Transform::IdxD => (0, IDXD),
+                            Transform::IdxDZ => (2, IDXDZ),
+                            _ => (0, IDXD),
+                        };
+                        if let Some(sections) =
+                            doc.root.get_mut("sections").and_then(Tag::as_list_mut)
+                        {
+                            for section in sections {
+                                plan_idx_delta(section, order, key);
+                            }
+                        }
+                    } else if matches!(
+                        opts.transform,
+                        Transform::Idx | Transform::IdxY | Transform::IdxZ
+                    ) {
+                        let (order, key) = match opts.transform {
+                            Transform::Idx => (0, IDX),
+                            Transform::IdxY => (1, IDXY),
+                            Transform::IdxZ => (2, IDXZ),
+                            _ => (0, IDX),
+                        };
+                        if let Some(sections) =
+                            doc.root.get_mut("sections").and_then(Tag::as_list_mut)
+                        {
+                            for section in sections {
+                                plan_idx(section, order, key);
+                            }
+                        }
+                    } else {
+                        let (mode, order, key) = match opts.transform {
+                            Transform::Rle1 => (1, 0, RLE1),
+                            Transform::Rle2 => (2, 0, RLE2),
+                            Transform::Rle2Y => (2, 1, RLE2Y),
+                            Transform::Rle2Z => (2, 2, RLE2Z),
+                            _ => (2, 0, RLE2),
+                        };
+                        if let Some(sections) =
+                            doc.root.get_mut("sections").and_then(Tag::as_list_mut)
+                        {
+                            for section in sections {
+                                plan_rle(section, mode, order, key);
+                            }
                         }
                     }
                 }
@@ -973,14 +1276,21 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     Ok(stats)
 }
 
-/// Write all decompressed chunk NBT back to back (the "uncompressed archive").
-pub fn dump_nbt(input: &Path, out: &Path) -> io::Result<Stats> {
+/// Write all decompressed chunk NBT back to back (the "uncompressed archive"),
+/// optionally after a section transform. Also writes `<out>.chunks` and
+/// `<out>.regions` (u64 LE byte offsets) for GPU encoding at Minecraft-chunk
+/// or region scope. These are NBT chunk boundaries, not 16^3 sections.
+pub fn dump_nbt(input: &Path, out: &Path, transform: Transform) -> io::Result<Stats> {
     let paths = if input.is_file() {
         vec![input.to_path_buf()]
     } else {
         region_paths(&region_dir(input)?)?
     };
     let mut stats = Stats::default();
+    let mut interner = Interner::new();
+    let mut chunk_offsets = vec![0u64];
+    let mut region_offsets = vec![0u64];
+    let mut pos = 0u64;
     let mut w = BufWriter::with_capacity(1 << 20, File::create(out)?);
     for path in &paths {
         let raw = region::read_region(path)?;
@@ -989,12 +1299,98 @@ pub fn dump_nbt(input: &Path, out: &Path) -> io::Result<Stats> {
         for chunk in raw.chunks {
             stats.chunks += 1;
             stats.nbt_bytes += chunk.nbt.len();
-            w.write_all(&chunk.nbt)?;
+            let bytes = if transform == Transform::None {
+                chunk.nbt.clone()
+            } else {
+                let Ok(mut doc) = nbt::parse(&chunk.nbt) else { continue };
+                match transform {
+                    Transform::Boxes => {
+                        if let Some(sections) =
+                            doc.root.get_mut("sections").and_then(Tag::as_list_mut)
+                        {
+                            for section in sections {
+                                let _ = plan_section(section, &mut interner);
+                            }
+                        }
+                    }
+                    Transform::Rle1
+                    | Transform::Rle2
+                    | Transform::Rle2Y
+                    | Transform::Rle2Z => {
+                        let (mode, order, key) = match transform {
+                            Transform::Rle1 => (1, 0, RLE1),
+                            Transform::Rle2 => (2, 0, RLE2),
+                            Transform::Rle2Y => (2, 1, RLE2Y),
+                            Transform::Rle2Z => (2, 2, RLE2Z),
+                            _ => (2, 0, RLE2),
+                        };
+                        if let Some(sections) =
+                            doc.root.get_mut("sections").and_then(Tag::as_list_mut)
+                        {
+                            for section in sections {
+                                plan_rle(section, mode, order, key);
+                            }
+                        }
+                    }
+                    Transform::Idx | Transform::IdxY | Transform::IdxZ => {
+                        let (order, key) = match transform {
+                            Transform::Idx => (0, IDX),
+                            Transform::IdxY => (1, IDXY),
+                            Transform::IdxZ => (2, IDXZ),
+                            _ => (0, IDX),
+                        };
+                        if let Some(sections) =
+                            doc.root.get_mut("sections").and_then(Tag::as_list_mut)
+                        {
+                            for section in sections {
+                                plan_idx(section, order, key);
+                            }
+                        }
+                    }
+                    Transform::IdxD | Transform::IdxDZ => {
+                        let (order, key) = match transform {
+                            Transform::IdxD => (0, IDXD),
+                            Transform::IdxDZ => (2, IDXDZ),
+                            _ => (0, IDXD),
+                        };
+                        if let Some(sections) =
+                            doc.root.get_mut("sections").and_then(Tag::as_list_mut)
+                        {
+                            for section in sections {
+                                plan_idx_delta(section, order, key);
+                            }
+                        }
+                    }
+                    Transform::None => unreachable!(),
+                }
+                nbt::write(&doc)
+            };
+            w.write_all(&bytes)?;
+            pos += bytes.len() as u64;
+            chunk_offsets.push(pos);
         }
+        region_offsets.push(pos);
     }
     w.flush()?;
+    write_offsets(&with_suffix(out, "chunks"), &chunk_offsets)?;
+    write_offsets(&with_suffix(out, "regions"), &region_offsets)?;
     stats.archive_bytes = fs::metadata(out)?.len() as usize;
     Ok(stats)
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".");
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn write_offsets(path: &Path, offsets: &[u64]) -> io::Result<()> {
+    let mut w = BufWriter::new(File::create(path)?);
+    for &o in offsets {
+        w.write_all(&o.to_le_bytes())?;
+    }
+    w.flush()
 }
 
 /// Write the raw 8-bytes-per-box symbol stream, in the same order the archive
@@ -1368,6 +1764,7 @@ fn read_params(r: &mut Rd<'_>) -> io::Result<PaqParams> {
         lr_shift: v[7] as i32,
         rate_shift: v[8] as i32,
         weight_init: v[9] as i32,
+        match_model: false,
     };
     if !p.validate() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad PAQ params"));

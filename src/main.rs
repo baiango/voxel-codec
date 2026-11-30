@@ -107,7 +107,7 @@ fn usage() {
          \x20 --paq-scope chunk|region   PAQ model reset per chunk or per region\n\
          \x20                            (default chunk)\n\
          \x20 --skeleton zlib|xz|paq    codec for non-voxel NBT (default xz)\n\
-         \x20 --transform none|boxes|rle1|rle2  section transform (default none; xz on full NBT is smaller)\n\
+         \x20 --transform none|boxes|rle*|idx*  section transform (default none)\n\
          \x20 --gpu-lib <libpaq_cuda.so>  encode per-chunk PAQ streams on CUDA\n\
          \x20 --gpus <n>                devices to use for --gpu-lib (default 1)"
     );
@@ -145,6 +145,13 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
                     "boxes" => Transform::Boxes,
                     "rle1" => Transform::Rle1,
                     "rle2" => Transform::Rle2,
+                    "rle2y" => Transform::Rle2Y,
+                    "rle2z" => Transform::Rle2Z,
+                    "idx" => Transform::Idx,
+                    "idxy" => Transform::IdxY,
+                    "idxz" => Transform::IdxZ,
+                    "idxd" => Transform::IdxD,
+                    "idxdz" => Transform::IdxDZ,
                     _ => return Err(format!("unknown transform {v}")),
                 };
             }
@@ -265,7 +272,7 @@ fn main() -> ExitCode {
             }
             let input = PathBuf::from(&pos[0]);
             let out = PathBuf::from(&pos[1]);
-            codec::dump_nbt(&input, &out).map(|s| {
+            codec::dump_nbt(&input, &out, opts.transform).map(|s| {
                 println!("chunks            {}", s.chunks);
                 println!("NBT bytes         {}", human(s.nbt_bytes));
             })
@@ -316,6 +323,7 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
     let mut chunk_boxes = 4096u64;
     let mut out: Option<PathBuf> = None;
     let mut mode = "boxes".to_string();
+    let mut offsets_path: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -334,6 +342,7 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
             "--chunk-boxes" => chunk_boxes = value("--chunk-boxes")?.parse().map_err(bad_num)?,
             "--out" => out = Some(PathBuf::from(value("--out")?)),
             "--mode" => mode = value("--mode")?,
+            "--offsets" => offsets_path = Some(PathBuf::from(value("--offsets")?)),
             other if other.starts_with("--") => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -375,31 +384,63 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
     };
     let item_size: u64 = if gpu_mode == GpuMode::Bytes { 1 } else { 8 };
     let mut bytes = std::fs::read(&data_path)?;
-    let limit = max_boxes.saturating_mul(item_size).min(bytes.len() as u64) as usize;
-    bytes.truncate(limit - limit % item_size as usize);
+    let mut offsets: Option<Vec<u64>> = None;
+    if let Some(p) = &offsets_path {
+        let raw = std::fs::read(p)?;
+        if raw.len() % 8 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "offset file is not a u64 list",
+            ));
+        }
+        let mut v = Vec::with_capacity(raw.len() / 8);
+        for c in raw.chunks_exact(8) {
+            v.push(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+        let end = *v.last().unwrap_or(&0);
+        let want = (end * item_size) as usize;
+        if want > bytes.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "offset file points past the data",
+            ));
+        }
+        bytes.truncate(want);
+        offsets = Some(v);
+    } else {
+        let limit = max_boxes.saturating_mul(item_size).min(bytes.len() as u64) as usize;
+        bytes.truncate(limit - limit % item_size as usize);
+    }
     if bytes.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "empty box stream",
+            "empty input stream",
         ));
     }
+    let items = bytes.len() as u64 / item_size;
     println!(
-        "gpu-search         {} configs, {} GPUs, {} {}s, chunk {}",
+        "gpu-search         {} configs, {} GPUs, {} {}s, {} jobs",
         n_configs,
         gpus,
-        bytes.len() as u64 / item_size,
+        items,
         if gpu_mode == GpuMode::Bytes { "byte" } else { "box" },
-        chunk_boxes
+        offsets.as_ref().map(|o| o.len() - 1).unwrap_or(0)
     );
-    let rows = voxel_codec::gpu::random_search(
-        &lib,
-        &bytes,
-        n_configs,
-        seed,
-        chunk_boxes,
-        gpus,
-        gpu_mode,
-    )?;
+    let rows = if let Some(off) = offsets {
+        voxel_codec::gpu::random_search_offsets(
+            &lib, &bytes, &off, n_configs, seed, gpus, gpu_mode,
+        )?
+    } else {
+        voxel_codec::gpu::random_search(
+            &lib,
+            &bytes,
+            n_configs,
+            seed,
+            chunk_boxes,
+            gpus,
+            gpu_mode,
+        )?
+    };
     println!(
         "{:>4} {:>12} {:>10}  params",
         "id", "bytes", "bits/item"
