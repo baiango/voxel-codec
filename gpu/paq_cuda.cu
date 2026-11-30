@@ -548,6 +548,7 @@ __device__ inline void vpaq_update(const VpaqParamsC& p, const uint64_t* ctx,
 }
 
 __device__ inline void vpaq_encode_section(const uint8_t* sec, int palette_len,
+                                           const uint8_t* below_layer,
                                            const VpaqParamsC& p, uint16_t* tbase,
                                            int ctx_stride, uint32_t tmask, int* weights,
                                            uint16_t* apm, const int16_t* stretch,
@@ -560,7 +561,8 @@ __device__ inline void vpaq_encode_section(const uint8_t* sec, int palette_len,
                 int i = x + 16 * (z + 16 * y);
                 int v = sec[i];
                 int left = x > 0 ? sec[i - 1] : 0;
-                int below = y > 0 ? sec[i - 256] : 0;
+                int below = y > 0 ? sec[i - 256]
+                                  : (below_layer ? below_layer[x + 16 * z] : 0);
                 int back = z > 0 ? sec[i - 16] : 0;
                 uint64_t left2 = x > 1 ? sec[i - 2] : 0;
                 uint64_t below2 = y > 1 ? sec[i - 512] : 0;
@@ -610,6 +612,7 @@ __device__ inline void vpaq_encode_section(const uint8_t* sec, int palette_len,
 
 __device__ uint64_t vpaq_encode_chunk(const uint8_t* idx, uint32_t sec_start,
                                       uint32_t sec_end, const uint16_t* palettes,
+                                      const uint8_t* below,
                                       const VpaqParamsC& p, uint16_t* tbase,
                                       int ctx_stride, uint32_t tsize, uint32_t tmask,
                                       int* wslot, uint16_t* apm,
@@ -619,8 +622,13 @@ __device__ uint64_t vpaq_encode_chunk(const uint8_t* idx, uint32_t sec_start,
     RangeCounter rc;
     rc.init(out);
     for (uint32_t sec = sec_start; sec < sec_end; sec++) {
-        vpaq_encode_section(idx + (uint64_t)sec * 4096, palettes[sec], p, tbase,
-                            ctx_stride, tmask, wslot, apm, stretch, squash, rc);
+        const uint8_t* below_layer =
+            (sec > sec_start && below[sec])
+                ? idx + (uint64_t)(sec - 1) * 4096 + 16 * 16 * 15
+                : nullptr;
+        vpaq_encode_section(idx + (uint64_t)sec * 4096, palettes[sec], below_layer,
+                            p, tbase, ctx_stride, tmask, wslot, apm, stretch, squash,
+                            rc);
     }
     rc.finish();
     return rc.bytes;
@@ -670,6 +678,7 @@ struct RangeDecoderC {
 };
 
 __device__ inline void vpaq_decode_section(uint8_t* sec, int palette_len,
+                                           const uint8_t* below_layer,
                                            const VpaqParamsC& p, uint16_t* tbase,
                                            int ctx_stride, uint32_t tmask, int* weights,
                                            uint16_t* apm, const int16_t* stretch,
@@ -681,7 +690,8 @@ __device__ inline void vpaq_decode_section(uint8_t* sec, int palette_len,
             for (int x = 0; x < 16; x++) {
                 int i = x + 16 * (z + 16 * y);
                 int left = x > 0 ? sec[i - 1] : 0;
-                int below = y > 0 ? sec[i - 256] : 0;
+                int below = y > 0 ? sec[i - 256]
+                                  : (below_layer ? below_layer[x + 16 * z] : 0);
                 int back = z > 0 ? sec[i - 16] : 0;
                 uint64_t left2 = x > 1 ? sec[i - 2] : 0;
                 uint64_t below2 = y > 1 ? sec[i - 512] : 0;
@@ -738,8 +748,8 @@ __device__ inline void vpaq_decode_section(uint8_t* sec, int palette_len,
 
 __device__ void vpaq_decode_chunk(const uint8_t* stream, uint64_t stream_len,
                                   uint32_t sec_start, uint32_t sec_end,
-                                  const uint16_t* palettes, uint8_t* out,
-                                  const VpaqParamsC& p, uint16_t* tbase,
+                                  const uint16_t* palettes, const uint8_t* below,
+                                  uint8_t* out, const VpaqParamsC& p, uint16_t* tbase,
                                   int ctx_stride, uint32_t tsize, uint32_t tmask,
                                   int* wslot, uint16_t* apm,
                                   const int16_t* stretch, const int16_t* squash) {
@@ -747,14 +757,19 @@ __device__ void vpaq_decode_chunk(const uint8_t* stream, uint64_t stream_len,
     RangeDecoderC rd;
     rd.init(stream, stream_len);
     for (uint32_t sec = sec_start; sec < sec_end; sec++) {
-        vpaq_decode_section(out + (uint64_t)sec * 4096, palettes[sec], p, tbase,
-                            ctx_stride, tmask, wslot, apm, stretch, squash, rd);
+        const uint8_t* below_layer =
+            (sec > sec_start && below[sec])
+                ? out + (uint64_t)(sec - 1) * 4096 + 16 * 16 * 15
+                : nullptr;
+        vpaq_decode_section(out + (uint64_t)sec * 4096, palettes[sec], below_layer,
+                            p, tbase, ctx_stride, tmask, wslot, apm, stretch, squash,
+                            rd);
     }
 }
 
 __global__ void vpaq_kernel(const uint8_t* idx, const uint16_t* palettes,
-                            const uint32_t* chunk_sec, int n_chunks,
-                            const VpaqParamsC* params, uint8_t* out,
+                            const uint8_t* below, const uint32_t* chunk_sec,
+                            int n_chunks, const VpaqParamsC* params, uint8_t* out,
                             const uint64_t* out_offsets, uint64_t* out_lens,
                             uint16_t* tables, int* weights, uint16_t* apms,
                             const int16_t* stretch, const int16_t* squash,
@@ -771,7 +786,7 @@ __global__ void vpaq_kernel(const uint8_t* idx, const uint16_t* palettes,
             int* wslot = weights + (uint64_t)slot * 8 * VPAQ_MIX_SETS * VPAQ_NIN;
             uint16_t* apm = apms + (uint64_t)slot * 8 * VPAQ_APM_CTX * VPAQ_APM_NODES;
             uint32_t a = chunk_sec[job], b = chunk_sec[job + 1];
-            out_lens[job] = vpaq_encode_chunk(idx, a, b, palettes, p, tbase,
+            out_lens[job] = vpaq_encode_chunk(idx, a, b, palettes, below, p, tbase,
                                              ctx_stride, tsize, tmask, wslot, apm,
                                              stretch, squash, out + out_offsets[job]);
         }
@@ -784,8 +799,8 @@ __global__ void vpaq_kernel(const uint8_t* idx, const uint16_t* palettes,
 // cores' worth of work. The grid is sized to fill the device and grid-strides
 // over all jobs, so every core stays loaded until the last wave.
 __global__ void vpaq_search_kernel(const uint8_t* idx, const uint16_t* palettes,
-                                   const uint32_t* chunk_sec, int n_chunks,
-                                   const VpaqParamsC* cfgs, int n_cfgs,
+                                   const uint8_t* below, const uint32_t* chunk_sec,
+                                   int n_chunks, const VpaqParamsC* cfgs, int n_cfgs,
                                    unsigned long long* sizes, uint16_t* tables,
                                    int* weights, uint16_t* apms,
                                    const int16_t* stretch, const int16_t* squash) {
@@ -803,7 +818,7 @@ __global__ void vpaq_search_kernel(const uint8_t* idx, const uint16_t* palettes,
         uint32_t tsize = 1u << p.table_bits;
         uint32_t tmask = tsize - 1;
         uint32_t a = chunk_sec[unit], b = chunk_sec[unit + 1];
-        uint64_t n = vpaq_encode_chunk(idx, a, b, palettes, p, tbase, ctx_stride,
+        uint64_t n = vpaq_encode_chunk(idx, a, b, palettes, below, p, tbase, ctx_stride,
                                        tsize, tmask, wslot, apm, stretch, squash,
                                        nullptr);
         sizes[job] = (unsigned long long)n;
@@ -818,8 +833,8 @@ __global__ void vpaq_search_kernel(const uint8_t* idx, const uint16_t* palettes,
 // neighbour. Claims, busy cycles and jobs are accumulated into per-device
 // counters across all batches.
 __global__ void vpaq_search_batch_kernel(
-    const uint8_t* idx, const uint16_t* palettes, const uint32_t* chunk_sec,
-    int n_chunks, const VpaqParamsC* cfgs, int n_cfgs,
+    const uint8_t* idx, const uint16_t* palettes, const uint8_t* below,
+    const uint32_t* chunk_sec, int n_chunks, const VpaqParamsC* cfgs, int n_cfgs,
     uint64_t job_start, uint64_t job_end, uint64_t n_jobs,
     uint64_t perm_stride, unsigned long long* batch_counter,
     unsigned long long* sizes, unsigned long long* device_jobs,
@@ -854,7 +869,7 @@ __global__ void vpaq_search_batch_kernel(
         uint32_t tmask = tsize - 1;
         uint32_t a = chunk_sec[unit], b = chunk_sec[unit + 1];
         unsigned long long j0 = clock64();
-        uint64_t n = vpaq_encode_chunk(idx, a, b, palettes, p, tbase,
+        uint64_t n = vpaq_encode_chunk(idx, a, b, palettes, below, p, tbase,
                                        ctx_stride, tsize, tmask, wslot, apm,
                                        stretch, squash, nullptr);
         local_busy += clock64() - j0;
@@ -873,8 +888,8 @@ __global__ void vpaq_search_batch_kernel(
 
 __global__ void vpaq_decode_kernel(const uint8_t* streams, const uint64_t* stream_off,
                                    const uint64_t* stream_len, const uint16_t* palettes,
-                                   const uint32_t* chunk_sec, int n_chunks,
-                                   const VpaqParamsC* params, uint8_t* out,
+                                   const uint8_t* below, const uint32_t* chunk_sec,
+                                   int n_chunks, const VpaqParamsC* params, uint8_t* out,
                                    uint16_t* tables, int* weights, uint16_t* apms,
                                    const int16_t* stretch, const int16_t* squash,
                                    int slots_total, int ctx_stride) {
@@ -891,7 +906,7 @@ __global__ void vpaq_decode_kernel(const uint8_t* streams, const uint64_t* strea
             uint16_t* apm = apms + (uint64_t)slot * 8 * VPAQ_APM_CTX * VPAQ_APM_NODES;
             uint32_t a = chunk_sec[job], b = chunk_sec[job + 1];
             vpaq_decode_chunk(streams + stream_off[job], stream_len[job], a, b,
-                              palettes, out, p, tbase, ctx_stride, tsize,
+                              palettes, below, out, p, tbase, ctx_stride, tsize,
                               tmask, wslot, apm, stretch, squash);
         }
         __syncthreads();
@@ -916,9 +931,10 @@ static int vpaq_alloc_common(int device, uint64_t* free_bytes, cudaError_t* e) {
 
 extern "C" int vpaq_encode_chunks_cuda(
     const uint8_t* idx, uint64_t idx_bytes,
-    const uint16_t* palettes, const uint32_t* chunk_sec, int n_chunks,
-    int device, const VpaqParamsC* params, uint8_t* out, const uint64_t* out_offsets,
-    uint64_t out_bytes, uint64_t* out_lens, char* err, int err_len) {
+    const uint16_t* palettes, const uint8_t* below, const uint32_t* chunk_sec,
+    int n_chunks, int device, const VpaqParamsC* params, uint8_t* out,
+    const uint64_t* out_offsets, uint64_t out_bytes, uint64_t* out_lens,
+    char* err, int err_len) {
     auto fail = [&](const char* msg, cudaError_t e) {
         if (err && err_len > 0) snprintf(err, err_len, "%s: %s", msg, cudaGetErrorString(e));
         return 1;
@@ -928,6 +944,7 @@ extern "C" int vpaq_encode_chunks_cuda(
     if (vpaq_alloc_common(device, &free_bytes, &e)) return fail("device", e);
     uint8_t* d_idx = nullptr;
     uint16_t* d_pal = nullptr;
+    uint8_t* d_below = nullptr;
     uint32_t* d_sec = nullptr;
     uint8_t* d_out = nullptr;
     uint64_t* d_off = nullptr;
@@ -941,6 +958,8 @@ extern "C" int vpaq_encode_chunks_cuda(
     uint64_t n_sections = idx_bytes / 4096;
     if ((e = cudaMalloc(&d_pal, (n_sections ? n_sections : 1) * sizeof(uint16_t))) != cudaSuccess) return fail("malloc pal", e);
     if ((e = cudaMemcpy(d_pal, palettes, n_sections * sizeof(uint16_t), cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy pal", e);
+    if ((e = cudaMalloc(&d_below, n_sections ? n_sections : 1)) != cudaSuccess) return fail("malloc below", e);
+    if ((e = cudaMemcpy(d_below, below, n_sections, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy below", e);
     if ((e = cudaMalloc(&d_sec, sizeof(uint32_t) * (n_chunks + 1))) != cudaSuccess) return fail("malloc sec", e);
     if ((e = cudaMemcpy(d_sec, chunk_sec, sizeof(uint32_t) * (n_chunks + 1), cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy sec", e);
     if ((e = cudaMalloc(&d_off, sizeof(uint64_t) * (n_chunks ? n_chunks : 1))) != cudaSuccess) return fail("malloc off", e);
@@ -968,23 +987,24 @@ extern "C" int vpaq_encode_chunks_cuda(
     VpaqParamsC* d_params = nullptr;
     if ((e = cudaMalloc(&d_params, sizeof(VpaqParamsC) * n_chunks)) != cudaSuccess) return fail("malloc params", e);
     if ((e = cudaMemcpy(d_params, params, sizeof(VpaqParamsC) * n_chunks, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy params", e);
-    vpaq_kernel<<<slots / 32, 32>>>(d_idx, d_pal, d_sec, n_chunks, d_params, d_out,
-                                    d_off, d_lens, d_tables, d_w, d_apm, d_st, d_sq,
-                                    slots, ctx_stride);
+    vpaq_kernel<<<slots / 32, 32>>>(d_idx, d_pal, d_below, d_sec, n_chunks, d_params,
+                                    d_out, d_off, d_lens, d_tables, d_w, d_apm, d_st,
+                                    d_sq, slots, ctx_stride);
     if ((e = cudaGetLastError()) != cudaSuccess) return fail("launch", e);
     if ((e = cudaDeviceSynchronize()) != cudaSuccess) return fail("sync", e);
     if ((e = cudaMemcpy(out, d_out, out_bytes ? out_bytes : 1, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("copy out", e);
     if ((e = cudaMemcpy(out_lens, d_lens, sizeof(uint64_t) * n_chunks, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("copy lens", e);
-    cudaFree(d_idx); cudaFree(d_pal); cudaFree(d_sec); cudaFree(d_off); cudaFree(d_lens);
-    cudaFree(d_out); cudaFree(d_tables); cudaFree(d_w); cudaFree(d_apm);
-    cudaFree(d_st); cudaFree(d_sq); cudaFree(d_params);
+    cudaFree(d_idx); cudaFree(d_pal); cudaFree(d_below); cudaFree(d_sec);
+    cudaFree(d_off); cudaFree(d_lens); cudaFree(d_out); cudaFree(d_tables);
+    cudaFree(d_w); cudaFree(d_apm); cudaFree(d_st); cudaFree(d_sq);
+    cudaFree(d_params);
     return 0;
 }
 
 extern "C" int vpaq_search_chunks_cuda(
     const uint8_t* idx, uint64_t idx_bytes,
-    const uint16_t* palettes, const uint32_t* chunk_sec, int n_chunks,
-    const VpaqParamsC* cfgs, int n_cfgs, int device,
+    const uint16_t* palettes, const uint8_t* below, const uint32_t* chunk_sec,
+    int n_chunks, const VpaqParamsC* cfgs, int n_cfgs, int device,
     uint64_t* sizes, char* err, int err_len) {
     auto fail = [&](const char* msg, cudaError_t e) {
         if (err && err_len > 0) snprintf(err, err_len, "%s: %s", msg, cudaGetErrorString(e));
@@ -996,6 +1016,7 @@ extern "C" int vpaq_search_chunks_cuda(
     if (vpaq_alloc_common(device, &free_bytes, &e)) return fail("device", e);
     uint8_t* d_idx = nullptr;
     uint16_t* d_pal = nullptr;
+    uint8_t* d_below = nullptr;
     uint32_t* d_sec = nullptr;
     VpaqParamsC* d_cfgs = nullptr;
     unsigned long long* d_sizes = nullptr;
@@ -1008,6 +1029,8 @@ extern "C" int vpaq_search_chunks_cuda(
     uint64_t n_sections = idx_bytes / 4096;
     if ((e = cudaMalloc(&d_pal, (n_sections ? n_sections : 1) * sizeof(uint16_t))) != cudaSuccess) return fail("malloc pal", e);
     if ((e = cudaMemcpy(d_pal, palettes, n_sections * sizeof(uint16_t), cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy pal", e);
+    if ((e = cudaMalloc(&d_below, n_sections ? n_sections : 1)) != cudaSuccess) return fail("malloc below", e);
+    if ((e = cudaMemcpy(d_below, below, n_sections, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy below", e);
     if ((e = cudaMalloc(&d_sec, sizeof(uint32_t) * (n_chunks + 1))) != cudaSuccess) return fail("malloc sec", e);
     if ((e = cudaMemcpy(d_sec, chunk_sec, sizeof(uint32_t) * (n_chunks + 1), cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy sec", e);
     if ((e = cudaMalloc(&d_cfgs, sizeof(VpaqParamsC) * n_cfgs)) != cudaSuccess) return fail("malloc cfgs", e);
@@ -1035,7 +1058,7 @@ extern "C" int vpaq_search_chunks_cuda(
     if ((e = cudaMalloc(&d_w, slots * 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int))) != cudaSuccess) return fail("malloc weights", e);
     uint16_t* d_apm = nullptr;
     if ((e = cudaMalloc(&d_apm, slots * 8 * VPAQ_APM_CTX * VPAQ_APM_NODES * sizeof(uint16_t))) != cudaSuccess) return fail("malloc apm", e);
-    vpaq_search_kernel<<<grid, block>>>(d_idx, d_pal, d_sec, n_chunks, d_cfgs,
+    vpaq_search_kernel<<<grid, block>>>(d_idx, d_pal, d_below, d_sec, n_chunks, d_cfgs,
                                         n_cfgs, d_sizes, d_tables, d_w, d_apm,
                                         d_st, d_sq);
     if ((e = cudaGetLastError()) != cudaSuccess) return fail("launch", e);
@@ -1047,9 +1070,9 @@ extern "C" int vpaq_search_chunks_cuda(
         return fail("copy sizes", e);
     for (size_t i = 0; i < n_sizes; i++) sizes[i] = (uint64_t)host_sizes[i];
     free(host_sizes);
-    cudaFree(d_idx); cudaFree(d_pal); cudaFree(d_sec); cudaFree(d_cfgs);
-    cudaFree(d_sizes); cudaFree(d_tables); cudaFree(d_w); cudaFree(d_apm);
-    cudaFree(d_st); cudaFree(d_sq);
+    cudaFree(d_idx); cudaFree(d_pal); cudaFree(d_below); cudaFree(d_sec);
+    cudaFree(d_cfgs); cudaFree(d_sizes); cudaFree(d_tables); cudaFree(d_w);
+    cudaFree(d_apm); cudaFree(d_st); cudaFree(d_sq);
     return 0;
 }
 
@@ -1060,6 +1083,7 @@ struct VpaqQueueDev {
     int dev = -1;
     uint8_t* idx = nullptr;
     uint16_t* pal = nullptr;
+    uint8_t* below = nullptr;
     uint32_t* sec = nullptr;
     VpaqParamsC* cfgs = nullptr;
     uint64_t* sizes = nullptr;
@@ -1094,8 +1118,8 @@ struct VpaqQueueDev {
 // more jobs. There is no mutex.
 extern "C" int vpaq_search_queue_multi_cuda(
     const uint8_t* idx, uint64_t idx_bytes,
-    const uint16_t* palettes, const uint32_t* chunk_sec, int n_chunks,
-    const VpaqParamsC* cfgs, int n_cfgs,
+    const uint16_t* palettes, const uint8_t* below, const uint32_t* chunk_sec,
+    int n_chunks, const VpaqParamsC* cfgs, int n_cfgs,
     const int* devices, int n_devices,
     uint64_t* sizes, uint64_t* device_jobs, uint64_t* device_busy_cycles,
     double* device_ms, int* device_slots, int* device_clock_khz,
@@ -1142,6 +1166,7 @@ extern "C" int vpaq_search_queue_multi_cuda(
             cudaSetDevice(b.dev);
             if (b.idx) cudaFree(b.idx);
             if (b.pal) cudaFree(b.pal);
+            if (b.below) cudaFree(b.below);
             if (b.sec) cudaFree(b.sec);
             if (b.cfgs) cudaFree(b.cfgs);
             if (b.sizes) cudaFree(b.sizes);
@@ -1170,6 +1195,8 @@ extern "C" int vpaq_search_queue_multi_cuda(
         if ((e = cudaMemcpy(b.idx, idx, idx_bytes, cudaMemcpyHostToDevice)) != cudaSuccess) { release(); return fail("copy idx", e); }
         if ((e = cudaMalloc(&b.pal, (n_sections ? n_sections : 1) * sizeof(uint16_t))) != cudaSuccess) { release(); return fail("malloc pal", e); }
         if ((e = cudaMemcpy(b.pal, palettes, n_sections * sizeof(uint16_t), cudaMemcpyHostToDevice)) != cudaSuccess) { release(); return fail("copy pal", e); }
+        if ((e = cudaMalloc(&b.below, n_sections ? n_sections : 1)) != cudaSuccess) { release(); return fail("malloc below", e); }
+        if ((e = cudaMemcpy(b.below, below, n_sections, cudaMemcpyHostToDevice)) != cudaSuccess) { release(); return fail("copy below", e); }
         if ((e = cudaMalloc(&b.sec, sizeof(uint32_t) * (n_chunks + 1))) != cudaSuccess) { release(); return fail("malloc sec", e); }
         if ((e = cudaMemcpy(b.sec, chunk_sec, sizeof(uint32_t) * (n_chunks + 1), cudaMemcpyHostToDevice)) != cudaSuccess) { release(); return fail("copy sec", e); }
         if ((e = cudaMalloc(&b.cfgs, sizeof(VpaqParamsC) * n_cfgs)) != cudaSuccess) { release(); return fail("malloc cfgs", e); }
@@ -1260,7 +1287,7 @@ extern "C" int vpaq_search_queue_multi_cuda(
                 te = cudaMemsetAsync(b.batch_counter, 0, sizeof(uint64_t), 0);
                 if (te != cudaSuccess) { b.thread_err = te; break; }
                 vpaq_search_batch_kernel<<<b.slots / block, block>>>(
-                    b.idx, b.pal, b.sec, n_chunks, b.cfgs, n_cfgs, start, end,
+                    b.idx, b.pal, b.below, b.sec, n_chunks, b.cfgs, n_cfgs, start, end,
                     n_jobs, perm_stride,
                     (unsigned long long*)b.batch_counter,
                     (unsigned long long*)b.sizes,
@@ -1332,9 +1359,9 @@ extern "C" int vpaq_search_queue_multi_cuda(
 
 extern "C" int vpaq_decode_chunks_cuda(
     const uint8_t* streams, const uint64_t* stream_off, const uint64_t* stream_len,
-    uint64_t streams_bytes, const uint16_t* palettes, const uint32_t* chunk_sec,
-    int n_chunks, int device, const VpaqParamsC* params, uint8_t* out,
-    char* err, int err_len) {
+    uint64_t streams_bytes, const uint16_t* palettes, const uint8_t* below,
+    const uint32_t* chunk_sec, int n_chunks, int device, const VpaqParamsC* params,
+    uint8_t* out, char* err, int err_len) {
     auto fail = [&](const char* msg, cudaError_t e) {
         if (err && err_len > 0) snprintf(err, err_len, "%s: %s", msg, cudaGetErrorString(e));
         return 1;
@@ -1347,6 +1374,7 @@ extern "C" int vpaq_decode_chunks_cuda(
     uint64_t* d_off = nullptr;
     uint64_t* d_len = nullptr;
     uint16_t* d_pal = nullptr;
+    uint8_t* d_below = nullptr;
     uint32_t* d_sec = nullptr;
     uint8_t* d_out = nullptr;
     uint16_t* d_tables = nullptr;
@@ -1363,6 +1391,8 @@ extern "C" int vpaq_decode_chunks_cuda(
     if ((e = cudaMemcpy(d_len, stream_len, sizeof(uint64_t) * n_chunks, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy lengths", e);
     if ((e = cudaMalloc(&d_pal, (n_sections ? n_sections : 1) * sizeof(uint16_t))) != cudaSuccess) return fail("malloc pal", e);
     if ((e = cudaMemcpy(d_pal, palettes, n_sections * sizeof(uint16_t), cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy pal", e);
+    if ((e = cudaMalloc(&d_below, n_sections ? n_sections : 1)) != cudaSuccess) return fail("malloc below", e);
+    if ((e = cudaMemcpy(d_below, below, n_sections, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy below", e);
     if ((e = cudaMalloc(&d_sec, sizeof(uint32_t) * (n_chunks + 1))) != cudaSuccess) return fail("malloc sec", e);
     if ((e = cudaMemcpy(d_sec, chunk_sec, sizeof(uint32_t) * (n_chunks + 1), cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy sec", e);
     if ((e = cudaMalloc(&d_out, out_bytes ? out_bytes : 1)) != cudaSuccess) return fail("malloc out", e);
@@ -1387,15 +1417,16 @@ extern "C" int vpaq_decode_chunks_cuda(
     VpaqParamsC* d_params = nullptr;
     if ((e = cudaMalloc(&d_params, sizeof(VpaqParamsC) * n_chunks)) != cudaSuccess) return fail("malloc params", e);
     if ((e = cudaMemcpy(d_params, params, sizeof(VpaqParamsC) * n_chunks, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy params", e);
-    vpaq_decode_kernel<<<slots / 32, 32>>>(d_streams, d_off, d_len, d_pal, d_sec,
-                                           n_chunks, d_params, d_out, d_tables, d_w,
-                                           d_apm, d_st, d_sq, slots, ctx_stride);
+    vpaq_decode_kernel<<<slots / 32, 32>>>(d_streams, d_off, d_len, d_pal, d_below,
+                                           d_sec, n_chunks, d_params, d_out, d_tables,
+                                           d_w, d_apm, d_st, d_sq, slots, ctx_stride);
     if ((e = cudaGetLastError()) != cudaSuccess) return fail("launch", e);
     if ((e = cudaDeviceSynchronize()) != cudaSuccess) return fail("sync", e);
     if ((e = cudaMemcpy(out, d_out, out_bytes ? out_bytes : 1, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("copy out", e);
     cudaFree(d_streams); cudaFree(d_off); cudaFree(d_len); cudaFree(d_pal);
-    cudaFree(d_sec); cudaFree(d_out); cudaFree(d_tables); cudaFree(d_w);
-    cudaFree(d_apm); cudaFree(d_st); cudaFree(d_sq); cudaFree(d_params);
+    cudaFree(d_below); cudaFree(d_sec); cudaFree(d_out); cudaFree(d_tables);
+    cudaFree(d_w); cudaFree(d_apm); cudaFree(d_st); cudaFree(d_sq);
+    cudaFree(d_params);
     return 0;
 }
 

@@ -278,11 +278,22 @@ fn vpaq_lib(lib_path: &Path) -> io::Result<Library> {
     })
 }
 
-fn vpaq_check(indices: &[u8], palettes: &[u16], chunk_sections: &[u32]) -> io::Result<()> {
+fn vpaq_check(
+    indices: &[u8],
+    palettes: &[u16],
+    below: &[u8],
+    chunk_sections: &[u32],
+) -> io::Result<()> {
     if indices.len() % 4096 != 0 || palettes.len() != indices.len() / 4096 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "bad section arrays",
+        ));
+    }
+    if below.len() != palettes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "below flags do not match the section count",
         ));
     }
     if chunk_sections.is_empty() {
@@ -351,6 +362,7 @@ type VpaqEncodeFn = unsafe extern "C" fn(
     *const u8,
     u64,
     *const u16,
+    *const u8,
     *const u32,
     i32,
     i32,
@@ -367,6 +379,7 @@ type VpaqSearchFn = unsafe extern "C" fn(
     *const u8,
     u64,
     *const u16,
+    *const u8,
     *const u32,
     i32,
     *const VpaqParamsC,
@@ -383,6 +396,7 @@ type VpaqDecodeFn = unsafe extern "C" fn(
     *const u64,
     u64,
     *const u16,
+    *const u8,
     *const u32,
     i32,
     i32,
@@ -409,11 +423,12 @@ pub fn vpaq_encode_chunks(
     lib_path: &Path,
     indices: &[u8],
     palettes: &[u16],
+    below: &[u8],
     chunk_sections: &[u32],
     params: &[crate::vpaq::VpaqParams],
     device: i32,
 ) -> io::Result<Vec<Vec<u8>>> {
-    vpaq_check(indices, palettes, chunk_sections)?;
+    vpaq_check(indices, palettes, below, chunk_sections)?;
     if chunk_sections.len() < 2 {
         return Ok(Vec::new());
     }
@@ -458,6 +473,7 @@ pub fn vpaq_encode_chunks(
             indices.as_ptr(),
             indices.len() as u64,
             palettes.as_ptr(),
+            below.as_ptr(),
             chunk_sections.as_ptr(),
             n_chunks as i32,
             device,
@@ -536,12 +552,13 @@ pub fn vpaq_search(
     lib_path: &Path,
     indices: &[u8],
     palettes: &[u16],
+    below: &[u8],
     unit_sections: &[u32],
     configs: &[crate::vpaq::VpaqParams],
     max_units: usize,
     device: i32,
 ) -> io::Result<VpaqSearch> {
-    vpaq_check(indices, palettes, unit_sections)?;
+    vpaq_check(indices, palettes, below, unit_sections)?;
     for c in configs {
         if !c.validate() || c.table_bits > 15 {
             return Err(io::Error::new(
@@ -570,12 +587,14 @@ pub fn vpaq_search(
     let ids: Vec<usize> = (0..units).map(|i| i * n_units / units).collect();
     let mut sample_indices = Vec::new();
     let mut sample_palettes = Vec::new();
+    let mut sample_below = Vec::new();
     let mut sample_sec = vec![0u32];
     for &unit in &ids {
         let a = unit_sections[unit] as usize;
         let b = unit_sections[unit + 1] as usize;
         sample_indices.extend_from_slice(&indices[a * 4096..b * 4096]);
         sample_palettes.extend_from_slice(&palettes[a..b]);
+        sample_below.extend_from_slice(&below[a..b]);
         sample_sec.push(sample_palettes.len() as u32);
     }
     let cfgs: Vec<VpaqParamsC> = configs.iter().copied().map(Into::into).collect();
@@ -594,6 +613,7 @@ pub fn vpaq_search(
             sample_indices.as_ptr(),
             sample_indices.len() as u64,
             sample_palettes.as_ptr(),
+            sample_below.as_ptr(),
             sample_sec.as_ptr(),
             units as i32,
             cfgs.as_ptr(),
@@ -642,6 +662,7 @@ type VpaqSearchQueueFn = unsafe extern "C" fn(
     *const u8,
     u64,
     *const u16,
+    *const u8,
     *const u32,
     i32,
     *const VpaqParamsC,
@@ -672,12 +693,13 @@ pub fn vpaq_search_queue(
     lib_path: &Path,
     indices: &[u8],
     palettes: &[u16],
+    below: &[u8],
     unit_sections: &[u32],
     configs: &[crate::vpaq::VpaqParams],
     max_units: usize,
     devices: &[i32],
 ) -> io::Result<VpaqSearch> {
-    vpaq_check(indices, palettes, unit_sections)?;
+    vpaq_check(indices, palettes, below, unit_sections)?;
     for c in configs {
         if !c.validate() || c.table_bits > 15 {
             return Err(io::Error::new(
@@ -709,12 +731,14 @@ pub fn vpaq_search_queue(
     let ids: Vec<usize> = (0..units).map(|i| i * n_units / units).collect();
     let mut sample_indices = Vec::new();
     let mut sample_palettes = Vec::new();
+    let mut sample_below = Vec::new();
     let mut sample_sec = vec![0u32];
     for &unit in &ids {
         let a = unit_sections[unit] as usize;
         let b = unit_sections[unit + 1] as usize;
         sample_indices.extend_from_slice(&indices[a * 4096..b * 4096]);
         sample_palettes.extend_from_slice(&palettes[a..b]);
+        sample_below.extend_from_slice(&below[a..b]);
         sample_sec.push(sample_palettes.len() as u32);
     }
     let cfgs: Vec<VpaqParamsC> = configs.iter().copied().map(Into::into).collect();
@@ -745,6 +769,7 @@ pub fn vpaq_search_queue(
             sample_indices.as_ptr(),
             sample_indices.len() as u64,
             sample_palettes.as_ptr(),
+            sample_below.as_ptr(),
             sample_sec.as_ptr(),
             units as i32,
             cfgs.as_ptr(),
@@ -822,6 +847,7 @@ pub fn vpaq_decode_chunks(
     lib_path: &Path,
     streams: &[&[u8]],
     palettes: &[u16],
+    below: &[u8],
     chunk_sections: &[u32],
     params: &[crate::vpaq::VpaqParams],
     device: i32,
@@ -861,6 +887,12 @@ pub fn vpaq_decode_chunks(
             "palette count does not match section count",
         ));
     }
+    if below.len() != n_sections {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "below flags do not match section count",
+        ));
+    }
     let mut offs = Vec::with_capacity(n_chunks);
     let mut lens = Vec::with_capacity(n_chunks);
     let mut total = 0u64;
@@ -890,6 +922,7 @@ pub fn vpaq_decode_chunks(
             lens.as_ptr(),
             total,
             palettes.as_ptr(),
+            below.as_ptr(),
             chunk_sections.as_ptr(),
             n_chunks as i32,
             device,

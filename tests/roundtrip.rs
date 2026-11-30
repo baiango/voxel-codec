@@ -12,7 +12,7 @@ fn tmp(name: &str) -> PathBuf {
     d
 }
 
-fn section(y: i8, palette: &[&str], indices: Option<&[u16; 4096]>) -> Tag {
+fn section(y: i8, palette: &[&str], indices: Option<&[u8; 4096]>) -> Tag {
     let mut bc = vec![(
         "palette".to_string(),
         Tag::List {
@@ -39,7 +39,7 @@ fn section(y: i8, palette: &[&str], indices: Option<&[u16; 4096]>) -> Tag {
 }
 
 fn chunk_nbt() -> Vec<u8> {
-    let mut idx = [0u16; 4096];
+    let mut idx = [0u8; 4096];
     for y in 0..16 {
         for z in 0..16 {
             for x in 0..16 {
@@ -97,6 +97,73 @@ fn write_region(path: &PathBuf, timestamp: u32, nbt: &[u8]) -> Header {
     )
     .unwrap();
     header
+}
+
+fn adjacent_chunk_nbt() -> Vec<u8> {
+    let mut sections = Vec::new();
+    // Mixed ordering: some pairs are directly below each other, others are
+    // not, so both the carried layer and the zero fallback are exercised.
+    for &y in &[-4i8, -2, -3, 0, 1, 5] {
+        let mut idx = [0u8; 4096];
+        for yy in 0..16usize {
+            for z in 0..16usize {
+                for x in 0..16usize {
+                    let i = x + 16 * (z + 16 * yy);
+                    idx[i] = ((x + yy / 2 + z + (y as usize) * 3) & 3) as u8;
+                }
+            }
+        }
+        sections.push(section(
+            y,
+            &[
+                "minecraft:air",
+                "minecraft:stone",
+                "minecraft:dirt",
+                "minecraft:grass_block",
+            ],
+            Some(&idx),
+        ));
+    }
+    let root = Tag::Compound(vec![
+        ("DataVersion".to_string(), Tag::Int(5023)),
+        (
+            "sections".to_string(),
+            Tag::List {
+                elem_type: TAG_COMPOUND,
+                items: sections,
+            },
+        ),
+    ]);
+    nbt::write(&Document {
+        root_name: String::new(),
+        root,
+    })
+}
+
+#[test]
+fn cross_section_below_archive_round_trips() {
+    let dir = tmp("below-in");
+    let nbt = adjacent_chunk_nbt();
+    write_region(&dir.join("r.0.0.mca"), 42, &nbt);
+
+    for scope in [PaqScope::Chunk, PaqScope::Region] {
+        let archive = dir.join(format!("below-{}.voxc", scope as u8));
+        let out = tmp(&format!("below-out-{}", scope as u8));
+        let opts = Options {
+            paq_scope: scope,
+            skeleton: SkeletonCoder::Zlib,
+            gpu: false,
+            vpaq_params: voxel_codec::vpaq::VpaqParams::default(),
+            vpaq_search: 0,
+            vpaq_search_chunks: 0,
+            vpaq_search_sched: voxel_codec::codec::SearchSched::Queue,
+        };
+        codec::pack(&dir, &archive, opts).unwrap();
+        codec::unpack(&archive, &out).unwrap();
+        let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+        assert_eq!(back.chunks.len(), 1);
+        assert_eq!(back.chunks[0].nbt, nbt);
+    }
 }
 
 #[test]

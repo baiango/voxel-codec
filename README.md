@@ -122,8 +122,11 @@ section's local palette indices directly and gives the mixer real 3-D contexts:
 * left + back.
 
 That is sixteen contexts plus a bias input. A binary range coder codes each
-index; the mixer adapts per bit position. The default is one model per
-Minecraft chunk. Sections with palettes above 256 entries stay raw.
+index; the mixer adapts per bit position. At the first y layer of a section the
+below neighbour comes from the previous section's top y=15 layer when that
+section is directly below it in the chunk, and is zero otherwise. The default is
+one model per Minecraft chunk. Sections with palettes above 256 entries stay
+raw, and their local indices are kept in `u8` buffers.
 
 Two more model variants are selectable through `flags` in `--vpaq-params`, and
 the CUDA search tests them:
@@ -212,7 +215,7 @@ per-job `atomicAdd` averaged 0.399 us and 0.0735% of aggregate GPU wall time.
 ## Archive format
 
 ```
-VOXC, version 10
+VOXC, version 11
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz
 vpaq params         count, then per model: table_bits, table_shift,

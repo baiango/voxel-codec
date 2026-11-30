@@ -16,6 +16,9 @@ use crate::paq::{squash, stretch, RangeEncoder};
 
 pub const NIN: usize = 17; // sixteen contexts + bias
 pub const MAX_TBITS: u8 = 18;
+pub const LAYER: usize = SEC * SEC;
+pub type Section = [u8; VOL];
+pub type Layer = [u8; LAYER];
 const CTX_BITS: u16 = 0xFFFF;
 const MIX_SETS: usize = 8;
 const APM_CTX: usize = 8;
@@ -226,11 +229,13 @@ impl VoxelModel {
     }
 
     /// Encode one section's local indices. The model persists across sections
-    /// in the chunk/region; neighbour contexts reset at section boundaries.
+    /// in the chunk/region. `below_layer` is the top y=15 layer of the section
+    /// directly underneath, or `None` when the section has no such neighbour.
     pub fn encode_section(
         &mut self,
-        indices: &[u16; VOL],
+        indices: &Section,
         palette_len: usize,
+        below_layer: Option<&Layer>,
         enc: &mut RangeEncoder,
     ) {
         if self.weights[0][0] == 0 {
@@ -243,20 +248,24 @@ impl VoxelModel {
                 for x in 0..SEC {
                     let v = indices[idx(x, y, z)];
                     let left = if x > 0 { indices[idx(x - 1, y, z)] } else { 0 };
-                    let below = if y > 0 { indices[idx(x, y - 1, z)] } else { 0 };
+                    let below = if y > 0 {
+                        indices[idx(x, y - 1, z)]
+                    } else {
+                        below_layer.map_or(0, |l| l[x + SEC * z])
+                    };
                     let back = if z > 0 { indices[idx(x, y, z - 1)] } else { 0 };
                     let nb = Neighbours {
-                        left: left as u8,
-                        below: below as u8,
-                        back: back as u8,
-                        left2: if x > 1 { indices[idx(x - 2, y, z)] } else { 0 } as u8,
-                        below2: if y > 1 { indices[idx(x, y - 2, z)] } else { 0 } as u8,
-                        back2: if z > 1 { indices[idx(x, y, z - 2)] } else { 0 } as u8,
+                        left,
+                        below,
+                        back,
+                        left2: if x > 1 { indices[idx(x - 2, y, z)] } else { 0 },
+                        below2: if y > 1 { indices[idx(x, y - 2, z)] } else { 0 },
+                        back2: if z > 1 { indices[idx(x, y, z - 2)] } else { 0 },
                         diag: if x > 0 && y > 0 {
                             indices[idx(x - 1, y - 1, z)]
                         } else {
                             0
-                        } as u8,
+                        },
                         run,
                         y: y as u8,
                     };
@@ -269,7 +278,7 @@ impl VoxelModel {
                     } else {
                         0
                     };
-                    let sym = v as u8;
+                    let sym = v;
                     let sym_bits = (usize::BITS - (palette_len - 1).leading_zeros()) as usize;
                     let mut prefix = 1u32;
                     for bitpos in 0..sym_bits {
@@ -296,8 +305,9 @@ impl VoxelModel {
     pub fn decode_section(
         &mut self,
         palette_len: usize,
+        below_layer: Option<&Layer>,
         dec: &mut crate::paq::RangeDecoder<'_>,
-        out: &mut [u16; VOL],
+        out: &mut Section,
     ) {
         if self.weights[0][0] == 0 {
             self.reset_weights();
@@ -308,20 +318,24 @@ impl VoxelModel {
                 let mut run = 0u8;
                 for x in 0..SEC {
                     let left = if x > 0 { out[idx(x - 1, y, z)] } else { 0 };
-                    let below = if y > 0 { out[idx(x, y - 1, z)] } else { 0 };
+                    let below = if y > 0 {
+                        out[idx(x, y - 1, z)]
+                    } else {
+                        below_layer.map_or(0, |l| l[x + SEC * z])
+                    };
                     let back = if z > 0 { out[idx(x, y, z - 1)] } else { 0 };
                     let nb = Neighbours {
-                        left: left as u8,
-                        below: below as u8,
-                        back: back as u8,
-                        left2: if x > 1 { out[idx(x - 2, y, z)] } else { 0 } as u8,
-                        below2: if y > 1 { out[idx(x, y - 2, z)] } else { 0 } as u8,
-                        back2: if z > 1 { out[idx(x, y, z - 2)] } else { 0 } as u8,
+                        left,
+                        below,
+                        back,
+                        left2: if x > 1 { out[idx(x - 2, y, z)] } else { 0 },
+                        below2: if y > 1 { out[idx(x, y - 2, z)] } else { 0 },
+                        back2: if z > 1 { out[idx(x, y, z - 2)] } else { 0 },
                         diag: if x > 0 && y > 0 {
                             out[idx(x - 1, y - 1, z)]
                         } else {
                             0
-                        } as u8,
+                        },
                         run,
                         y: y as u8,
                     };
@@ -347,7 +361,7 @@ impl VoxelModel {
                         sym = (sym << 1) | bit;
                         prefix = (prefix << 1) | bit as u32;
                     }
-                    let v = sym as u16;
+                    let v = sym;
                     if v as usize >= palette_len {
                         // Corrupt input; clamp so the caller can still finish.
                         out[idx(x, y, z)] = 0;
@@ -414,6 +428,18 @@ pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
     out
 }
 
+/// The top y=15 layer of a section, indexed `x + SEC * z`. This is the
+/// neighbour layer handed to the section directly above.
+pub fn top_layer(indices: &Section) -> Layer {
+    let mut out = [0u8; LAYER];
+    for z in 0..SEC {
+        for x in 0..SEC {
+            out[x + SEC * z] = indices[idx(x, SEC - 1, z)];
+        }
+    }
+    out
+}
+
 struct Neighbours {
     left: u8,
     below: u8,
@@ -431,12 +457,12 @@ mod tests {
     use super::*;
     use crate::paq::{RangeDecoder, RangeEncoder};
 
-    fn sample() -> [u16; VOL] {
-        let mut indices = [0u16; VOL];
+    fn sample() -> Section {
+        let mut indices = [0u8; VOL];
         for z in 0..SEC {
             for y in 0..SEC {
                 for x in 0..SEC {
-                    indices[idx(x, y, z)] = ((x / 3 + y / 4 + z / 5) % 5) as u16;
+                    indices[idx(x, y, z)] = ((x / 3 + y / 4 + z / 5) % 5) as u8;
                 }
             }
         }
@@ -479,16 +505,52 @@ mod tests {
             let mut m = VoxelModel::with_params(params);
             let mut enc = RangeEncoder::new();
             for _ in 0..4 {
-                m.encode_section(&indices, 5, &mut enc);
+                m.encode_section(&indices, 5, None, &mut enc);
             }
             let bytes = enc.finish();
             let mut m = VoxelModel::with_params(params);
             let mut dec = RangeDecoder::new(&bytes);
             for _ in 0..4 {
-                let mut out = [0u16; VOL];
-                m.decode_section(5, &mut dec, &mut out);
+                let mut out = [0u8; VOL];
+                m.decode_section(5, None, &mut dec, &mut out);
                 assert_eq!(out, indices, "params {params:?}");
             }
         }
+    }
+
+    #[test]
+    fn cross_section_below_round_trips() {
+        let lower = sample();
+        let mut upper = sample();
+        for z in 0..SEC {
+            for x in 0..SEC {
+                upper[idx(x, 0, z)] = lower[idx(x, SEC - 1, z)];
+            }
+        }
+        let below = top_layer(&lower);
+        assert_eq!(below[3 + SEC * 7], lower[idx(3, SEC - 1, 7)]);
+
+        let params = VpaqParams::default();
+        let mut m = VoxelModel::with_params(params);
+        let mut enc = RangeEncoder::new();
+        m.encode_section(&lower, 5, None, &mut enc);
+        m.encode_section(&upper, 5, Some(&below), &mut enc);
+        let bytes = enc.finish();
+
+        let mut m = VoxelModel::with_params(params);
+        let mut dec = RangeDecoder::new(&bytes);
+        let mut got_lower = [0u8; VOL];
+        m.decode_section(5, None, &mut dec, &mut got_lower);
+        assert_eq!(got_lower, lower);
+        let mut got_upper = [0u8; VOL];
+        m.decode_section(5, Some(&below), &mut dec, &mut got_upper);
+        assert_eq!(got_upper, upper);
+
+        // The carried layer must actually change the coded stream.
+        let mut plain = VoxelModel::with_params(params);
+        let mut plain_enc = RangeEncoder::new();
+        plain.encode_section(&lower, 5, None, &mut plain_enc);
+        plain.encode_section(&upper, 5, None, &mut plain_enc);
+        assert_ne!(plain_enc.finish(), bytes);
     }
 }

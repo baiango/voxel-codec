@@ -38,10 +38,10 @@ use crate::huff;
 use crate::nbt::{self, Tag};
 use crate::paq::{PaqParams, RangeDecoder, RangeEncoder};
 use crate::region::{self, Header, OutChunk};
-use crate::vpaq::VpaqParams;
+use crate::vpaq::{Layer, Section, VpaqParams};
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 10;
+const VERSION: u8 = 11;
 const VPAQ: &str = "__data_vpaq";
 
 /// The model configuration implemented by the CUDA byte/box search: the PAQ
@@ -237,7 +237,33 @@ fn longs_for(bits: u32) -> usize {
     VOL.div_ceil(per_long)
 }
 
-fn unpack_indices(data: &[i64], bits: u32, out: &mut [u16; VOL]) -> bool {
+/// A local palette index stored in a section buffer. Voxel-PAQ sections use
+/// `u8` because their palettes never exceed 256 entries; the box experiment
+/// keeps `u16` for arbitrary palettes.
+trait PackedIndex: Copy + PartialEq {
+    fn from_packed(v: u64) -> Self;
+    fn packed(self) -> u64;
+}
+
+impl PackedIndex for u8 {
+    fn from_packed(v: u64) -> Self {
+        v as u8
+    }
+    fn packed(self) -> u64 {
+        self as u64
+    }
+}
+
+impl PackedIndex for u16 {
+    fn from_packed(v: u64) -> Self {
+        v as u16
+    }
+    fn packed(self) -> u64 {
+        self as u64
+    }
+}
+
+fn unpack_indices<T: PackedIndex>(data: &[i64], bits: u32, out: &mut [T; VOL]) -> bool {
     let per_long = 64 / bits as usize;
     let mask = (1u64 << bits) - 1;
     for (i, slot) in out.iter_mut().enumerate() {
@@ -247,20 +273,47 @@ fn unpack_indices(data: &[i64], bits: u32, out: &mut [u16; VOL]) -> bool {
         }
         let off = ((i % per_long) * bits as usize) as u32;
         let v = (data[li] as u64) >> off;
-        *slot = (v & mask) as u16;
+        *slot = T::from_packed(v & mask);
     }
     true
 }
 
-fn pack_indices(indices: &[u16; VOL], bits: u32) -> Vec<i64> {
+fn pack_indices<T: PackedIndex>(indices: &[T; VOL], bits: u32) -> Vec<i64> {
     let per_long = 64 / bits as usize;
     let mut words = vec![0u64; longs_for(bits)];
     for (i, &idx) in indices.iter().enumerate() {
         let li = i / per_long;
         let off = ((i % per_long) * bits as usize) as u32;
-        words[li] |= (idx as u64) << off;
+        words[li] |= idx.packed() << off;
     }
     words.into_iter().map(|w| w as i64).collect()
+}
+
+/// The y ordering of a section and the top layer of the previous coded
+/// section. A below layer is used only when the immediately preceding section
+/// in the chunk is at `Y = current Y - 1` and was coded.
+#[derive(Default)]
+struct BelowTracker {
+    y: Option<i64>,
+    top: Option<Layer>,
+}
+
+impl BelowTracker {
+    fn layer(&self, y: Option<i64>) -> Option<&Layer> {
+        match (self.y, y, self.top.as_ref()) {
+            (Some(prev), Some(cur), Some(top)) if prev.checked_add(1) == Some(cur) => Some(top),
+            _ => None,
+        }
+    }
+
+    fn advance(&mut self, y: Option<i64>, top: Option<Layer>) {
+        self.y = y;
+        self.top = top;
+    }
+}
+
+fn section_y(section: &Tag) -> Option<i64> {
+    section.get("Y").and_then(Tag::as_i64)
 }
 
 fn palette_ids(palette: &[Tag], interner: &mut Interner) -> Option<Vec<u16>> {
@@ -350,6 +403,55 @@ fn plan_vpaq(
     section: &mut Tag,
     model: &mut crate::vpaq::VoxelModel,
     enc: &mut RangeEncoder,
+    below: Option<&Layer>,
+) -> Option<Layer> {
+    let bc = section.get_mut("block_states")?;
+    let Tag::Compound(items) = bc else {
+        return None;
+    };
+    let palette_len = match items
+        .iter()
+        .find(|(k, _)| k == "palette")
+        .map(|(_, v)| v)
+        .and_then(Tag::as_list)
+    {
+        Some(p) if p.len() >= 2 && p.len() <= 256 => p.len(),
+        _ => return None,
+    };
+    let data_idx = items
+        .iter()
+        .position(|(k, t)| k == "data" && matches!(t, Tag::LongArray(_)))?;
+    let bits = packed_bits(palette_len);
+    let data = match &items[data_idx].1 {
+        Tag::LongArray(v) => v,
+        _ => unreachable!(),
+    };
+    if data.len() != longs_for(bits) {
+        return None;
+    }
+    let mut indices = [0u8; VOL];
+    if !unpack_indices(data, bits, &mut indices) {
+        return None;
+    }
+    if indices.iter().any(|&i| i as usize >= palette_len) {
+        return None;
+    }
+    if pack_indices(&indices, bits) != *data {
+        return None;
+    }
+    let top = crate::vpaq::top_layer(&indices);
+    model.encode_section(&indices, palette_len, below, enc);
+    items[data_idx] = (VPAQ.to_string(), Tag::Byte(0));
+    Some(top)
+}
+
+/// Validate a section and append its indices for the GPU voxel-PAQ path.
+fn collect_vpaq(
+    section: &mut Tag,
+    indices_out: &mut Vec<u8>,
+    palettes: &mut Vec<u16>,
+    below_out: &mut Vec<u8>,
+    below: bool,
 ) -> bool {
     let Some(bc) = section.get_mut("block_states") else {
         return false;
@@ -380,7 +482,7 @@ fn plan_vpaq(
     if data.len() != longs_for(bits) {
         return false;
     }
-    let mut indices = [0u16; VOL];
+    let mut indices = [0u8; VOL];
     if !unpack_indices(data, bits, &mut indices) {
         return false;
     }
@@ -390,70 +492,29 @@ fn plan_vpaq(
     if pack_indices(&indices, bits) != *data {
         return false;
     }
-    model.encode_section(&indices, palette_len, enc);
-    items[data_idx] = (VPAQ.to_string(), Tag::Byte(0));
-    true
-}
-
-/// Validate a section and append its indices for the GPU voxel-PAQ path.
-fn collect_vpaq(section: &mut Tag, indices_out: &mut Vec<u8>, palettes: &mut Vec<u16>) -> bool {
-    let Some(bc) = section.get_mut("block_states") else {
-        return false;
-    };
-    let Tag::Compound(items) = bc else {
-        return false;
-    };
-    let palette_len = match items
-        .iter()
-        .find(|(k, _)| k == "palette")
-        .map(|(_, v)| v)
-        .and_then(Tag::as_list)
-    {
-        Some(p) if p.len() >= 2 && p.len() <= 256 => p.len(),
-        _ => return false,
-    };
-    let Some(data_idx) = items
-        .iter()
-        .position(|(k, t)| k == "data" && matches!(t, Tag::LongArray(_)))
-    else {
-        return false;
-    };
-    let bits = packed_bits(palette_len);
-    let data = match &items[data_idx].1 {
-        Tag::LongArray(v) => v,
-        _ => unreachable!(),
-    };
-    if data.len() != longs_for(bits) {
-        return false;
-    }
-    let mut indices = [0u16; VOL];
-    if !unpack_indices(data, bits, &mut indices) {
-        return false;
-    }
-    if indices.iter().any(|&i| i as usize >= palette_len) {
-        return false;
-    }
-    if pack_indices(&indices, bits) != *data {
-        return false;
-    }
-    indices_out.extend(indices.iter().map(|&v| v as u8));
+    indices_out.extend_from_slice(&indices);
     palettes.push(palette_len as u16);
+    below_out.push(below as u8);
     items[data_idx] = (VPAQ.to_string(), Tag::Byte(0));
     true
 }
 
-fn restore_section(section: &mut Tag, decoder: &mut VoxelSource<'_>) -> Result<(), String> {
+fn restore_section(
+    section: &mut Tag,
+    decoder: &mut VoxelSource<'_>,
+    below: Option<&Layer>,
+) -> Result<Option<Layer>, String> {
     let Some(bc) = section.get_mut("block_states") else {
-        return Ok(());
+        return Ok(None);
     };
     let Tag::Compound(items) = bc else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(pos) = items
         .iter()
         .position(|(k, t)| k == VPAQ && matches!(t, Tag::Byte(_)))
     else {
-        return Ok(());
+        return Ok(None);
     };
     let palette_list = items
         .iter()
@@ -464,13 +525,13 @@ fn restore_section(section: &mut Tag, decoder: &mut VoxelSource<'_>) -> Result<(
     if palette_list.len() < 2 || palette_list.len() > 256 {
         return Err("voxel-PAQ data with an out-of-range palette".into());
     }
-    let indices = decoder.decode_voxel(palette_list.len())?;
+    let indices = decoder.decode_voxel(palette_list.len(), below)?;
     let bits = packed_bits(palette_list.len());
     items[pos] = (
         "data".to_string(),
         Tag::LongArray(pack_indices(&indices, bits)),
     );
-    Ok(())
+    Ok(Some(crate::vpaq::top_layer(&indices)))
 }
 
 // ------------------------------------------------------------- voxel source
@@ -489,11 +550,15 @@ enum VoxelSource<'a> {
 }
 
 impl VoxelSource<'_> {
-    fn decode_voxel(&mut self, palette_len: usize) -> Result<[u16; VOL], String> {
+    fn decode_voxel(
+        &mut self,
+        palette_len: usize,
+        below: Option<&Layer>,
+    ) -> Result<Section, String> {
         match self {
             VoxelSource::Coded { model, decoder } => {
-                let mut out = [0u16; VOL];
-                model.decode_section(palette_len, decoder, &mut out);
+                let mut out = [0u8; VOL];
+                model.decode_section(palette_len, below, decoder, &mut out);
                 Ok(out)
             }
             VoxelSource::Predecoded { data, pos } => {
@@ -501,10 +566,8 @@ impl VoxelSource<'_> {
                 if end > data.len() {
                     return Err("voxel buffer is shorter than the section count".into());
                 }
-                let mut out = [0u16; VOL];
-                for (o, &b) in out.iter_mut().zip(&data[*pos..end]) {
-                    *o = b as u16;
-                }
+                let mut out = [0u8; VOL];
+                out.copy_from_slice(&data[*pos..end]);
                 *pos = end;
                 Ok(out)
             }
@@ -545,12 +608,13 @@ fn encode_multi(
     lib: &Path,
     indices: &[u8],
     palettes: &[u16],
+    below: &[u8],
     units: &[u32],
     params: &[VpaqParams],
     gpus: usize,
 ) -> io::Result<Vec<Vec<u8>>> {
     if gpus <= 1 {
-        return crate::gpu::vpaq_encode_chunks(lib, indices, palettes, units, params, 0);
+        return crate::gpu::vpaq_encode_chunks(lib, indices, palettes, below, units, params, 0);
     }
     let ranges = gpu_ranges(units, gpus);
     let parts: Vec<io::Result<Vec<Vec<u8>>>> = std::thread::scope(|scope| {
@@ -562,11 +626,12 @@ fn encode_multi(
                 let ib = units[b] as usize;
                 let idx = &indices[ia * 4096..ib * 4096];
                 let pal = &palettes[ia..ib];
+                let bel = &below[ia..ib];
                 let local: Vec<u32> = units[a..=b].iter().map(|v| v - units[a]).collect();
                 let par = &params[a..b];
                 let lib = lib.to_path_buf();
                 scope.spawn(move || {
-                    crate::gpu::vpaq_encode_chunks(&lib, idx, pal, &local, par, d as i32)
+                    crate::gpu::vpaq_encode_chunks(&lib, idx, pal, bel, &local, par, d as i32)
                 })
             })
             .collect();
@@ -584,6 +649,7 @@ fn search_multi(
     lib: &Path,
     indices: &[u8],
     palettes: &[u16],
+    below: &[u8],
     units: &[u32],
     configs: &[crate::vpaq::VpaqParams],
     max_units: usize,
@@ -593,12 +659,14 @@ fn search_multi(
     if sched == SearchSched::Queue {
         let devices: Vec<i32> = (0..gpus.max(1) as i32).collect();
         return crate::gpu::vpaq_search_queue(
-            lib, indices, palettes, units, configs, max_units, &devices,
+            lib, indices, palettes, below, units, configs, max_units, &devices,
         );
     }
     let n = units.len() - 1;
     if gpus <= 1 || max_units != 0 {
-        return crate::gpu::vpaq_search(lib, indices, palettes, units, configs, max_units, 0);
+        return crate::gpu::vpaq_search(
+            lib, indices, palettes, below, units, configs, max_units, 0,
+        );
     }
     let ranges = gpu_ranges(units, gpus);
     let parts: Vec<io::Result<crate::gpu::VpaqSearch>> = std::thread::scope(|scope| {
@@ -610,10 +678,11 @@ fn search_multi(
                 let ib = units[b] as usize;
                 let idx = &indices[ia * 4096..ib * 4096];
                 let pal = &palettes[ia..ib];
+                let bel = &below[ia..ib];
                 let local: Vec<u32> = units[a..=b].iter().map(|v| v - units[a]).collect();
                 let lib = lib.to_path_buf();
                 scope.spawn(move || {
-                    crate::gpu::vpaq_search(&lib, idx, pal, &local, configs, 0, d as i32)
+                    crate::gpu::vpaq_search(&lib, idx, pal, bel, &local, configs, 0, d as i32)
                 })
             })
             .collect();
@@ -647,12 +716,13 @@ fn decode_multi(
     lib: &Path,
     streams: &[&[u8]],
     palettes: &[u16],
+    below: &[u8],
     units: &[u32],
     params: &[VpaqParams],
     gpus: usize,
 ) -> io::Result<Vec<u8>> {
     if gpus <= 1 {
-        return crate::gpu::vpaq_decode_chunks(lib, streams, palettes, units, params, 0);
+        return crate::gpu::vpaq_decode_chunks(lib, streams, palettes, below, units, params, 0);
     }
     let ranges = gpu_ranges(units, gpus);
     let parts: Vec<io::Result<Vec<u8>>> = std::thread::scope(|scope| {
@@ -664,11 +734,20 @@ fn decode_multi(
                 let ib = units[b] as usize;
                 let local_streams: Vec<&[u8]> = streams[a..b].to_vec();
                 let pal = &palettes[ia..ib];
+                let bel = &below[ia..ib];
                 let local: Vec<u32> = units[a..=b].iter().map(|v| v - units[a]).collect();
                 let par = &params[a..b];
                 let lib = lib.to_path_buf();
                 scope.spawn(move || {
-                    crate::gpu::vpaq_decode_chunks(&lib, &local_streams, pal, &local, par, d as i32)
+                    crate::gpu::vpaq_decode_chunks(
+                        &lib,
+                        &local_streams,
+                        pal,
+                        bel,
+                        &local,
+                        par,
+                        d as i32,
+                    )
                 })
             })
             .collect();
@@ -873,6 +952,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let mut vpaq_streams: Vec<Vec<u8>> = Vec::new();
     let mut vpaq_indices: Vec<u8> = Vec::new();
     let mut vpaq_palettes: Vec<u16> = Vec::new();
+    let mut vpaq_below: Vec<u8> = Vec::new();
     let mut vpaq_chunk_sections: Vec<u32> = vec![0];
     let mut stats = Stats::default();
 
@@ -918,14 +998,31 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
             if let Some(mut doc) = parsed {
                 if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
                     if opts.gpu {
+                        let mut prev_y = None;
+                        let mut prev_coded = false;
                         for section in sections {
-                            collect_vpaq(section, &mut vpaq_indices, &mut vpaq_palettes);
+                            let y = section_y(section);
+                            let below = prev_coded
+                                && matches!((prev_y, y), (Some(p), Some(c)) if p + 1 == c);
+                            let coded = collect_vpaq(
+                                section,
+                                &mut vpaq_indices,
+                                &mut vpaq_palettes,
+                                &mut vpaq_below,
+                                below,
+                            );
+                            prev_y = y;
+                            prev_coded = coded;
                         }
                     } else if let (Some(model), Some(enc)) =
                         (vpaq_model.as_mut(), vpaq_enc.as_mut())
                     {
+                        let mut below = BelowTracker::default();
                         for section in sections {
-                            plan_vpaq(section, model, enc);
+                            let y = section_y(section);
+                            let layer = below.layer(y);
+                            let top = plan_vpaq(section, model, enc, layer);
+                            below.advance(y, top);
                         }
                     }
                 }
@@ -1002,6 +1099,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                     &lib,
                     &vpaq_indices,
                     &vpaq_palettes,
+                    &vpaq_below,
                     &vpaq_units,
                     &configs,
                     opts.vpaq_search_chunks as usize,
@@ -1106,6 +1204,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 &lib,
                 &vpaq_indices,
                 &vpaq_palettes,
+                &vpaq_below,
                 &vpaq_units,
                 &vpaq_chunk_params,
                 gpus,
@@ -1118,6 +1217,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                     &lib,
                     &vpaq_indices,
                     &vpaq_palettes,
+                    &vpaq_below,
                     &vpaq_units,
                     &base_params,
                     gpus,
@@ -1246,33 +1346,41 @@ pub fn vpaq_stat(input: &Path) -> io::Result<(usize, usize, usize)> {
             let Some(secs) = doc.root.get("sections").and_then(Tag::as_list) else {
                 continue;
             };
+            let mut below = BelowTracker::default();
             for sec in secs {
-                let Some(bc) = sec.get("block_states") else {
-                    continue;
-                };
-                let Some(palette) = bc.get("palette").and_then(Tag::as_list) else {
-                    continue;
-                };
-                let Some(data) = bc.get("data").and_then(Tag::as_long_array) else {
-                    continue;
-                };
-                if palette.len() < 2 || palette.len() > 256 {
-                    continue;
+                let y = section_y(sec);
+                let layer = below.layer(y);
+                let mut top = None;
+                'sec: {
+                    let Some(bc) = sec.get("block_states") else {
+                        break 'sec;
+                    };
+                    let Some(palette) = bc.get("palette").and_then(Tag::as_list) else {
+                        break 'sec;
+                    };
+                    let Some(data) = bc.get("data").and_then(Tag::as_long_array) else {
+                        break 'sec;
+                    };
+                    if palette.len() < 2 || palette.len() > 256 {
+                        break 'sec;
+                    }
+                    let bits = packed_bits(palette.len());
+                    if data.len() != longs_for(bits) {
+                        break 'sec;
+                    }
+                    let mut indices = [0u8; VOL];
+                    if !unpack_indices(data, bits, &mut indices) {
+                        break 'sec;
+                    }
+                    if indices.iter().any(|&i| i as usize >= palette.len()) {
+                        break 'sec;
+                    }
+                    model.encode_section(&indices, palette.len(), layer, &mut enc);
+                    top = Some(crate::vpaq::top_layer(&indices));
+                    sections += 1;
+                    raw += VOL;
                 }
-                let bits = packed_bits(palette.len());
-                if data.len() != longs_for(bits) {
-                    continue;
-                }
-                let mut indices = [0u16; VOL];
-                if !unpack_indices(data, bits, &mut indices) {
-                    continue;
-                }
-                if indices.iter().any(|&i| i as usize >= palette.len()) {
-                    continue;
-                }
-                model.encode_section(&indices, palette.len(), &mut enc);
-                sections += 1;
-                raw += VOL;
+                below.advance(y, top);
             }
         }
         total += enc.finish().len();
@@ -1562,6 +1670,7 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
     if scope == PaqScope::Chunk && std::env::var("VOXC_GPU_DECODE").as_deref() != Ok("0") {
         if let Some(lib) = std::env::var_os("VOXC_PAQ_LIB").map(PathBuf::from) {
             let mut palettes: Vec<u16> = Vec::new();
+            let mut below_flags: Vec<u8> = Vec::new();
             let mut sec_off: Vec<u32> = vec![0];
             let mut scan = 0usize;
             for c in &chunks {
@@ -1575,30 +1684,37 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
                     let doc = nbt::parse(skel)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
                     if let Some(sections) = doc.root.get("sections").and_then(Tag::as_list) {
+                        let mut prev_y = None;
+                        let mut prev_coded = false;
                         for section in sections {
-                            let Some(bc) = section.get("block_states") else {
-                                continue;
-                            };
-                            let Tag::Compound(items) = bc else { continue };
-                            let sentinel = items
-                                .iter()
-                                .any(|(k, t)| k == VPAQ && matches!(t, Tag::Byte(_)));
-                            if !sentinel {
-                                continue;
+                            let y = section_y(section);
+                            let mut coded = false;
+                            if let Some(Tag::Compound(items)) = section.get("block_states") {
+                                let sentinel = items
+                                    .iter()
+                                    .any(|(k, t)| k == VPAQ && matches!(t, Tag::Byte(_)));
+                                if sentinel {
+                                    let Some(len) = items
+                                        .iter()
+                                        .find(|(k, _)| k == "palette")
+                                        .map(|(_, v)| v)
+                                        .and_then(Tag::as_list)
+                                        .map(|p| p.len())
+                                    else {
+                                        return Err(bad());
+                                    };
+                                    if !(2..=256).contains(&len) {
+                                        return Err(bad());
+                                    }
+                                    let below = prev_coded
+                                        && matches!((prev_y, y), (Some(p), Some(c)) if p + 1 == c);
+                                    palettes.push(len as u16);
+                                    below_flags.push(below as u8);
+                                    coded = true;
+                                }
                             }
-                            let Some(len) = items
-                                .iter()
-                                .find(|(k, _)| k == "palette")
-                                .map(|(_, v)| v)
-                                .and_then(Tag::as_list)
-                                .map(|p| p.len())
-                            else {
-                                return Err(bad());
-                            };
-                            if !(2..=256).contains(&len) {
-                                return Err(bad());
-                            }
-                            palettes.push(len as u16);
+                            prev_y = y;
+                            prev_coded = coded;
                         }
                     }
                 }
@@ -1628,6 +1744,7 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
                     &lib,
                     &stream_slices,
                     &palettes,
+                    &below_flags,
                     &units,
                     &decode_params,
                     gpus,
@@ -1700,9 +1817,13 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
                     None => chunk_source.as_mut().ok_or_else(bad)?,
                 };
                 if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
+                    let mut below = BelowTracker::default();
                     for section in sections {
-                        restore_section(section, source)
+                        let y = section_y(section);
+                        let layer = below.layer(y);
+                        let top = restore_section(section, source, layer)
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        below.advance(y, top);
                     }
                 }
                 nbt::write(&doc)
