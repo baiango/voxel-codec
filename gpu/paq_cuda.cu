@@ -418,7 +418,7 @@ extern "C" int paq_encode_chunks_cuda(
 // is shared with the Rust model so the GPU can search configurations and the
 // CPU can decode any stream the GPU writes.
 
-#define VPAQ_NIN 16
+#define VPAQ_NIN 17
 // Search models go up to 15 bits. The 17-bit baseline is still encoded
 // separately and wins per chunk if a searched model is worse, so this keeps
 // the search wave memory small without losing the safety net.
@@ -572,6 +572,7 @@ __device__ inline void vpaq_encode_section(const uint8_t* sec, int palette_len,
                     below2,
                     back2,
                     diag,
+                    (uint64_t)left | ((uint64_t)back << 8),
                 };
                 int cls = (left == 0) | ((below == 0) << 1) | ((run > 0) << 2);
                 int mix_set = (p.flags & 2) ? cls : 0;
@@ -690,6 +691,7 @@ __device__ inline void vpaq_decode_section(uint8_t* sec, int palette_len,
                     below2,
                     back2,
                     diag,
+                    (uint64_t)left | ((uint64_t)back << 8),
                 };
                 int cls = (left == 0) | ((below == 0) << 1) | ((run > 0) << 2);
                 int mix_set = (p.flags & 2) ? cls : 0;

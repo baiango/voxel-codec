@@ -163,9 +163,10 @@ section's local palette indices directly and gives the mixer real 3-D contexts:
 * left + below, below + back, left + run,
 * section height `y`, and `y` combined with the palette size,
 * two voxels back in x, y and z,
-* the below-left diagonal.
+* the below-left diagonal,
+* left + back.
 
-That is fifteen contexts plus a bias input. A binary range coder codes each
+That is sixteen contexts plus a bias input. A binary range coder codes each
 index; the mixer adapts per bit position. The default is one model per
 Minecraft chunk. Sections with palettes above 256 entries stay raw.
 
@@ -192,7 +193,9 @@ parallel job is a (configuration, chunk) pair, so one config on ten chunks and
 ten configs on one chunk are both ten jobs. The grid is sized to the device and
 grid-strides over every pair, which keeps the GPU loaded until the last wave.
 The search spans the whole world: every chunk is tested with 16 configs by
-default. The world defines the job space; the GPU decides how many jobs run at
+default. Each generated config independently chooses a random number of context
+models from 1 to 16, so the search covers small and large models in the same
+pass. The world defines the job space; the GPU decides how many jobs run at
 once. The model family runs out of useful diversity well before 17k configs;
 16 already produces only a handful of distinct winners. Search models use up
 to 2^15 tables; the fixed baseline keeps up to 2^17 and wins per chunk whenever

@@ -14,9 +14,9 @@
 use crate::greedy::{idx, SEC, VOL};
 use crate::paq::{squash, stretch, RangeEncoder};
 
-pub const NIN: usize = 16; // fifteen contexts + bias
+pub const NIN: usize = 17; // sixteen contexts + bias
 pub const MAX_TBITS: u8 = 18;
-const CTX_BITS: u16 = 0x7FFF;
+const CTX_BITS: u16 = 0xFFFF;
 const MIX_SETS: usize = 8;
 const APM_CTX: usize = 8;
 const APM_NODES: usize = 33;
@@ -26,9 +26,9 @@ const APM_NODES: usize = 33;
 pub struct VpaqParams {
     /// log2 of each context table. 15--18 are useful in practice.
     pub table_bits: u8,
-    /// Bitmask selecting contexts 0..14: palette, left, below, back,
+    /// Bitmask selecting contexts 0..15: palette, left, below, back,
     /// left+below+back, left+below+run, left+below, below+back, left+run,
-    /// y, y+palette, x-2, y-2, z-2, below-left.
+    /// y, y+palette, x-2, y-2, z-2, below-left, left+back.
     pub ctx_mask: u16,
     /// `p += (target - p) >> table_shift`.
     pub table_shift: u8,
@@ -145,6 +145,7 @@ impl VoxelModel {
             nb.below2 as u64,
             nb.back2 as u64,
             nb.diag as u64,
+            left | back << 8,
         ]
     }
 
@@ -367,10 +368,6 @@ impl VoxelModel {
 /// entry is always the current default, so a search can never make things
 /// worse by picking an untried random mix.
 pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
-    let masks = [
-        0x7FFFu16, 0x7FFE, 0x7FFD, 0x7FFB, 0x7FF7, 0x7FEF, 0x7FDF, 0x7FBF, 0x7F7F, 0x7EFF, 0x7CFF,
-        0x7BFF, 0x77FF, 0x6FFF, 0x5FFF, 0x3FFF, 0x5F5F, 0x3F3F,
-    ];
     let mut out = vec![VpaqParams {
         table_bits: 14,
         ..VpaqParams::default()
@@ -383,12 +380,24 @@ pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
         state
     };
     while out.len() < n {
+        // Each config independently picks a random number of context models
+        // from 1 to 16 (or 17 with the bias input).
+        let want_ctx = 1 + (next() % 16) as usize;
+        let mut bits: [usize; 16] = std::array::from_fn(|i| i);
+        for i in (1..16).rev() {
+            let j = (next() as usize) % (i + 1);
+            bits.swap(i, j);
+        }
+        let mut ctx_mask = 0u16;
+        for &b in &bits[..want_ctx] {
+            ctx_mask |= 1 << b;
+        }
         let p = VpaqParams {
             // Search caps tables at 15 bits so one SM can run several
             // independent configurations; larger tables are still valid in
             // archives produced by hand.
             table_bits: [13, 14, 15, 15][(next() % 4) as usize],
-            ctx_mask: masks[(next() % masks.len() as u64) as usize],
+            ctx_mask,
             table_shift: (2 + next() % 6) as u8,
             weight_shift: (9 + next() % 8) as u8,
             weight_init: [
