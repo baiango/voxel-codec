@@ -33,6 +33,7 @@ fn coder_name(o: Options) -> String {
         (EntropyCoder::Huffman, _) => "huffman".to_string(),
         (EntropyCoder::Paq, PaqScope::Chunk) => "paq, one model per chunk".to_string(),
         (EntropyCoder::Paq, PaqScope::Region) => "paq, one model per region".to_string(),
+        (EntropyCoder::Vpaq, _) => "voxel-aware PAQ, one model per region".to_string(),
     };
     let skeleton = match o.skeleton {
         SkeletonCoder::Zlib => "zlib skeleton",
@@ -100,10 +101,11 @@ fn usage() {
          \x20 voxel-codec stat   <region-dir|file.mca>\n\
          \x20 voxel-codec dump   <region-dir|file.mca> <boxes.bin>\n\
          \x20 voxel-codec dump-nbt <region-dir|file.mca> <nbt.bin>\n\
+         \x20 voxel-codec vpaq-stat <region-dir|file.mca>\n\
          \x20 voxel-codec gpu-search <boxes.bin> --lib <libpaq_cuda.so> [options]\n\
          \n\
          OPTIONS:\n\
-         \x20 --coder huffman|paq        entropy coder for the box stream (default huffman)\n\
+         \x20 --coder vpaq|huffman|paq   entropy coder (default vpaq: 3-D voxel contexts)\n\
          \x20 --paq-scope chunk|region   PAQ model reset per chunk or per region\n\
          \x20                            (default chunk)\n\
          \x20 --skeleton zlib|xz|paq    codec for non-voxel NBT (default xz)\n\
@@ -125,6 +127,7 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
                 opts.coder = match v.as_str() {
                     "huffman" => EntropyCoder::Huffman,
                     "paq" => EntropyCoder::Paq,
+                    "vpaq" => EntropyCoder::Vpaq,
                     _ => return Err(format!("unknown coder {v}")),
                 };
             }
@@ -263,6 +266,22 @@ fn main() -> ExitCode {
                 if r.mismatches != 0 {
                     std::process::exit(1);
                 }
+            })
+        }
+        "vpaq-stat" => {
+            if pos.len() != 1 {
+                usage();
+                return ExitCode::FAILURE;
+            }
+            let input = PathBuf::from(&pos[0]);
+            codec::vpaq_stat(&input).map(|(bytes, sections, raw)| {
+                println!("sections          {sections}");
+                println!("index bytes       {}", human(raw));
+                println!("voxel-PAQ coded   {}", human(bytes));
+                println!(
+                    "bits/voxel        {:.3}",
+                    8.0 * bytes as f64 / raw.max(1) as f64
+                );
             })
         }
         "dump-nbt" => {

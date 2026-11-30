@@ -55,6 +55,7 @@ const IDXY: &str = "__data_idxy";
 const IDXZ: &str = "__data_idxz";
 const IDXD: &str = "__data_idxd";
 const IDXDZ: &str = "__data_idxdz";
+const VPAQ: &str = "__data_vpaq";
 
 /// The model configuration implemented by the CUDA encoder: the PAQ core
 /// without APM, 15-bit tables. Rust uses the same `PaqParams` to decode.
@@ -76,6 +77,7 @@ pub const GPU_PARAMS: PaqParams = PaqParams {
 pub enum EntropyCoder {
     Huffman,
     Paq,
+    Vpaq,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +103,7 @@ pub enum Transform {
     IdxZ,
     IdxD,
     IdxDZ,
+    Vpaq,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,10 +131,10 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
-            coder: EntropyCoder::Huffman,
+            coder: EntropyCoder::Vpaq,
             paq_scope: PaqScope::Chunk,
             skeleton: SkeletonCoder::Xz,
-            transform: Transform::IdxY,
+            transform: Transform::Vpaq,
             gpu: false,
         }
     }
@@ -613,6 +616,57 @@ fn plan_idx_delta(section: &mut Tag, order: u8, key: &str) -> bool {
     true
 }
 
+/// Encode a section's indices with the voxel-aware PAQ model and replace its
+/// packed data with a marker. Used by `--coder vpaq`.
+fn plan_vpaq(
+    section: &mut Tag,
+    model: &mut crate::vpaq::VoxelModel,
+    enc: &mut RangeEncoder,
+) -> bool {
+    let Some(bc) = section.get_mut("block_states") else {
+        return false;
+    };
+    let Tag::Compound(items) = bc else {
+        return false;
+    };
+    let palette_len = match items
+        .iter()
+        .find(|(k, _)| k == "palette")
+        .map(|(_, v)| v)
+        .and_then(Tag::as_list)
+    {
+        Some(p) if p.len() >= 2 && p.len() <= 256 => p.len(),
+        _ => return false,
+    };
+    let Some(data_idx) = items
+        .iter()
+        .position(|(k, t)| k == "data" && matches!(t, Tag::LongArray(_)))
+    else {
+        return false;
+    };
+    let bits = packed_bits(palette_len);
+    let data = match &items[data_idx].1 {
+        Tag::LongArray(v) => v,
+        _ => unreachable!(),
+    };
+    if data.len() != longs_for(bits) {
+        return false;
+    }
+    let mut indices = [0u16; VOL];
+    if !unpack_indices(data, bits, &mut indices) {
+        return false;
+    }
+    if indices.iter().any(|&i| i as usize >= palette_len) {
+        return false;
+    }
+    if pack_indices(&indices, bits) != *data {
+        return false;
+    }
+    model.encode_section(&indices, palette_len, enc);
+    items[data_idx] = (VPAQ.to_string(), Tag::Byte(0));
+    true
+}
+
 fn restore_section(
     section: &mut Tag,
     palette: &HashMap<String, u16>,
@@ -625,6 +679,24 @@ fn restore_section(
     let Tag::Compound(items) = bc else {
         return Ok(0);
     };
+    if let Some(pos) = items
+        .iter()
+        .position(|(k, t)| k == VPAQ && matches!(t, Tag::Byte(_)))
+    {
+        let palette_list = items
+            .iter()
+            .find(|(k, _)| k == "palette")
+            .map(|(_, v)| v)
+            .and_then(Tag::as_list)
+            .ok_or("missing palette")?;
+        if palette_list.len() < 2 || palette_list.len() > 256 {
+            return Err("voxel-PAQ data with an out-of-range palette".into());
+        }
+        let indices = decoder.decode_voxel(palette_list.len())?;
+        let bits = packed_bits(palette_list.len());
+        items[pos] = ("data".to_string(), Tag::LongArray(pack_indices(&indices, bits)));
+        return Ok(0);
+    }
     for (key, order) in [(IDXD, 0u8), (IDXDZ, 2)] {
         let Some(pos) = items
             .iter()
@@ -847,6 +919,10 @@ enum BoxSource<'a> {
         model: PaqModel,
         decoder: RangeDecoder<'a>,
     },
+    Voxel {
+        model: crate::vpaq::VoxelModel,
+        decoder: RangeDecoder<'a>,
+    },
 }
 
 impl BoxSource<'_> {
@@ -857,6 +933,18 @@ impl BoxSource<'_> {
                 let syms = model.decode_box(decoder);
                 Ok(huff::box_from_symbols(&syms, prev))
             }
+            BoxSource::Voxel { .. } => Err("box decode on a voxel-PAQ stream".into()),
+        }
+    }
+
+    fn decode_voxel(&mut self, palette_len: usize) -> Result<[u16; VOL], String> {
+        match self {
+            BoxSource::Voxel { model, decoder } => {
+                let mut out = [0u16; VOL];
+                model.decode_section(palette_len, decoder, &mut out);
+                Ok(out)
+            }
+            _ => Err("voxel decode on a box stream".into()),
         }
     }
 }
@@ -889,7 +977,10 @@ fn temp_path(kind: &str) -> PathBuf {
 }
 
 /// Compress a region directory (or one `.mca`) into one archive.
-pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
+pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats> {
+    if opts.coder == EntropyCoder::Vpaq {
+        opts.transform = Transform::Vpaq;
+    }
     let t0 = Instant::now();
     let paths = if input.is_file() {
         vec![input.to_path_buf()]
@@ -912,6 +1003,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let mut counts = [[0u32; NSYM]; FIELDS];
     let mut section_counts: Vec<u32> = Vec::new();
     let mut chunk_boxes: Vec<u32> = Vec::new();
+    let mut vpaq_streams: Vec<Vec<u8>> = Vec::new();
     let mut stats = Stats::default();
 
     let temp = temp_path("boxes");
@@ -927,6 +1019,16 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         let first_chunk = chunks.len() as u32;
         let first_section = section_counts.len();
         let mut n_chunks = 0u32;
+        let mut vpaq_model = if opts.coder == EntropyCoder::Vpaq {
+            Some(crate::vpaq::VoxelModel::new())
+        } else {
+            None
+        };
+        let mut vpaq_enc = if opts.coder == EntropyCoder::Vpaq {
+            Some(RangeEncoder::new())
+        } else {
+            None
+        };
 
         for chunk in raw.chunks {
             let mut boxes_this_chunk = 0u32;
@@ -1011,6 +1113,18 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                                 plan_idx(section, order, key);
                             }
                         }
+                    } else if opts.transform == Transform::Vpaq {
+                        if let (Some(model), Some(enc)) =
+                            (vpaq_model.as_mut(), vpaq_enc.as_mut())
+                        {
+                            if let Some(sections) =
+                                doc.root.get_mut("sections").and_then(Tag::as_list_mut)
+                            {
+                                for section in sections {
+                                    plan_vpaq(section, model, enc);
+                                }
+                            }
+                        }
                     } else {
                         let (mode, order, key) = match opts.transform {
                             Transform::Rle1 => (1, 0, RLE1),
@@ -1043,6 +1157,9 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
             n_chunks += 1;
         }
 
+        if let Some(enc) = vpaq_enc.take() {
+            vpaq_streams.push(enc.finish());
+        }
         regions.push(RegionRec {
             x,
             z,
@@ -1154,6 +1271,9 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 }
                 streams = enc.finish();
             }
+            EntropyCoder::Vpaq => {
+                streams = vpaq_streams;
+            }
             EntropyCoder::Paq => match opts.paq_scope {
                 PaqScope::Chunk => {
                     for &n in &chunk_boxes {
@@ -1210,6 +1330,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     w.write_all(&[match opts.coder {
         EntropyCoder::Huffman => 0,
         EntropyCoder::Paq => 1,
+        EntropyCoder::Vpaq => 2,
     }])?;
     w.write_all(&[match opts.paq_scope {
         PaqScope::Chunk => 0,
@@ -1274,6 +1395,52 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     stats.archive_bytes = fs::metadata(archive)?.len() as usize;
     stats.encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(stats)
+}
+
+/// Encode all eligible section indices with the voxel-aware PAQ model, one
+/// model/stream per region. Returns (coded bytes, sections, index bytes).
+pub fn vpaq_stat(input: &Path) -> io::Result<(usize, usize, usize)> {
+    let paths = if input.is_file() {
+        vec![input.to_path_buf()]
+    } else {
+        region_paths(&region_dir(input)?)?
+    };
+    let mut total = 0usize;
+    let mut sections = 0usize;
+    let mut raw = 0usize;
+    for path in &paths {
+        let region = region::read_region(path)?;
+        let mut model = crate::vpaq::VoxelModel::new();
+        let mut enc = crate::paq::RangeEncoder::new();
+        for chunk in region.chunks {
+            let Ok(doc) = nbt::parse(&chunk.nbt) else { continue };
+            let Some(secs) = doc.root.get("sections").and_then(Tag::as_list) else { continue };
+            for sec in secs {
+                let Some(bc) = sec.get("block_states") else { continue };
+                let Some(palette) = bc.get("palette").and_then(Tag::as_list) else { continue };
+                let Some(data) = bc.get("data").and_then(Tag::as_long_array) else { continue };
+                if palette.len() < 2 || palette.len() > 256 {
+                    continue;
+                }
+                let bits = packed_bits(palette.len());
+                if data.len() != longs_for(bits) {
+                    continue;
+                }
+                let mut indices = [0u16; VOL];
+                if !unpack_indices(data, bits, &mut indices) {
+                    continue;
+                }
+                if indices.iter().any(|&i| i as usize >= palette.len()) {
+                    continue;
+                }
+                model.encode_section(&indices, palette.len(), &mut enc);
+                sections += 1;
+                raw += VOL;
+            }
+        }
+        total += enc.finish().len();
+    }
+    Ok((total, sections, raw))
 }
 
 /// Write all decompressed chunk NBT back to back (the "uncompressed archive"),
@@ -1361,6 +1528,7 @@ pub fn dump_nbt(input: &Path, out: &Path, transform: Transform) -> io::Result<St
                             }
                         }
                     }
+                    Transform::Vpaq => {}
                     Transform::None => unreachable!(),
                 }
                 nbt::write(&doc)
@@ -1486,6 +1654,7 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
     let coder = match r.u8()? {
         0 => EntropyCoder::Huffman,
         1 => EntropyCoder::Paq,
+        2 => EntropyCoder::Vpaq,
         _ => return Err(bad()),
     };
     let scope = match r.u8()? {
@@ -1615,6 +1784,9 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
             return Err(bad());
         }
     }
+    if coder == EntropyCoder::Vpaq && n_streams != n_regions {
+        return Err(bad());
+    }
     let mut lens = vec![0usize; n_streams];
     for l in &mut lens {
         *l = r.u64()? as usize;
@@ -1647,7 +1819,7 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
             decoder: BoxDecoder::new(std::array::from_fn(|k| stream_slices[k])),
             codebook: codebook.as_ref().unwrap(),
         }),
-        EntropyCoder::Paq => None,
+        EntropyCoder::Paq | EntropyCoder::Vpaq => None,
     };
 
     if regions.iter().any(|r| r.first.checked_add(r.n).map_or(true, |e| e > chunks.len())) {
@@ -1655,9 +1827,14 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
     }
     fs::create_dir_all(out_dir)?;
     for (ri, reg) in regions.iter().enumerate() {
-        let mut region_source = if coder == EntropyCoder::Paq && scope == PaqScope::Region {
+        let mut region_source = if coder == EntropyCoder::Vpaq {
+            Some(BoxSource::Voxel {
+                model: crate::vpaq::VoxelModel::new(),
+                decoder: RangeDecoder::new(stream_slices[ri]),
+            })
+        } else if coder == EntropyCoder::Paq && scope == PaqScope::Region {
             Some(BoxSource::Paq {
-                model: PaqModel::new(),
+                model: PaqModel::with_params(paq_params.unwrap()),
                 decoder: RangeDecoder::new(stream_slices[ri]),
             })
         } else {

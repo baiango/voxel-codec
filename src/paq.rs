@@ -624,12 +624,12 @@ fn stretch_table() -> &'static [i32; 4096] {
 }
 
 #[inline]
-fn stretch(p: i32) -> i32 {
+pub(crate) fn stretch(p: i32) -> i32 {
     stretch_table()[p.clamp(0, 4095) as usize]
 }
 
 #[inline]
-fn squash(x: i32) -> i32 {
+pub(crate) fn squash(x: i32) -> i32 {
     let x = x.clamp(-2047, 2047) as f64 / 256.0;
     let v = 4096.0 / (1.0 + (-x).exp());
     (v.round() as i32).clamp(1, 4095)

@@ -6,3 +6,4 @@ pub mod huff;
 pub mod nbt;
 pub mod paq;
 pub mod region;
+pub mod vpaq;
