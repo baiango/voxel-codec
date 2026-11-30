@@ -90,7 +90,9 @@ encode, and xz.
 | Linear V1, zstd 19 | 22.48 MB | Apple M4 | — | — | 2.34x | 1.45x |
 | **default: voxel-aware PAQ, queued GPU config search + xz** | **14.09 MB** | **2× RTX 5070** | **191.6 s** | **19.0 s** | **3.73x** | **2.30x** |
 | voxel-aware PAQ, 500 configs/chunk (search-heavy) | 14.09 MB | 2× RTX 5070 | ~31 min (projected) | 19.0 s | 3.73x | 2.30x |
-| voxel-aware PAQ, fixed model + xz | 14.04 MB | RTX 5070 (1 GPU) | 137.4 s | 23.3 s | 3.75x | 2.31x |
+| voxel-aware PAQ, fixed 16-context model | 14.04 MB | Apple M4 (CPU) | 156.2 s | 99.7 s | 3.75x | 2.31x |
+| voxel-aware PAQ, tiny 4-context model | 15.38 MB | Apple M4 (CPU) | 121.7 s | 61.4 s | 3.42x | 2.11x |
+| voxel-aware PAQ, fixed 16-context model | 14.04 MB | RTX 5070 (1 GPU) | 137.4 s | 23.3 s | 3.75x | 2.31x |
 
 The default is one xz stream over all chunk NBT. It is decoded by the same NBT
 path as everything else; no voxel transform is needed.
