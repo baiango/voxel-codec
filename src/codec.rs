@@ -493,12 +493,29 @@ impl VoxelSource<'_> {
 // -------------------------------------------------------------------- pack
 
 #[cfg(feature = "cuda")]
-fn gpu_ranges(n: usize, gpus: usize) -> Vec<(usize, usize)> {
-    let g = gpus.max(1).min(n.max(1));
-    (0..g)
-        .map(|d| (d * n / g, (d + 1) * n / g))
-        .filter(|(a, b)| a < b)
-        .collect()
+fn gpu_ranges(units: &[u32], gpus: usize) -> Vec<(usize, usize)> {
+    let n = units.len().saturating_sub(1);
+    if n == 0 {
+        return Vec::new();
+    }
+    let g = gpus.max(1).min(n);
+    let total = units[n] as u64;
+    let mut out = Vec::with_capacity(g);
+    let mut start = 0usize;
+    for d in 1..=g {
+        let target = total * d as u64 / g as u64;
+        let mut end = if d == g { n } else { start };
+        while end < n && (units[end] as u64) < target {
+            end += 1;
+        }
+        if end == start && start < n {
+            end += 1;
+        }
+        out.push((start, end));
+        start = end;
+    }
+    out.retain(|(a, b)| a < b);
+    out
 }
 
 #[cfg(feature = "cuda")]
@@ -514,7 +531,7 @@ fn encode_multi(
     if gpus <= 1 {
         return crate::gpu::vpaq_encode_chunks(lib, indices, palettes, units, params, 0);
     }
-    let ranges = gpu_ranges(n, gpus);
+    let ranges = gpu_ranges(units, gpus);
     let parts: Vec<io::Result<Vec<Vec<u8>>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = ranges
             .iter()
@@ -555,7 +572,7 @@ fn search_multi(
     if gpus <= 1 || max_units != 0 {
         return crate::gpu::vpaq_search(lib, indices, palettes, units, configs, max_units, 0);
     }
-    let ranges = gpu_ranges(n, gpus);
+    let ranges = gpu_ranges(units, gpus);
     let parts: Vec<io::Result<crate::gpu::VpaqSearch>> = std::thread::scope(|scope| {
         let handles: Vec<_> = ranges
             .iter()
@@ -609,7 +626,7 @@ fn decode_multi(
     if gpus <= 1 {
         return crate::gpu::vpaq_decode_chunks(lib, streams, palettes, units, params, 0);
     }
-    let ranges = gpu_ranges(n, gpus);
+    let ranges = gpu_ranges(units, gpus);
     let parts: Vec<io::Result<Vec<u8>>> = std::thread::scope(|scope| {
         let handles: Vec<_> = ranges
             .iter()
