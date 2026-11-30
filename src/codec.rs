@@ -527,7 +527,6 @@ fn encode_multi(
     params: &[VpaqParams],
     gpus: usize,
 ) -> io::Result<Vec<Vec<u8>>> {
-    let n = units.len() - 1;
     if gpus <= 1 {
         return crate::gpu::vpaq_encode_chunks(lib, indices, palettes, units, params, 0);
     }
@@ -622,7 +621,6 @@ fn decode_multi(
     params: &[VpaqParams],
     gpus: usize,
 ) -> io::Result<Vec<u8>> {
-    let n = units.len() - 1;
     if gpus <= 1 {
         return crate::gpu::vpaq_decode_chunks(lib, streams, palettes, units, params, 0);
     }
