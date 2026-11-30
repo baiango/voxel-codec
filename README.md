@@ -45,7 +45,12 @@ cargo run --release --features cuda -- pack <region-dir> out.voxc \
   --transform boxes --coder paq --paq-scope chunk \
   --gpu-lib /path/to/libpaq_cuda.so --gpus 1
 
-# GPU PAQ configuration search
+# Dump uncompressed NBT and search PAQ configurations over it
+voxel-codec dump-nbt <region-dir> world.nbt
+cargo run --release --features cuda -- gpu-search world.nbt \
+  --mode bytes --lib /path/to/libpaq_cuda.so --configs 64 --gpus 1
+
+# GPU PAQ configuration search over box symbols
 cargo run --release --features cuda -- gpu-search world.boxes \
   --lib /path/to/libpaq_cuda.so --configs 64 --gpus 1
 ```
@@ -113,6 +118,13 @@ Measured attempts:
 - per-section box budget, leaving noisy sections raw: 30.44 MB at 650 boxes,
   28.95 at 500, **27.06 at 400**, 24.65 at 300, 19.28 at 0 (all raw; the
   default Huffman stream has no empty PAQ per-chunk overhead).
+
+PAQ on the complete NBT was also tested, including 64 random configurations
+through the CUDA byte mode on an 11 MB sample (1 MB from each region). The best
+config reached **0.759 bits/byte**, against **0.473** for xz -9e and **0.530**
+for zstd -19 on the same sample. On the complete NBT, CPU PAQ produces 21.25 MB
+against xz's 19.28 MB archive. The GPU byte model is table-limited and has no
+APM, but the gap is large enough that xz remains the right choice.
 
 The curve is monotonic toward **no transform**. Keeping the complete NBT and
 letting xz find cross-section/cross-chunk matches beats every box variant

@@ -4,6 +4,8 @@ use std::process::ExitCode;
 use voxel_codec::codec::{
     self, EntropyCoder, Options, PaqScope, SkeletonCoder, Stats, Transform,
 };
+#[cfg(feature = "cuda")]
+use voxel_codec::gpu::GpuMode;
 use voxel_codec::region;
 
 fn human(n: usize) -> String {
@@ -97,6 +99,7 @@ fn usage() {
          \x20 voxel-codec verify <region-dir|file.mca> [options]\n\
          \x20 voxel-codec stat   <region-dir|file.mca>\n\
          \x20 voxel-codec dump   <region-dir|file.mca> <boxes.bin>\n\
+         \x20 voxel-codec dump-nbt <region-dir|file.mca> <nbt.bin>\n\
          \x20 voxel-codec gpu-search <boxes.bin> --lib <libpaq_cuda.so> [options]\n\
          \n\
          OPTIONS:\n\
@@ -255,6 +258,18 @@ fn main() -> ExitCode {
                 }
             })
         }
+        "dump-nbt" => {
+            if pos.len() != 2 {
+                usage();
+                return ExitCode::FAILURE;
+            }
+            let input = PathBuf::from(&pos[0]);
+            let out = PathBuf::from(&pos[1]);
+            codec::dump_nbt(&input, &out).map(|s| {
+                println!("chunks            {}", s.chunks);
+                println!("NBT bytes         {}", human(s.nbt_bytes));
+            })
+        }
         "dump" => {
             if pos.len() != 2 {
                 usage();
@@ -300,6 +315,7 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
     let mut max_boxes = 2_000_000u64;
     let mut chunk_boxes = 4096u64;
     let mut out: Option<PathBuf> = None;
+    let mut mode = "boxes".to_string();
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -317,6 +333,7 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
             "--max-boxes" => max_boxes = value("--max-boxes")?.parse().map_err(bad_num)?,
             "--chunk-boxes" => chunk_boxes = value("--chunk-boxes")?.parse().map_err(bad_num)?,
             "--out" => out = Some(PathBuf::from(value("--out")?)),
+            "--mode" => mode = value("--mode")?,
             other if other.starts_with("--") => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -346,9 +363,20 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
                 "gpu-search needs --lib <libpaq_cuda.so> (or VOXC_PAQ_LIB)",
             )
         })?;
+    let gpu_mode = match mode.as_str() {
+        "boxes" => GpuMode::Boxes,
+        "bytes" => GpuMode::Bytes,
+        other => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unknown GPU mode {other} (boxes|bytes)"),
+            ))
+        }
+    };
+    let item_size: u64 = if gpu_mode == GpuMode::Bytes { 1 } else { 8 };
     let mut bytes = std::fs::read(&data_path)?;
-    let limit = max_boxes.saturating_mul(8).min(bytes.len() as u64) as usize;
-    bytes.truncate(limit - limit % 8);
+    let limit = max_boxes.saturating_mul(item_size).min(bytes.len() as u64) as usize;
+    bytes.truncate(limit - limit % item_size as usize);
     if bytes.is_empty() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -356,10 +384,11 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
         ));
     }
     println!(
-        "gpu-search         {} configs, {} GPUs, {} boxes, chunk {}",
+        "gpu-search         {} configs, {} GPUs, {} {}s, chunk {}",
         n_configs,
         gpus,
-        bytes.len() / 8,
+        bytes.len() as u64 / item_size,
+        if gpu_mode == GpuMode::Bytes { "byte" } else { "box" },
         chunk_boxes
     );
     let rows = voxel_codec::gpu::random_search(
@@ -369,17 +398,18 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
         seed,
         chunk_boxes,
         gpus,
+        gpu_mode,
     )?;
     println!(
         "{:>4} {:>12} {:>10}  params",
-        "id", "bytes", "bits/box"
+        "id", "bytes", "bits/item"
     );
     for r in rows.iter().take(10) {
         println!(
             "{:4} {:12} {:10.4}  tb={} ord={} cross={} blk={} lr={} rate={} w={}",
             r.id,
             r.bytes,
-            r.bits_per_box(),
+            r.bits_per_item(),
             r.params.table_bits,
             r.params.orders,
             r.params.cross,
@@ -391,14 +421,14 @@ fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
     }
     if let Some(path) = out {
         let mut s = String::from(
-            "# id bytes bits_per_box table_bits orders cross block lr rate weight\n",
+            "# id bytes bits_per_item table_bits orders cross block lr rate weight\n",
         );
         for r in &rows {
             s.push_str(&format!(
                 "{} {} {:.6} {} {} {} {} {} {} {}\n",
                 r.id,
                 r.bytes,
-                r.bits_per_box(),
+                r.bits_per_item(),
                 r.params.table_bits,
                 r.params.orders,
                 r.params.cross,

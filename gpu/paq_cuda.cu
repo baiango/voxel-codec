@@ -45,6 +45,7 @@ struct Config {
     int lr_shift;
     int rate_shift;
     int weight_init;
+    int mode; // 0 = 8 box fields, 1 = byte stream
 };
 
 static std::vector<int16_t> make_stretch();
@@ -61,6 +62,7 @@ struct PaqCfgC {
     int rate_shift;
     int weight_init;
     int apm;
+    int mode;
 };
 }
 
@@ -223,22 +225,30 @@ __device__ uint64_t encode_chunk(const Config& c, const uint8_t* data,
     uint16_t prev_block = 0;
     RangeCounter rc;
     rc.init(out);
-    for (uint64_t i = 0; i < n; i++) {
-        const uint8_t* p = data + (start + i) * 8;
-        uint8_t s[8];
-        for (int k = 0; k < 8; k++) s[k] = p[k];
-        uint16_t cur_block = 0;
-        for (int oi = 0; oi < 8; oi++) {
-            int k = ORDER[oi];
-            uint16_t bctx = (k == 6 || k == 7) ? prev_block : cur_block;
-            // `tables` is already this slot's base; pass slot 0 so
-            // table_slot() does not apply the slot offset a second time.
-            enc_symbol(c, tables, 0, wslot, k, s[k], bctx, hist, last_stream,
+    if (c.mode == 1) {
+        for (uint64_t i = 0; i < n; i++) {
+            uint8_t sym = data[start + i];
+            enc_symbol(c, tables, 0, wslot, 0, sym, 0, hist, last_stream,
                        rc, stretch, squash);
-            if (k == 6) cur_block = s[6];
-            if (k == 7) cur_block |= (uint16_t)s[7] << 8;
         }
-        prev_block = cur_block;
+    } else {
+        for (uint64_t i = 0; i < n; i++) {
+            const uint8_t* p = data + (start + i) * 8;
+            uint8_t s[8];
+            for (int k = 0; k < 8; k++) s[k] = p[k];
+            uint16_t cur_block = 0;
+            for (int oi = 0; oi < 8; oi++) {
+                int k = ORDER[oi];
+                uint16_t bctx = (k == 6 || k == 7) ? prev_block : cur_block;
+                // `tables` is already this slot's base; pass slot 0 so
+                // table_slot() does not apply the slot offset a second time.
+                enc_symbol(c, tables, 0, wslot, k, s[k], bctx, hist, last_stream,
+                           rc, stretch, squash);
+                if (k == 6) cur_block = s[6];
+                if (k == 7) cur_block |= (uint16_t)s[7] << 8;
+            }
+            prev_block = cur_block;
+        }
     }
     rc.finish();
     return rc.bytes;
@@ -349,6 +359,7 @@ extern "C" int paq_encode_chunks_cuda(
     c.lr_shift = cfg->lr_shift;
     c.rate_shift = cfg->rate_shift;
     c.weight_init = cfg->weight_init;
+    c.mode = cfg->mode;
 
     cudaError_t e;
     if ((e = cudaSetDevice(device)) != cudaSuccess) return fail("set device", e);
@@ -550,19 +561,25 @@ static uint64_t cpu_encode_chunk(const Config& c, const std::vector<uint8_t>& da
     uint16_t prev_block = 0;
     RangeCounter rc;
     rc.init(nullptr);
-    for (uint64_t i = 0; i < n; i++) {
-        const uint8_t* p = data.data() + (start + i) * 8;
-        uint8_t s[8];
-        for (int k = 0; k < 8; k++) s[k] = p[k];
-        uint16_t cur_block = 0;
-        for (int oi = 0; oi < 8; oi++) {
-            int k = ORDER[oi];
-            uint16_t bctx = (k == 6 || k == 7) ? prev_block : cur_block;
-            cpu_enc_symbol(m, k, s[k], bctx, hist, last_stream, rc);
-            if (k == 6) cur_block = s[6];
-            if (k == 7) cur_block |= (uint16_t)s[7] << 8;
+    if (c.mode == 1) {
+        for (uint64_t i = 0; i < n; i++) {
+            cpu_enc_symbol(m, 0, data[start + i], 0, hist, last_stream, rc);
         }
-        prev_block = cur_block;
+    } else {
+        for (uint64_t i = 0; i < n; i++) {
+            const uint8_t* p = data.data() + (start + i) * 8;
+            uint8_t s[8];
+            for (int k = 0; k < 8; k++) s[k] = p[k];
+            uint16_t cur_block = 0;
+            for (int oi = 0; oi < 8; oi++) {
+                int k = ORDER[oi];
+                uint16_t bctx = (k == 6 || k == 7) ? prev_block : cur_block;
+                cpu_enc_symbol(m, k, s[k], bctx, hist, last_stream, rc);
+                if (k == 6) cur_block = s[6];
+                if (k == 7) cur_block |= (uint16_t)s[7] << 8;
+            }
+            prev_block = cur_block;
+        }
     }
     rc.finish();
     return rc.bytes;
@@ -580,6 +597,7 @@ int main(int argc, char** argv) {
     int chunk_boxes = 32768;
     uint64_t max_boxes = 0;
     int slots = 6144;
+    int mode = 0;
     int cpu_id = -1, cpu_chunk = -1;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -596,6 +614,10 @@ int main(int argc, char** argv) {
         else if (a == "--chunk-boxes") chunk_boxes = std::stoi(next());
         else if (a == "--max-boxes") max_boxes = std::stoull(next());
         else if (a == "--slots") slots = std::stoi(next());
+        else if (a == "--mode") {
+            std::string v = next();
+            mode = (v == "bytes") ? 1 : 0;
+        }
         else if (a == "--cpu") {
             cpu_id = std::stoi(next());
             cpu_chunk = std::stoi(next());
@@ -609,6 +631,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     auto configs = read_configs(config_path);
+    for (auto& c : configs) c.mode = mode;
     auto stretch = make_stretch();
     auto squash = make_squash();
 
@@ -618,7 +641,8 @@ int main(int argc, char** argv) {
         return 1;
     }
     uint64_t file_bytes = (uint64_t)df.tellg();
-    uint64_t file_boxes = file_bytes / 8;
+    uint64_t item_size = (mode == 1) ? 1 : 8;
+    uint64_t file_boxes = file_bytes / item_size;
     df.seekg(0);
     std::vector<uint8_t> data((size_t)file_bytes);
     df.read((char*)data.data(), file_bytes);

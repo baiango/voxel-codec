@@ -829,7 +829,14 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 acc += n as u64;
                 offsets.push(acc);
             }
-            streams = crate::gpu::encode_chunks_multi(&lib, &data, &offsets, paq_params, gpus)?;
+            streams = crate::gpu::encode_chunks_multi(
+                &lib,
+                &data,
+                &offsets,
+                paq_params,
+                crate::gpu::GpuMode::Boxes,
+                gpus,
+            )?;
         }
     } else {
         let mut reader = BoxSymbolReader::new(BufReader::with_capacity(1 << 20, File::open(&temp)?));
@@ -963,6 +970,30 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
 
     stats.archive_bytes = fs::metadata(archive)?.len() as usize;
     stats.encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Ok(stats)
+}
+
+/// Write all decompressed chunk NBT back to back (the "uncompressed archive").
+pub fn dump_nbt(input: &Path, out: &Path) -> io::Result<Stats> {
+    let paths = if input.is_file() {
+        vec![input.to_path_buf()]
+    } else {
+        region_paths(&region_dir(input)?)?
+    };
+    let mut stats = Stats::default();
+    let mut w = BufWriter::with_capacity(1 << 20, File::create(out)?);
+    for path in &paths {
+        let raw = region::read_region(path)?;
+        stats.region_files += raw.file_bytes;
+        stats.regions += 1;
+        for chunk in raw.chunks {
+            stats.chunks += 1;
+            stats.nbt_bytes += chunk.nbt.len();
+            w.write_all(&chunk.nbt)?;
+        }
+    }
+    w.flush()?;
+    stats.archive_bytes = fs::metadata(out)?.len() as usize;
     Ok(stats)
 }
 

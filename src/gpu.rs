@@ -16,6 +16,12 @@ use libloading::{Library, Symbol};
 
 use crate::paq::PaqParams;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuMode {
+    Boxes,
+    Bytes,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct PaqCfgC {
@@ -27,6 +33,7 @@ struct PaqCfgC {
     rate_shift: i32,
     weight_init: i32,
     apm: i32,
+    mode: i32,
 }
 
 type EncodeFn = unsafe extern "C" fn(
@@ -54,17 +61,18 @@ fn cfg_from(p: PaqParams) -> PaqCfgC {
         rate_shift: p.rate_shift,
         weight_init: p.weight_init,
         apm: p.apm as i32,
+        mode: 0,
     }
 }
 
-fn validate_gpu(p: &PaqParams) -> Result<(), String> {
+fn validate_gpu(p: &PaqParams, mode: GpuMode) -> Result<(), String> {
     if p.apm {
         return Err("the CUDA model does not implement APM".into());
     }
     if p.table_bits > 15 {
         return Err("CUDA search tables are capped at 15 bits".into());
     }
-    if p.orders + p.cross > 10 {
+    if mode == GpuMode::Boxes && p.orders + p.cross > 10 {
         return Err("too many context models for the CUDA kernel".into());
     }
     if !p.validate() {
@@ -84,8 +92,10 @@ pub fn encode_chunks(
     box_offsets: &[u64],
     device: i32,
     params: PaqParams,
+    mode: GpuMode,
 ) -> io::Result<Vec<Vec<u8>>> {
-    let (lens, out, out_offsets) = encode_raw(lib_path, data, box_offsets, device, params)?;
+    let (lens, out, out_offsets) =
+        encode_raw(lib_path, data, box_offsets, device, params, mode)?;
     let mut streams = Vec::with_capacity(lens.len());
     for (i, &len) in lens.iter().enumerate() {
         let a = out_offsets[i] as usize;
@@ -105,8 +115,10 @@ pub fn encode_chunk_lens(
     box_offsets: &[u64],
     device: i32,
     params: PaqParams,
+    mode: GpuMode,
 ) -> io::Result<Vec<u64>> {
-    let (lens, _out, _offsets) = encode_raw(lib_path, data, box_offsets, device, params)?;
+    let (lens, _out, _offsets) =
+        encode_raw(lib_path, data, box_offsets, device, params, mode)?;
     Ok(lens)
 }
 
@@ -116,8 +128,9 @@ fn encode_raw(
     box_offsets: &[u64],
     device: i32,
     params: PaqParams,
+    mode: GpuMode,
 ) -> io::Result<(Vec<u64>, Vec<u8>, Vec<u64>)> {
-    validate_gpu(&params).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    validate_gpu(&params, mode).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     if box_offsets.len() < 2 {
         return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
@@ -131,13 +144,15 @@ fn encode_raw(
         // probability is clamped to 1/4096: 96 bytes per 8-symbol box plus the
         // 5-byte flush. Allocating this worst case means the GPU can never
         // write past a chunk's buffer, even on adversarial input.
+        let cap = if mode == GpuMode::Bytes { 12 } else { 96 };
         total = total
-            .checked_add(boxes.saturating_mul(96).saturating_add(16))
+            .checked_add(boxes.saturating_mul(cap).saturating_add(16))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "output size overflow"))?;
     }
     let mut out = vec![0u8; total as usize];
     let mut lens = vec![0u64; n_chunks];
-    let cfg = cfg_from(params);
+    let mut cfg = cfg_from(params);
+    cfg.mode = if mode == GpuMode::Bytes { 1 } else { 0 };
 
     // Keep the library alive for the duration of the call.
     let lib = unsafe { Library::new(lib_path) }.map_err(|e| {
@@ -189,6 +204,7 @@ pub fn encode_chunks_multi(
     data: &[u8],
     box_offsets: &[u64],
     params: PaqParams,
+    mode: GpuMode,
     gpus: usize,
 ) -> io::Result<Vec<Vec<u8>>> {
     let n = box_offsets.len().saturating_sub(1);
@@ -208,7 +224,7 @@ pub fn encode_chunks_multi(
             }
             let offs = &box_offsets[start..=end];
             handles.push((start, scope.spawn(move || {
-                encode_chunks(lib_path, data, offs, g as i32, params)
+                encode_chunks(lib_path, data, offs, g as i32, params, mode)
             })));
         }
         for (start, h) in handles {
@@ -279,12 +295,12 @@ pub struct SearchRow {
     pub id: usize,
     pub params: PaqParams,
     pub bytes: u64,
-    pub boxes: u64,
+    pub items: u64,
 }
 
 impl SearchRow {
-    pub fn bits_per_box(&self) -> f64 {
-        8.0 * self.bytes as f64 / self.boxes.max(1) as f64
+    pub fn bits_per_item(&self) -> f64 {
+        8.0 * self.bytes as f64 / self.items.max(1) as f64
     }
 }
 
@@ -297,6 +313,7 @@ pub fn search(
     configs: Vec<PaqParams>,
     chunk_boxes: u64,
     gpus: usize,
+    mode: GpuMode,
 ) -> io::Result<Vec<SearchRow>> {
     if chunk_boxes == 0 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "chunk-boxes must be > 0"));
@@ -332,14 +349,14 @@ pub fn search(
             handles.push(scope.spawn(move || {
                 let mut out = Vec::with_capacity(chunk.len());
                 for (id, params) in chunk {
-                    match encode_chunk_lens(lib_path, data, offsets, g as i32, params) {
+                    match encode_chunk_lens(lib_path, data, offsets, g as i32, params, mode) {
                         Ok(lens) => {
                             let bytes: u64 = lens.iter().sum();
                             out.push(Ok(SearchRow {
                                 id,
                                 params,
                                 bytes,
-                                boxes: total_boxes,
+                                items: total_boxes,
                             }));
                         }
                         Err(e) => out.push(Err(e)),
@@ -367,16 +384,24 @@ pub fn random_search(
     seed: u64,
     chunk_boxes: u64,
     gpus: usize,
+    mode: GpuMode,
 ) -> io::Result<Vec<SearchRow>> {
-    if data.len() % 8 != 0 {
+    let item_size = if mode == GpuMode::Bytes { 1 } else { 8 };
+    if data.len() % item_size != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "box stream length is not a multiple of 8",
+            "input length is not a multiple of the item size",
         ));
     }
-    let total_boxes = (data.len() / 8) as u64;
-    let configs = random_configs(n_configs, seed);
-    search(lib_path, data, total_boxes, configs, chunk_boxes, gpus)
+    let total_boxes = (data.len() / item_size) as u64;
+    let mut configs = random_configs(n_configs, seed);
+    if mode == GpuMode::Bytes {
+        for c in &mut configs {
+            c.block_ctx = false;
+            c.apm = false;
+        }
+    }
+    search(lib_path, data, total_boxes, configs, chunk_boxes, gpus, mode)
 }
 
 #[cfg(test)]
@@ -405,6 +430,7 @@ mod tests {
             &[0, 1],
             0,
             crate::codec::GPU_PARAMS,
+            GpuMode::Boxes,
         );
         assert!(r.is_err());
     }
