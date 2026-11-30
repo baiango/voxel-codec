@@ -1341,6 +1341,7 @@ pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats
                 // enough diversity for this model family.
                 let want = opts.vpaq_search as usize;
                 let configs = crate::vpaq::search_configs(want, seed);
+                let search_started = Instant::now();
                 let search = crate::gpu::vpaq_search(
                     &lib,
                     &vpaq_indices,
@@ -1350,6 +1351,7 @@ pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats
                     opts.vpaq_search_chunks as usize,
                     0,
                 )?;
+                let search_ms = search_started.elapsed().as_secs_f64() * 1000.0;
                 opts.vpaq_params = search.global;
                 let mut pv = vec![search.global; chunks.len()];
                 for (pos, (&id, &p)) in search.ids.iter().zip(&search.best).enumerate() {
@@ -1376,6 +1378,11 @@ pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats
                 distinct.sort_by_key(|p| format!("{p:?}"));
                 distinct.dedup();
                 let jobs = configs.len() * search.units;
+                let per_min = if search_ms > 0.0 {
+                    jobs as f64 * 60_000.0 / search_ms
+                } else {
+                    0.0
+                };
                 eprintln!(
                     "vpaq search        {} configs per chunk on {} chunks ({} jobs, {} cores, grid-stride) -> {} distinct winners, global {:?}, {} B",
                     configs.len(),
@@ -1385,6 +1392,11 @@ pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats
                     distinct.len(),
                     search.global,
                     search.global_bytes
+                );
+                eprintln!(
+                    "vpaq search speed  {:.1} s, {:.0} config-chunk tests/min",
+                    search_ms / 1000.0,
+                    per_min
                 );
                 let mut counts: HashMap<String, (usize, VpaqParams)> = HashMap::new();
                 for p in &search.best {
