@@ -492,6 +492,150 @@ impl VoxelSource<'_> {
 
 // -------------------------------------------------------------------- pack
 
+#[cfg(feature = "cuda")]
+fn gpu_ranges(n: usize, gpus: usize) -> Vec<(usize, usize)> {
+    let g = gpus.max(1).min(n.max(1));
+    (0..g)
+        .map(|d| (d * n / g, (d + 1) * n / g))
+        .filter(|(a, b)| a < b)
+        .collect()
+}
+
+#[cfg(feature = "cuda")]
+fn encode_multi(
+    lib: &Path,
+    indices: &[u8],
+    palettes: &[u16],
+    units: &[u32],
+    params: &[VpaqParams],
+    gpus: usize,
+) -> io::Result<Vec<Vec<u8>>> {
+    let n = units.len() - 1;
+    if gpus <= 1 {
+        return crate::gpu::vpaq_encode_chunks(lib, indices, palettes, units, params, 0);
+    }
+    let ranges = gpu_ranges(n, gpus);
+    let parts: Vec<io::Result<Vec<Vec<u8>>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranges
+            .iter()
+            .enumerate()
+            .map(|(d, &(a, b))| {
+                let ia = units[a] as usize;
+                let ib = units[b] as usize;
+                let idx = &indices[ia * 4096..ib * 4096];
+                let pal = &palettes[ia..ib];
+                let local: Vec<u32> = units[a..=b].iter().map(|v| v - units[a]).collect();
+                let par = &params[a..b];
+                let lib = lib.to_path_buf();
+                scope.spawn(move || {
+                    crate::gpu::vpaq_encode_chunks(&lib, idx, pal, &local, par, d as i32)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut out = Vec::new();
+    for p in parts {
+        out.extend(p?);
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "cuda")]
+fn search_multi(
+    lib: &Path,
+    indices: &[u8],
+    palettes: &[u16],
+    units: &[u32],
+    configs: &[crate::vpaq::VpaqParams],
+    max_units: usize,
+    gpus: usize,
+) -> io::Result<crate::gpu::VpaqSearch> {
+    let n = units.len() - 1;
+    if gpus <= 1 || max_units != 0 {
+        return crate::gpu::vpaq_search(lib, indices, palettes, units, configs, max_units, 0);
+    }
+    let ranges = gpu_ranges(n, gpus);
+    let parts: Vec<io::Result<crate::gpu::VpaqSearch>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranges
+            .iter()
+            .enumerate()
+            .map(|(d, &(a, b))| {
+                let ia = units[a] as usize;
+                let ib = units[b] as usize;
+                let idx = &indices[ia * 4096..ib * 4096];
+                let pal = &palettes[ia..ib];
+                let local: Vec<u32> = units[a..=b].iter().map(|v| v - units[a]).collect();
+                let lib = lib.to_path_buf();
+                scope.spawn(move || {
+                    crate::gpu::vpaq_search(&lib, idx, pal, &local, configs, 0, d as i32)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut best = Vec::with_capacity(n);
+    let mut ids = Vec::with_capacity(n);
+    let mut global = None;
+    let mut global_bytes = u64::MAX;
+    for (p, &(a, _)) in parts.into_iter().zip(ranges.iter()) {
+        let p = p?;
+        ids.extend(p.ids.iter().map(|&i| i + a));
+        best.extend(p.best);
+        if p.global_bytes < global_bytes {
+            global_bytes = p.global_bytes;
+            global = Some(p.global);
+        }
+    }
+    Ok(crate::gpu::VpaqSearch {
+        units: n,
+        ids,
+        best,
+        global: global.unwrap_or_default(),
+        global_bytes,
+    })
+}
+
+#[cfg(feature = "cuda")]
+fn decode_multi(
+    lib: &Path,
+    streams: &[&[u8]],
+    palettes: &[u16],
+    units: &[u32],
+    params: &[VpaqParams],
+    gpus: usize,
+) -> io::Result<Vec<u8>> {
+    let n = units.len() - 1;
+    if gpus <= 1 {
+        return crate::gpu::vpaq_decode_chunks(lib, streams, palettes, units, params, 0);
+    }
+    let ranges = gpu_ranges(n, gpus);
+    let parts: Vec<io::Result<Vec<u8>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranges
+            .iter()
+            .enumerate()
+            .map(|(d, &(a, b))| {
+                let ia = units[a] as usize;
+                let ib = units[b] as usize;
+                let local_streams: Vec<&[u8]> = streams[a..b].to_vec();
+                let pal = &palettes[ia..ib];
+                let local: Vec<u32> = units[a..=b].iter().map(|v| v - units[a]).collect();
+                let par = &params[a..b];
+                let lib = lib.to_path_buf();
+                scope.spawn(move || {
+                    crate::gpu::vpaq_decode_chunks(&lib, &local_streams, pal, &local, par, d as i32)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut out = Vec::new();
+    for p in parts {
+        out.extend(p?);
+    }
+    Ok(out)
+}
+
 fn temp_path(kind: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
@@ -649,14 +793,14 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 let want = opts.vpaq_search as usize;
                 let configs = crate::vpaq::search_configs(want, seed);
                 let search_started = Instant::now();
-                let search = crate::gpu::vpaq_search(
+                let search = search_multi(
                     &lib,
                     &vpaq_indices,
                     &vpaq_palettes,
                     &vpaq_units,
                     &configs,
                     opts.vpaq_search_chunks as usize,
-                    0,
+                    gpus,
                 )?;
                 let search_ms = search_started.elapsed().as_secs_f64() * 1000.0;
                 let mut pv = vec![search.global; chunks.len()];
@@ -722,25 +866,25 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
             if vpaq_chunk_params.is_empty() {
                 vpaq_chunk_params = vec![baseline_params; chunks.len()];
             }
-            let tuned = crate::gpu::vpaq_encode_chunks(
+            let tuned = encode_multi(
                 &lib,
                 &vpaq_indices,
                 &vpaq_palettes,
                 &vpaq_units,
                 &vpaq_chunk_params,
-                0,
+                gpus,
             )?;
             if opts.vpaq_search > 0 {
                 // Never regress against the fixed model: encode the baseline
                 // too and keep whichever stream is smaller for each chunk.
                 let base_params = vec![baseline_params; chunks.len()];
-                let base = crate::gpu::vpaq_encode_chunks(
+                let base = encode_multi(
                     &lib,
                     &vpaq_indices,
                     &vpaq_palettes,
                     &vpaq_units,
                     &base_params,
-                    0,
+                    gpus,
                 )?;
                 vpaq_streams = Vec::with_capacity(tuned.len());
                 for (i, (t, b)) in tuned.into_iter().zip(base).enumerate() {
@@ -1240,13 +1384,17 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
                 } else {
                     vpaq_params.clone()
                 };
-                let decoded = crate::gpu::vpaq_decode_chunks(
+                let gpus: usize = std::env::var("VOXC_GPUS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1);
+                let decoded = decode_multi(
                     &lib,
                     &stream_slices,
                     &palettes,
                     &units,
                     &decode_params,
-                    0,
+                    gpus,
                 )?;
                 gpu_vpaq = Some((decoded, sec_off));
             }
