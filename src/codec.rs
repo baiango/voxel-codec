@@ -132,7 +132,8 @@ pub struct Options {
     /// With `gpu`, test this many voxel-PAQ configurations on each searched
     /// chunk and encode each chunk with its winner. Zero uses `vpaq_params`.
     pub vpaq_search: u32,
-    /// Number of chunks used for the configuration search.
+    /// Number of chunks used for the configuration search; zero means every
+    /// chunk in the world.
     pub vpaq_search_chunks: u32,
 }
 
@@ -146,7 +147,7 @@ impl Default for Options {
             gpu: false,
             vpaq_params: VpaqParams::default(),
             vpaq_search: 64,
-            vpaq_search_chunks: 256,
+            vpaq_search_chunks: 0,
         }
     }
 }
@@ -1334,9 +1335,10 @@ pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats
                 let seed = env_seed("VOXC_VPAQ_SEED", 0x5EED_1234);
                 let sms = crate::gpu::vpaq_device_sms(&lib, 0)?;
                 let cores = sms * 128;
-                // A (config, chunk) pair is one job. 64 configs x 256 chunks
-                // is already two full waves on a 3080; the model family runs
-                // out of useful diversity long before 17k configs.
+                // A (config, chunk) pair is one job. The world, not a chunk
+                // count, determines the job space; the device determines how
+                // many of those jobs run at once. 64 configs is already
+                // enough diversity for this model family.
                 let want = opts.vpaq_search as usize;
                 let configs = crate::vpaq::search_configs(want, seed);
                 let search = crate::gpu::vpaq_search(
@@ -1373,13 +1375,13 @@ pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats
                 let mut distinct = search.best.clone();
                 distinct.sort_by_key(|p| format!("{p:?}"));
                 distinct.dedup();
-                let waves = (configs.len() + cores - 1) / cores;
+                let jobs = configs.len() * search.units;
                 eprintln!(
-                    "vpaq search        {} configs per chunk on {} chunks; {} cores, {} wave(s) -> {} distinct winners, global {:?}, {} B",
+                    "vpaq search        {} configs per chunk on {} chunks ({} jobs, {} cores, grid-stride) -> {} distinct winners, global {:?}, {} B",
                     configs.len(),
                     search.units,
+                    jobs,
                     cores,
-                    waves,
                     distinct.len(),
                     search.global,
                     search.global_bytes

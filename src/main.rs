@@ -126,7 +126,7 @@ fn usage() {
          \x20 --gpu-lib <libpaq_cuda.so>  use CUDA for voxel-PAQ encode/decode/search\n\
          \x20 --gpus <n>                devices to use for --gpu-lib (default 1)\n\
          \x20 --vpaq-search <n>         configs per chunk (default 64, 0 off)\n\
-         \x20 --vpaq-search-units <n>   chunks to test (default 256)\n\
+         \x20 --vpaq-search-units <n>   limit chunks searched (default 0 = whole world)\n\
          \x20 --vpaq-params <k=v,...>   set table_bits,ctx_mask,table_shift,weight_shift,weight_init"
     );
 }
