@@ -14,18 +14,19 @@
 use crate::greedy::{idx, SEC, VOL};
 use crate::paq::{squash, stretch, RangeEncoder};
 
-pub const NIN: usize = 7; // six contexts + bias
+pub const NIN: usize = 16; // fifteen contexts + bias
 pub const MAX_TBITS: u8 = 18;
-const CTX_BITS: u8 = 0b0011_1111;
+const CTX_BITS: u16 = 0x7FFF;
 
 /// Everything the decoder needs to reproduce the voxel model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VpaqParams {
     /// log2 of each context table. 15--18 are useful in practice.
     pub table_bits: u8,
-    /// Bitmask selecting contexts 0..6: palette, left, below, back,
-    /// left+below+back, left+below+run.
-    pub ctx_mask: u8,
+    /// Bitmask selecting contexts 0..14: palette, left, below, back,
+    /// left+below+back, left+below+run, left+below, below+back, left+run,
+    /// y, y+palette, x-2, y-2, z-2, below-left.
+    pub ctx_mask: u16,
     /// `p += (target - p) >> table_shift`.
     pub table_shift: u8,
     /// `w += (err * st) >> weight_shift`.
@@ -102,13 +103,25 @@ impl VoxelModel {
     }
 
     fn contexts(nb: &Neighbours, palette_bucket: u64) -> [u64; NIN - 1] {
+        let left = nb.left as u64;
+        let below = nb.below as u64;
+        let back = nb.back as u64;
         [
             palette_bucket,
-            nb.left as u64,
-            nb.below as u64,
-            nb.back as u64,
-            nb.left as u64 | (nb.below as u64) << 8 | (nb.back as u64) << 16,
-            nb.left as u64 | (nb.below as u64) << 8 | nb.run as u64,
+            left,
+            below,
+            back,
+            left | below << 8 | back << 16,
+            left | below << 8 | nb.run as u64,
+            left | below << 8,
+            below | back << 8,
+            left | (nb.run as u64) << 8,
+            nb.y as u64,
+            nb.y as u64 | palette_bucket << 8,
+            nb.left2 as u64,
+            nb.below2 as u64,
+            nb.back2 as u64,
+            nb.diag as u64,
         ]
     }
 
@@ -164,7 +177,7 @@ impl VoxelModel {
         palette_len: usize,
         enc: &mut RangeEncoder,
     ) {
-        if self.weights[NIN - 1][0] == 0 && self.weights[0][0] == 0 {
+        if self.weights[0][0] == 0 {
             self.reset_weights();
         }
         let palette_bucket = (palette_len as u64).min(255);
@@ -180,7 +193,16 @@ impl VoxelModel {
                         left: left as u8,
                         below: below as u8,
                         back: back as u8,
+                        left2: if x > 1 { indices[idx(x - 2, y, z)] } else { 0 } as u8,
+                        below2: if y > 1 { indices[idx(x, y - 2, z)] } else { 0 } as u8,
+                        back2: if z > 1 { indices[idx(x, y, z - 2)] } else { 0 } as u8,
+                        diag: if x > 0 && y > 0 {
+                            indices[idx(x - 1, y - 1, z)]
+                        } else {
+                            0
+                        } as u8,
                         run,
+                        y: y as u8,
                     };
                     let ctx = Self::contexts(&nb, palette_bucket);
                     let sym = v as u8;
@@ -224,7 +246,16 @@ impl VoxelModel {
                         left: left as u8,
                         below: below as u8,
                         back: back as u8,
+                        left2: if x > 1 { out[idx(x - 2, y, z)] } else { 0 } as u8,
+                        below2: if y > 1 { out[idx(x, y - 2, z)] } else { 0 } as u8,
+                        back2: if z > 1 { out[idx(x, y, z - 2)] } else { 0 } as u8,
+                        diag: if x > 0 && y > 0 {
+                            out[idx(x - 1, y - 1, z)]
+                        } else {
+                            0
+                        } as u8,
                         run,
+                        y: y as u8,
                     };
                     let ctx = Self::contexts(&nb, palette_bucket);
                     let mut prefix = 1u32;
@@ -260,15 +291,8 @@ impl VoxelModel {
 /// worse by picking an untried random mix.
 pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
     let masks = [
-        0b0011_1111u8,
-        0b0011_0111,
-        0b0011_1011,
-        0b0011_1101,
-        0b0011_1110,
-        0b0010_1111,
-        0b0001_1111,
-        0b0010_0101,
-        0b0011_1001,
+        0x7FFFu16, 0x7FFE, 0x7FFD, 0x7FFB, 0x7FF7, 0x7FEF, 0x7FDF, 0x7FBF, 0x7F7F, 0x7EFF, 0x7CFF,
+        0x7BFF, 0x77FF, 0x6FFF, 0x5FFF, 0x3FFF, 0x5F5F, 0x3F3F,
     ];
     let mut out = vec![VpaqParams {
         table_bits: 14,
@@ -286,7 +310,7 @@ pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
             // Search caps tables at 15 bits so one SM can run several
             // independent configurations; larger tables are still valid in
             // archives produced by hand.
-            table_bits: [14, 15, 16, 17, 17][(next() % 5) as usize],
+            table_bits: [13, 14, 15, 15][(next() % 4) as usize],
             ctx_mask: masks[(next() % masks.len() as u64) as usize],
             table_shift: (2 + next() % 6) as u8,
             weight_shift: (9 + next() % 8) as u8,
@@ -305,7 +329,12 @@ struct Neighbours {
     left: u8,
     below: u8,
     back: u8,
+    left2: u8,
+    below2: u8,
+    back2: u8,
+    diag: u8,
     run: u8,
+    y: u8,
 }
 
 #[cfg(test)]
@@ -332,14 +361,14 @@ mod tests {
             VpaqParams::default(),
             VpaqParams {
                 table_bits: 15,
-                ctx_mask: 0b0011_0111,
+                ctx_mask: 0b0011_0111 as u16,
                 table_shift: 5,
                 weight_shift: 11,
                 weight_init: 4096,
             },
             VpaqParams {
                 table_bits: 18,
-                ctx_mask: 0b0010_1001,
+                ctx_mask: 0b0010_1001 as u16,
                 table_shift: 2,
                 weight_shift: 15,
                 weight_init: 16384,

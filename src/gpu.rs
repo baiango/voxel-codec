@@ -492,10 +492,10 @@ pub fn vpaq_search(
 ) -> io::Result<VpaqSearch> {
     vpaq_check(indices, palettes, unit_sections)?;
     for c in configs {
-        if !c.validate() || c.table_bits > 17 {
+        if !c.validate() || c.table_bits > 15 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "search configs need valid voxel-PAQ params with table_bits <= 17",
+                "search configs need valid voxel-PAQ params with table_bits <= 15",
             ));
         }
     }

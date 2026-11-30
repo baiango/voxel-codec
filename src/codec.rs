@@ -45,7 +45,7 @@ use crate::region::{self, Header, OutChunk};
 use crate::vpaq::VpaqParams;
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 7;
+const VERSION: u8 = 8;
 const SENTINEL: &str = "__data_boxes";
 const RLE1: &str = "__data_rle1";
 const RLE2: &str = "__data_rle2";
@@ -146,7 +146,7 @@ impl Default for Options {
             transform: Transform::Vpaq,
             gpu: false,
             vpaq_params: VpaqParams::default(),
-            vpaq_search: 64,
+            vpaq_search: 16,
             vpaq_search_chunks: 0,
         }
     }
@@ -1394,7 +1394,7 @@ pub fn pack(input: &Path, archive: &Path, mut opts: Options) -> io::Result<Stats
                 top.sort_by_key(|v| std::cmp::Reverse(v.0));
                 for (n, p) in top.into_iter().take(5) {
                     eprintln!(
-                        "  {:>4} chunks  table=2^{} ctx=0b{:06b} ts={} ws={} init={}",
+                        "  {:>4} chunks  table=2^{} ctx=0x{:04x} ts={} ws={} init={}",
                         n, p.table_bits, p.ctx_mask, p.table_shift, p.weight_shift, p.weight_init
                     );
                 }
@@ -2236,7 +2236,10 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
     }
     fs::create_dir_all(out_dir)?;
     for (ri, reg) in regions.iter().enumerate() {
-        let region_params = vpaq_params.as_ref().map(|v| v[ri]).unwrap_or_default();
+        let region_params = vpaq_params
+            .as_ref()
+            .map(|v| if v.len() == 1 { v[0] } else { v[ri] })
+            .unwrap_or_default();
         let mut region_source =
             if coder == EntropyCoder::Vpaq && scope == PaqScope::Region && gpu_vpaq.is_none() {
                 Some(BoxSource::Voxel {
@@ -2274,7 +2277,10 @@ pub fn unpack(archive: &Path, out_dir: &Path) -> io::Result<Stats> {
                     pos: 0,
                 })
             } else if coder == EntropyCoder::Vpaq && scope == PaqScope::Chunk {
-                let chunk_params = vpaq_params.as_ref().map(|v| v[gci]).unwrap_or_default();
+                let chunk_params = vpaq_params
+                    .as_ref()
+                    .map(|v| if v.len() == 1 { v[0] } else { v[gci] })
+                    .unwrap_or_default();
                 Some(BoxSource::Voxel {
                     model: crate::vpaq::VoxelModel::with_params(chunk_params),
                     decoder: RangeDecoder::new(stream_slices[reg.first + ci]),
@@ -2355,7 +2361,8 @@ fn write_vpaq_params(w: &mut impl Write, ps: &[VpaqParams]) -> io::Result<()> {
     };
     put_u32(w, ps.len() as u32)?;
     for p in ps {
-        w.write_all(&[p.table_bits, p.ctx_mask, p.table_shift, p.weight_shift])?;
+        w.write_all(&[p.table_bits, p.table_shift, p.weight_shift])?;
+        w.write_all(&p.ctx_mask.to_le_bytes())?;
         w.write_all(&(p.weight_init as u16).to_le_bytes())?;
     }
     Ok(())
@@ -2370,9 +2377,9 @@ fn read_vpaq_params(r: &mut Rd<'_>) -> io::Result<Vec<VpaqParams>> {
     for _ in 0..n {
         let p = VpaqParams {
             table_bits: r.u8()?,
-            ctx_mask: r.u8()?,
             table_shift: r.u8()?,
             weight_shift: r.u8()?,
+            ctx_mask: r.u16()?,
             weight_init: r.u16()? as i32,
         };
         if !p.validate() {

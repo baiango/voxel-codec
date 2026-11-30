@@ -50,7 +50,7 @@ fn report(stats: &Stats, opts: Options) {
     println!("coder             {}", coder_name(opts));
     if let (EntropyCoder::Vpaq, Some(p)) = (opts.coder, stats.vpaq_params) {
         println!(
-            "vpaq model        table=2^{} ctx=0b{:06b} table_shift={} weight_shift={} init={}",
+            "vpaq model        table=2^{} ctx=0x{:04x} table_shift={} weight_shift={} init={}",
             p.table_bits, p.ctx_mask, p.table_shift, p.weight_shift, p.weight_init
         );
     }
@@ -125,7 +125,7 @@ fn usage() {
          \x20 --transform none|boxes|rle*|idx*  section transform (ignored by vpaq)\n\
          \x20 --gpu-lib <libpaq_cuda.so>  use CUDA for voxel-PAQ encode/decode/search\n\
          \x20 --gpus <n>                devices to use for --gpu-lib (default 1)\n\
-         \x20 --vpaq-search <n>         configs per chunk (default 64, 0 off)\n\
+         \x20 --vpaq-search <n>         configs per chunk (default 16, 0 off)\n\
          \x20 --vpaq-search-units <n>   limit chunks searched (default 0 = whole world)\n\
          \x20 --vpaq-params <k=v,...>   set table_bits,ctx_mask,table_shift,weight_shift,weight_init"
     );
@@ -142,7 +142,7 @@ fn parse_vpaq_params(
         let n: i64 = val.parse().map_err(|_| format!("bad value for {k}"))?;
         match k {
             "table_bits" => p.table_bits = n as u8,
-            "ctx_mask" => p.ctx_mask = n as u8,
+            "ctx_mask" => p.ctx_mask = n as u16,
             "table_shift" => p.table_shift = n as u8,
             "weight_shift" => p.weight_shift = n as u8,
             "weight_init" => p.weight_init = n as i32,
@@ -310,7 +310,7 @@ fn main() -> ExitCode {
                 println!("coder             {}", coder_name(opts));
                 if let (EntropyCoder::Vpaq, Some(p)) = (opts.coder, r.vpaq_params) {
                     println!(
-                        "vpaq model        table=2^{} ctx=0b{:06b} table_shift={} weight_shift={} init={}",
+                        "vpaq model        table=2^{} ctx=0x{:04x} table_shift={} weight_shift={} init={}",
                         p.table_bits, p.ctx_mask, p.table_shift, p.weight_shift, p.weight_init
                     );
                 }

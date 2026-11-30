@@ -418,10 +418,11 @@ extern "C" int paq_encode_chunks_cuda(
 // is shared with the Rust model so the GPU can search configurations and the
 // CPU can decode any stream the GPU writes.
 
-#define VPAQ_NIN 7
-// Search models go up to 17 bits. Smaller tables cost ratio on the full world,
-// so the search has to be able to rediscover the baseline table size.
-#define VPAQ_SEARCH_TBITS 17
+#define VPAQ_NIN 16
+// Search models go up to 15 bits. The 17-bit baseline is still encoded
+// separately and wins per chunk if a searched model is worse, so this keeps
+// the search wave memory small without losing the safety net.
+#define VPAQ_SEARCH_TBITS 15
 #define VPAQ_SEARCH_TSIZE (1u << VPAQ_SEARCH_TBITS)
 
 struct VpaqParamsC {
@@ -484,6 +485,10 @@ __device__ inline void vpaq_encode_section(const uint8_t* sec, int palette_len,
                 int left = x > 0 ? sec[i - 1] : 0;
                 int below = y > 0 ? sec[i - 256] : 0;
                 int back = z > 0 ? sec[i - 16] : 0;
+                uint64_t left2 = x > 1 ? sec[i - 2] : 0;
+                uint64_t below2 = y > 1 ? sec[i - 512] : 0;
+                uint64_t back2 = z > 1 ? sec[i - 32] : 0;
+                uint64_t diag = (x > 0 && y > 0) ? sec[i - 257] : 0;
                 uint64_t ctx[VPAQ_NIN - 1] = {
                     bucket,
                     (uint64_t)left,
@@ -491,6 +496,15 @@ __device__ inline void vpaq_encode_section(const uint8_t* sec, int palette_len,
                     (uint64_t)back,
                     (uint64_t)left | ((uint64_t)below << 8) | ((uint64_t)back << 16),
                     (uint64_t)left | ((uint64_t)below << 8) | ((uint64_t)run & 0xff),
+                    (uint64_t)left | ((uint64_t)below << 8),
+                    (uint64_t)below | ((uint64_t)back << 8),
+                    (uint64_t)left | ((uint64_t)run & 0xff) << 8,
+                    (uint64_t)y,
+                    (uint64_t)y | (bucket << 8),
+                    left2,
+                    below2,
+                    back2,
+                    diag,
                 };
                 uint32_t prefix = 1;
                 for (int bitpos = 0; bitpos < 8; bitpos++) {
@@ -595,6 +609,10 @@ __device__ inline void vpaq_decode_section(uint8_t* sec, int palette_len,
                 int left = x > 0 ? sec[i - 1] : 0;
                 int below = y > 0 ? sec[i - 256] : 0;
                 int back = z > 0 ? sec[i - 16] : 0;
+                uint64_t left2 = x > 1 ? sec[i - 2] : 0;
+                uint64_t below2 = y > 1 ? sec[i - 512] : 0;
+                uint64_t back2 = z > 1 ? sec[i - 32] : 0;
+                uint64_t diag = (x > 0 && y > 0) ? sec[i - 257] : 0;
                 uint64_t ctx[VPAQ_NIN - 1] = {
                     bucket,
                     (uint64_t)left,
@@ -602,6 +620,15 @@ __device__ inline void vpaq_decode_section(uint8_t* sec, int palette_len,
                     (uint64_t)back,
                     (uint64_t)left | ((uint64_t)below << 8) | ((uint64_t)back << 16),
                     (uint64_t)left | ((uint64_t)below << 8) | ((uint64_t)run & 0xff),
+                    (uint64_t)left | ((uint64_t)below << 8),
+                    (uint64_t)below | ((uint64_t)back << 8),
+                    (uint64_t)left | ((uint64_t)run & 0xff) << 8,
+                    (uint64_t)y,
+                    (uint64_t)y | (bucket << 8),
+                    left2,
+                    below2,
+                    back2,
+                    diag,
                 };
                 uint32_t prefix = 1;
                 int sym = 0;

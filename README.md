@@ -9,7 +9,7 @@ with contexts taken from the actual 3-D neighbours (left, below, back), so
 stone next to stone is predicted as stone instead of being rediscovered from a
 byte history. The default scope is one model per Minecraft chunk; the remaining
 NBT skeleton is xz -9e. With the GPU per-chunk config search on `New World`
-that is **14.37 MB** against 32.49 MB of Minecraft zlib payloads and 52.59 MB
+that is **14.11 MB** against 32.49 MB of Minecraft zlib payloads and 52.59 MB
 of `.mca` files.
 
 Other modes remain available:
@@ -80,7 +80,7 @@ Options:
 | `--skeleton` | `xz` (default), `zlib`, `paq` | coder for the NBT stream |
 | `--gpu-lib` | path to `libpaq_cuda.so` | CUDA voxel-PAQ encode/decode and config search; needs `--features cuda` |
 | `--gpus` | `1` (default), `2`, ... | devices used by `--gpu-lib` |
-| `--vpaq-search` | `0` disables; default 2x GPU cores | configurations tested per sampled chunk |
+| `--vpaq-search` | `0` disables; default 16 | configurations tested per chunk |
 | `--vpaq-search-units` | `0` (whole world) | optional chunk limit for the search |
 
 `pack` also accepts a single `.mca`; it just produces a one-region archive.
@@ -98,8 +98,8 @@ Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
 | zstd -19 on tar of `.mca` files | 35.26 MB | 1.49x | 0.92x |
 | Linear V1, zstd 6 (default) | 28.03 MB | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | 2.34x | 1.45x |
-| **default: voxel-aware PAQ, GPU config search + xz** | **14.37 MB** | **3.66x** | **2.26x** |
-| voxel-aware PAQ, fixed model + xz | 14.52 MB | 3.62x | 2.24x |
+| **default: voxel-aware PAQ, GPU config search + xz** | **14.11 MB** | **3.73x** | **2.30x** |
+| voxel-aware PAQ, fixed model + xz | 14.15 MB | 3.72x | 2.30x |
 | voxel-aware PAQ (region) + xz | 15.06 MB | 3.49x | 2.16x |
 | idxy index unpacking + xz | 17.50 MB | 3.01x | 1.86x |
 | idx index unpacking + xz | 17.74 MB | 2.96x | 1.83x |
@@ -159,31 +159,35 @@ section's local palette indices directly and gives the mixer real 3-D contexts:
 * order-0 (palette size + bit prefix),
 * left voxel, below voxel, back voxel,
 * left + below + back combined,
-* current run length in the row.
+* current run length in the row,
+* left + below, below + back, left + run,
+* section height `y`, and `y` combined with the palette size,
+* two voxels back in x, y and z,
+* the below-left diagonal.
 
-A binary range coder codes each index; the mixer adapts per bit position. The
-default is one model per Minecraft chunk. Sections with palettes above 256
-entries stay raw.
+That is fifteen contexts plus a bias input. A binary range coder codes each
+index; the mixer adapts per bit position. The default is one model per
+Minecraft chunk. Sections with palettes above 256 entries stay raw.
 
-Measured: **14.52 MB** with a fixed per-chunk model, full-world verification
-0 mismatches. The per-region variant is 15.06 MB. The same model is ported to
-CUDA (`src/gpu.rs` + `gpu/paq_cuda.cu`) for both encode and decode.
+Measured: **14.15 MB** with a fixed per-chunk model, full-world verification
+0 mismatches. The same model is ported to CUDA (`src/gpu.rs` +
+`gpu/paq_cuda.cu`) for both encode and decode.
 
 The CUDA configuration search is per unit: every searched chunk is tested with
 N configurations, and the winning configuration is stored for that chunk. The
 parallel job is a (configuration, chunk) pair, so one config on ten chunks and
 ten configs on one chunk are both ten jobs. The grid is sized to the device and
 grid-strides over every pair, which keeps the GPU loaded until the last wave.
-The search spans the whole world: every chunk is tested with 64 configs by
+The search spans the whole world: every chunk is tested with 16 configs by
 default. The world defines the job space; the GPU decides how many jobs run at
 once. The model family runs out of useful diversity well before 17k configs;
-64 already produces only a handful of distinct winners. Search tables go up to 2^17 so the search can rediscover the
-baseline table size, and the encoder keeps the baseline stream whenever the
-tuned stream is not smaller, so the search cannot regress.
+16 already produces only a handful of distinct winners. Search models use up
+to 2^15 tables; the fixed baseline keeps up to 2^17 and wins per chunk whenever
+the tuned stream is not smaller, so the search cannot regress.
 
-Measured with the search over the whole world: **14.37 MB**, 0 mismatches.
-Full-world encode was 396.9 s (search, tuned and baseline encodes, xz); GPU
-decode was 14.3 s.
+Measured with the search over the whole world: **14.11 MB**, 0 mismatches.
+Full-world encode was 367.0 s (search, tuned and baseline encodes, xz); GPU
+decode was 31.9 s.
 `--vpaq-search-units` selects how many chunks are searched; `--vpaq-search`
 selects how many configurations each of those chunks sees. Reducing either
 reduces total (config, chunk) jobs.
