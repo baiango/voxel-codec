@@ -91,8 +91,12 @@ pub struct Options {
     /// How the non-voxel NBT skeleton is compressed. PAQ usually wins here and
     /// is slow; zlib is the fast choice.
     pub skeleton: SkeletonCoder,
+    /// Replace section `data` arrays with greedy boxes. Off by default: on the
+    /// real overworld, xz over the complete NBT is smaller than any box
+    /// configuration measured (19.44 MB vs 27.06 MB at the best threshold).
+    pub transform: bool,
     /// Encode the per-chunk PAQ streams with the CUDA library named by
-    /// `VOXC_PAQ_LIB`. Requires the `cuda` feature and `--paq-scope chunk`.
+    /// `VOXC_PAQ_LIB`. Requires the `cuda` feature, boxes, and chunk scope.
     pub gpu: bool,
 }
 
@@ -102,6 +106,7 @@ impl Default for Options {
             coder: EntropyCoder::Huffman,
             paq_scope: PaqScope::Chunk,
             skeleton: SkeletonCoder::Xz,
+            transform: false,
             gpu: false,
         }
     }
@@ -339,7 +344,6 @@ fn plan_section(section: &mut Tag, interner: &mut Interner) -> Option<SectionPla
     if back != blocks {
         return None;
     }
-
     Some(SectionPlan { data_idx, boxes })
 }
 
@@ -530,10 +534,14 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 skel_len: 0,
             };
 
-            let parsed = nbt::parse(&chunk.nbt).ok().filter(|doc| {
-                // Prove the tree is byte-exact before trusting it.
-                nbt::write(doc) == chunk.nbt
-            });
+            let parsed = if opts.transform {
+                nbt::parse(&chunk.nbt).ok().filter(|doc| {
+                    // Prove the tree is byte-exact before trusting it.
+                    nbt::write(doc) == chunk.nbt
+                })
+            } else {
+                None
+            };
 
             if let Some(mut doc) = parsed {
                 let mut plans: Vec<Option<SectionPlan>> = Vec::new();
@@ -629,10 +637,13 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     // Second pass: entropy-code the stored field bytes.
     let mut streams: Vec<Vec<u8>> = Vec::new();
     if opts.gpu {
-        if opts.coder != EntropyCoder::Paq || opts.paq_scope != PaqScope::Chunk {
+        if !opts.transform
+            || opts.coder != EntropyCoder::Paq
+            || opts.paq_scope != PaqScope::Chunk
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "GPU encoding requires --coder paq --paq-scope chunk",
+                "GPU encoding requires --transform boxes --coder paq --paq-scope chunk",
             ));
         }
         #[cfg(not(feature = "cuda"))]

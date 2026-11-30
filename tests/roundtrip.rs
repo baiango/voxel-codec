@@ -112,6 +112,7 @@ fn whole_archive_round_trips_a_synthetic_region() {
             coder,
             paq_scope: scope,
             skeleton: SkeletonCoder::Xz,
+            transform: true,
             gpu: false,
         };
         codec::pack(&mca, &archive, opts).unwrap();
@@ -121,4 +122,19 @@ fn whole_archive_round_trips_a_synthetic_region() {
         assert_eq!(back.chunks.len(), 1);
         assert_eq!(back.chunks[0].nbt, nbt);
     }
+
+    // Default path: no box transform, complete NBT in the skeleton.
+    let archive = dir.join("world-none.voxc");
+    let out = tmp("out-none");
+    let opts = Options {
+        coder: EntropyCoder::Huffman,
+        paq_scope: PaqScope::Chunk,
+        skeleton: SkeletonCoder::Xz,
+        transform: false,
+        gpu: false,
+    };
+    codec::pack(&mca, &archive, opts).unwrap();
+    codec::unpack(&archive, &out).unwrap();
+    let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+    assert_eq!(back.chunks[0].nbt, nbt);
 }
