@@ -21,13 +21,29 @@ Every encoded stream is byte-identical to the CPU:
 
 ## Speed (Metal vs 10 CPU threads)
 
-| table bits | batch | encode ns/voxel | Metal/CPU | decode ns/voxel | Metal/CPU |
-|---:|---:|---:|---:|---:|---:|
-| 17 | 448 | 755.8 | 4.17x | 734.6 | 4.06x |
-| 16 | 448 | 685.2 | 4.12x | 667.1 | 3.85x |
-| 14 | 448 | 655.5 | 4.06x | 629.7 | 3.51x |
-| 17 | 256 | 769.1 | 4.23x | 744.2 | 4.11x |
-| 17 | 32 | 4253.8 | 19.93x | 4285.2 | 17.54x |
+Table size sweep, 448-chunk batch, same-run CPU baseline:
+
+| table bits | model/chunk | stream B | encode ns/voxel CPU / Metal | enc ratio | decode ns/voxel CPU / Metal | dec ratio |
+|---:|---:|---:|---:|---:|---:|---:|
+| 12 | 1.2 MB | 857,768 | 192.1 / 595.3 | 3.10x | 190.1 / 578.2 | 3.04x |
+| 13 | 2.4 MB | 857,296 | 196.9 / 617.6 | 3.14x | 192.6 / 606.2 | 3.15x |
+| 14 | 4.7 MB | 857,592 | 184.4 / 648.8 | 3.52x | 182.7 / 632.5 | 3.46x |
+| 15 | 9.4 MB | 857,505 | 186.0 / 672.2 | 3.62x | 187.3 / 655.9 | 3.50x |
+| 16 | 18.9 MB | 857,448 | 187.5 / 675.1 | 3.60x | 191.7 / 663.8 | 3.46x |
+| 17 | 37.7 MB | 857,987 | 202.7 / 741.0 | 3.66x | 197.8 / 722.3 | 3.65x |
+
+Batch sweep at 2^17:
+
+| batch | encode ratio | decode ratio |
+|---:|---:|---:|
+| 32 | 19.93x | 17.54x |
+| 256 | 4.23x | 4.11x |
+| 384 | 4.68x | 4.45x |
+| 448 | 4.17x | 4.06x |
+
+Smaller tables shrink the Metal gap (3.0x at 2^12 vs 3.7x at 2^17) because the
+model no longer exceeds cache, but Metal never reaches CPU speed. Ratio spread
+between runs is about ±15%, so the ordering matters more than the exact value.
 
 Metal is slower than the CPU at every batch size tested. Small batches are much
 worse because only that many chunk models can run at once; the M4 GPU has 10
