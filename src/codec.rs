@@ -41,6 +41,7 @@ use xz2::stream::{Check, Stream};
 use xz2::write::XzEncoder;
 
 use crate::greedy::{self, Box3, VOL};
+use crate::hres;
 use crate::huff;
 use crate::lres;
 use crate::nbt::{self, Tag};
@@ -49,7 +50,7 @@ use crate::region::{self, Header, OutChunk};
 use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS, FLAG_BLOCK_CLASS};
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 20;
+const VERSION: u8 = 21;
 const VPAQ: &str = "__data_vpaq";
 
 /// 7-Zip's PPMd ultra preset uses order 32. Its `CEncProps::Normalize`
@@ -268,7 +269,11 @@ pub struct Stats {
     pub light_sky_mismatch_values: usize,
     /// Raw size of the coded light residual records.
     pub light_residual_raw_bytes: usize,
-    /// Coded size of the light residual stream.
+    /// Raw size of the light manifest (chunk masks and array positions).
+    pub light_manifest_raw_bytes: usize,
+    /// Coded size of the light manifest.
+    pub light_manifest_bytes: usize,
+    /// Coded size of all light data: manifest plus both nibble streams.
     pub light_residual_bytes: usize,
     /// Box count, used by the explicit `dump` experiment.
     pub boxes: usize,
@@ -2062,126 +2067,16 @@ fn unzigzag(v: u32) -> i32 {
     ((v >> 1) as i32) ^ -((v & 1) as i32)
 }
 
-/// Serialise the difference between stored and recomputed 9-bit heightmap
-/// columns. Zero residuals cost one mode byte at the caller; nonzero arrays
-/// choose the smallest of a sparse exception list, an RLE of equal deltas, and
-/// a dense delta list. The whole residual stream is PAQ-coded afterwards, so
-/// repeated column positions and deltas across chunks share statistics.
-fn encode_residual(stored: &[u16; 256], computed: &[i32; 256]) -> Vec<u8> {
-    let mut diff = [0i32; 256];
-    let mut nonzero = 0usize;
-    for col in 0..256 {
-        diff[col] = stored[col] as i32 - computed[col];
-        nonzero += (diff[col] != 0) as usize;
-    }
-    if nonzero == 0 {
-        return Vec::new();
-    }
-
-    let mut sparse = Vec::new();
-    sparse.push(RESIDUAL_SPARSE);
-    put_var_u32(&mut sparse, nonzero as u32);
-    for (col, &d) in diff.iter().enumerate() {
-        if d != 0 {
-            sparse.push(col as u8);
-            put_var_u32(&mut sparse, zigzag(d));
-        }
-    }
-
-    let mut rle = Vec::new();
-    rle.push(RESIDUAL_RLE);
-    let mut runs = Vec::new();
-    let mut col = 0usize;
-    while col < 256 {
-        let d = diff[col];
-        let start = col;
-        col += 1;
-        while col < 256 && diff[col] == d {
-            col += 1;
-        }
-        runs.push((col - start, d));
-    }
-    put_var_u32(&mut rle, runs.len() as u32);
-    for (len, d) in runs {
-        put_var_u32(&mut rle, len as u32);
-        put_var_u32(&mut rle, zigzag(d));
-    }
-
-    let mut dense = Vec::with_capacity(1 + 256);
-    dense.push(RESIDUAL_DENSE);
-    for &d in &diff {
-        put_var_u32(&mut dense, zigzag(d));
-    }
-
-    if rle.len() < sparse.len() && rle.len() <= dense.len() {
-        rle
-    } else if dense.len() < sparse.len() {
-        dense
-    } else {
-        sparse
-    }
-}
-
-fn apply_residual(values: &mut [i32; 256], record: &mut Rd<'_>) -> Result<usize, String> {
-    let mode = record.u8().map_err(|e| e.to_string())?;
-    let mut changed = 0usize;
-    match mode {
-        RESIDUAL_SPARSE => {
-            let n = get_var_u32(record).map_err(|e| e.to_string())? as usize;
-            if n > 256 {
-                return Err("bad sparse heightmap residual".into());
-            }
-            for _ in 0..n {
-                let col = record.u8().map_err(|e| e.to_string())? as usize;
-                let d = unzigzag(get_var_u32(record).map_err(|e| e.to_string())?);
-                values[col] = values[col]
-                    .checked_add(d)
-                    .ok_or("heightmap residual overflow")?;
-                changed += 1;
-            }
-        }
-        RESIDUAL_RLE => {
-            let runs = get_var_u32(record).map_err(|e| e.to_string())? as usize;
-            let mut col = 0usize;
-            for _ in 0..runs {
-                let len = get_var_u32(record).map_err(|e| e.to_string())? as usize;
-                let d = unzigzag(get_var_u32(record).map_err(|e| e.to_string())?);
-                let end = col.checked_add(len).ok_or("bad heightmap RLE")?;
-                if end > 256 {
-                    return Err("bad heightmap RLE".into());
-                }
-                for value in &mut values[col..end] {
-                    *value = value.checked_add(d).ok_or("heightmap residual overflow")?;
-                }
-                changed += (d != 0) as usize * len;
-                col = end;
-            }
-            if col != 256 {
-                return Err("heightmap RLE does not cover 256 columns".into());
-            }
-        }
-        RESIDUAL_DENSE => {
-            for value in values.iter_mut() {
-                let d = unzigzag(get_var_u32(record).map_err(|e| e.to_string())?);
-                *value = value.checked_add(d).ok_or("heightmap residual overflow")?;
-                changed += (d != 0) as usize;
-            }
-        }
-        _ => return Err("bad heightmap residual mode".into()),
-    }
-    Ok(changed)
-}
-
 /// Replace every standard 9-bit heightmap with a recomputation plus a residual
-/// record. Returns `(type bitmask, raw skeleton bytes removed, residual record,
-/// mismatching columns)`. Nonstandard keys stay untouched, and explicit
-/// insertion positions preserve key order when the compound is not in canonical
-/// form. `values` must have been computed before section data was replaced by
-/// voxel sentinels.
+/// record. Returns `(type bitmask, raw skeleton bytes removed, record, old
+/// payload size, mismatching columns)`. Nonstandard keys stay untouched, and
+/// explicit insertion positions preserve key order when the compound is not in
+/// canonical form. `values` must have been computed before section data was
+/// replaced by voxel sentinels.
 fn omit_heightmaps(
     doc: &mut nbt::Document,
     values: &[[i32; 256]; HEIGHTMAP_COUNT],
-) -> Option<(u8, usize, Vec<u8>, usize)> {
+) -> Option<(u8, usize, hres::ChunkRecord, usize, usize)> {
     let Some(Tag::Compound(items)) = doc.root.get_mut("Heightmaps") else {
         return None;
     };
@@ -2223,129 +2118,104 @@ fn omit_heightmaps(
         return None;
     }
 
-    let mut record = Vec::new();
-    if canonical {
-        record.push(0);
-    } else {
-        record.push(1);
-        for ty in 0..HEIGHTMAP_COUNT {
-            if mask & (1 << ty) != 0 {
-                record.push(positions[ty]);
-            }
-        }
-    }
-
-    let mut nonzero_mask = 0u8;
-    let mut payloads = Vec::with_capacity(HEIGHTMAP_COUNT);
+    let mut record = hres::ChunkRecord {
+        canonical,
+        positions,
+        stored,
+        mode: [0; HEIGHTMAP_COUNT],
+    };
+    // Size of the old per-chunk byte record, kept for the statistics report.
+    let mut raw_len =
+        1 + if canonical {
+            0
+        } else {
+            mask.count_ones() as usize
+        } + 1;
     let mut mismatches = 0usize;
     for ty in 0..HEIGHTMAP_COUNT {
         if mask & (1 << ty) == 0 {
             continue;
         }
         let arr = stored[ty].expect("removed heightmap has stored values");
-        let payload = encode_residual(&arr, &values[ty]);
-        if !payload.is_empty() {
-            nonzero_mask |= 1 << ty;
+        let (mode, payload) = hres::analyze(&arr, &values[ty]);
+        record.mode[ty] = mode;
+        if mode != 0 {
+            raw_len += payload;
             for (col, &v) in arr.iter().enumerate() {
                 mismatches += (v as i32 != values[ty][col]) as usize;
             }
-            payloads.push((ty, payload));
         }
     }
-    record.push(nonzero_mask);
-    for (_, payload) in payloads {
-        record.extend_from_slice(&payload);
-    }
-    Some((mask, saved, record, mismatches))
+    Some((mask, saved, record, raw_len, mismatches))
 }
 
-/// Reinsert omitted heightmaps with their recomputed values and coded residual.
+/// Reinsert omitted heightmaps from their decoded stored arrays. `None` for a
+/// type means the stored array is exactly the recomputed one.
 fn restore_heightmaps(
     doc: &mut nbt::Document,
     mask: u8,
-    model: &HeightmapModel,
-    record: &[u8],
+    record: &hres::ChunkRecord,
+    computed: &[[i32; 256]; HEIGHTMAP_COUNT],
 ) -> Result<(), String> {
     if mask == 0 {
         return Ok(());
     }
-    let mut values = compute_heightmap_values(doc, model).ok_or("cannot recompute heightmaps")?;
-    let mut r = Rd::new(record);
-    let order = r.u8().map_err(|e| e.to_string())?;
-    let mut positions = [0u8; HEIGHTMAP_COUNT];
-    match order {
-        0 => {}
-        1 => {
-            for ty in 0..HEIGHTMAP_COUNT {
-                if mask & (1 << ty) != 0 {
-                    positions[ty] = r.u8().map_err(|e| e.to_string())?;
-                }
-            }
-        }
-        _ => return Err("bad heightmap order mode".into()),
-    }
-    let nonzero = r.u8().map_err(|e| e.to_string())?;
-    if nonzero & !mask != 0 {
-        return Err("heightmap residual for a kept field".into());
-    }
+    let mut values = [[0i32; 256]; HEIGHTMAP_COUNT];
     for ty in 0..HEIGHTMAP_COUNT {
-        if nonzero & (1 << ty) != 0 {
-            apply_residual(&mut values[ty], &mut r)?;
+        if mask & (1 << ty) == 0 {
+            continue;
         }
-    }
-    if r.p != record.len() {
-        return Err("trailing heightmap residual bytes".into());
+        values[ty] = match &record.stored[ty] {
+            Some(arr) => std::array::from_fn(|col| arr[col] as i32),
+            None => computed[ty],
+        };
     }
 
     let Some(Tag::Compound(items)) = doc.root.get_mut("Heightmaps") else {
         return Err("heightmaps were omitted but Heightmaps is missing".into());
     };
     let mut rebuilt = Vec::with_capacity(items.len() + mask.count_ones() as usize);
-    match order {
-        0 => {
-            let mut remaining = std::mem::take(items);
-            for ty in 0..HEIGHTMAP_COUNT {
-                if mask & (1 << ty) == 0 {
-                    continue;
-                }
+    if record.canonical {
+        let mut remaining = std::mem::take(items);
+        for ty in 0..HEIGHTMAP_COUNT {
+            if mask & (1 << ty) == 0 {
+                continue;
+            }
+            let raw =
+                pack_heightmap_9(&values[ty]).ok_or("recomputed heightmap is out of range")?;
+            let pos = remaining
+                .iter()
+                .position(|(key, _)| heightmap_rank(key).is_some_and(|rank| rank > ty))
+                .unwrap_or(remaining.len());
+            remaining.insert(pos, (HEIGHTMAP_ORDER[ty].to_string(), Tag::LongArray(raw)));
+        }
+        rebuilt = remaining;
+    } else {
+        let mut removed: Vec<(usize, usize)> = (0..HEIGHTMAP_COUNT)
+            .filter(|&ty| mask & (1 << ty) != 0)
+            .map(|ty| (record.positions[ty] as usize, ty))
+            .collect();
+        removed.sort_by_key(|(pos, _)| *pos);
+        let original_len = removed.len() + items.len();
+        let mut remaining = std::mem::take(items).into_iter();
+        let mut next_removed = 0usize;
+        for pos in 0..original_len {
+            if next_removed < removed.len() && removed[next_removed].0 == pos {
+                let ty = removed[next_removed].1;
                 let raw =
                     pack_heightmap_9(&values[ty]).ok_or("recomputed heightmap is out of range")?;
-                let pos = remaining
-                    .iter()
-                    .position(|(key, _)| heightmap_rank(key).is_some_and(|rank| rank > ty))
-                    .unwrap_or(remaining.len());
-                remaining.insert(pos, (HEIGHTMAP_ORDER[ty].to_string(), Tag::LongArray(raw)));
-            }
-            rebuilt = remaining;
-        }
-        1 => {
-            let mut removed: Vec<(usize, usize)> = (0..HEIGHTMAP_COUNT)
-                .filter(|&ty| mask & (1 << ty) != 0)
-                .map(|ty| (positions[ty] as usize, ty))
-                .collect();
-            removed.sort_by_key(|(pos, _)| *pos);
-            let original_len = removed.len() + items.len();
-            let mut remaining = std::mem::take(items).into_iter();
-            let mut next_removed = 0usize;
-            for pos in 0..original_len {
-                if next_removed < removed.len() && removed[next_removed].0 == pos {
-                    let ty = removed[next_removed].1;
-                    let raw = pack_heightmap_9(&values[ty])
-                        .ok_or("recomputed heightmap is out of range")?;
-                    rebuilt.push((HEIGHTMAP_ORDER[ty].to_string(), Tag::LongArray(raw)));
-                    next_removed += 1;
-                } else {
-                    let Some(item) = remaining.next() else {
-                        return Err("heightmap insertion position is out of range".into());
-                    };
-                    rebuilt.push(item);
-                }
-            }
-            if next_removed != removed.len() || remaining.next().is_some() {
-                return Err("heightmap insertion positions do not match".into());
+                rebuilt.push((HEIGHTMAP_ORDER[ty].to_string(), Tag::LongArray(raw)));
+                next_removed += 1;
+            } else {
+                let Some(item) = remaining.next() else {
+                    return Err("heightmap insertion position is out of range".into());
+                };
+                rebuilt.push(item);
             }
         }
-        _ => return Err("bad heightmap order mode".into()),
+        if next_removed != removed.len() || remaining.next().is_some() {
+            return Err("heightmap insertion positions do not match".into());
+        }
     }
     *items = rebuilt;
     Ok(())
@@ -2760,9 +2630,14 @@ fn train_heightmap_chunk(
 struct HeightmapOut {
     present: bool,
     saved: usize,
-    /// Per-chunk order metadata and residual records, empty when no standard
-    /// heightmap was removed. The global stream prepends each record's length.
-    residual: Vec<u8>,
+    /// Per-chunk order metadata and stored arrays, empty when no standard
+    /// heightmap was removed.
+    record: Option<hres::ChunkRecord>,
+    /// Recomputed heights that the residual is relative to. The dedicated
+    /// model uses them as context on both sides.
+    computed: Option<Box<[[i32; 256]; hres::TYPES]>>,
+    /// Size of the old sparse/RLE/dense payloads, for the statistics report.
+    raw_len: usize,
     mismatches: usize,
 }
 
@@ -2777,24 +2652,132 @@ struct LightChunkModel {
     context: LightData,
 }
 
-/// The metadata half of a v17 light record: type mask and every removed
-/// array's `(section index, field position)`, without payloads. It is small and
-/// generic-PAQ coded once for the archive; the residual nibbles use `lres`.
-fn push_light_meta(blob: &mut Vec<u8>, mask: u8, arrays: &[Vec<LightArrayOut>; LIGHT_TYPES]) {
-    let mut rec = Vec::new();
-    rec.push(mask);
-    for ty in 0..LIGHT_TYPES {
-        if mask & (1 << ty) == 0 {
-            continue;
-        }
-        put_var_u32(&mut rec, arrays[ty].len() as u32);
-        for array in &arrays[ty] {
-            put_var_u32(&mut rec, array.si as u32);
-            put_var_u32(&mut rec, array.pos as u32);
+/// Encode one type's arrays: the count, a contiguous flag, and either one base
+/// section + position or the explicit pairs. The order of the arrays is only
+/// preserved in the explicit form; the contiguous form is a base+i sequence.
+fn push_light_layout(blob: &mut Vec<u8>, list: &[LightArrayOut]) {
+    let contiguous = !list.is_empty()
+        && list
+            .iter()
+            .enumerate()
+            .all(|(k, a)| a.pos == list[0].pos && a.si == list[0].si + k);
+    put_var_u32(blob, (list.len() as u32) << 1 | contiguous as u32);
+    if contiguous {
+        put_var_u32(blob, list[0].si as u32);
+        put_var_u32(blob, list[0].pos as u32);
+    } else {
+        for a in list {
+            put_var_u32(blob, a.si as u32);
+            put_var_u32(blob, a.pos as u32);
         }
     }
-    put_var_u32(blob, rec.len() as u32);
-    blob.extend_from_slice(&rec);
+}
+
+/// The metadata half of a v17 light record: type mask and every removed
+/// array's `(section index, field position)`, without payloads. It is a compact
+/// deterministic varint format, then zlib/xz-compressed by the container:
+/// per chunk the mask, the sky arrays (contiguous sections share one base) and
+/// the block arrays. Block light is usually a subset of the sky sections at one
+/// field position, so it becomes a 32-bit section bitmap plus position
+/// exceptions; anything else falls back to explicit pairs.
+fn push_light_meta(blob: &mut Vec<u8>, mask: u8, arrays: &[Vec<LightArrayOut>; LIGHT_TYPES]) {
+    blob.push(mask);
+    if mask & 0b10 != 0 {
+        push_light_layout(blob, &arrays[1]);
+    }
+    if mask & 0b01 == 0 {
+        return;
+    }
+    let block = &arrays[0];
+    let sky = if mask & 0b10 != 0 {
+        &arrays[1][..]
+    } else {
+        &[][..]
+    };
+    let mut indices = Vec::with_capacity(block.len());
+    let mut subset = !sky.is_empty() && block.len() <= 32;
+    if subset {
+        let mut next = 0usize;
+        for a in block {
+            while next < sky.len() && sky[next].si != a.si {
+                next += 1;
+            }
+            if next == sky.len() {
+                subset = false;
+                break;
+            }
+            indices.push(next);
+            next += 1;
+        }
+    }
+    if subset {
+        blob.push(0);
+        let pos0 = block[0].pos;
+        put_var_u32(blob, pos0 as u32);
+        let mut bits = 0u32;
+        for &idx in &indices {
+            bits |= 1 << idx;
+        }
+        blob.extend_from_slice(&bits.to_le_bytes());
+        let exceptions: Vec<&LightArrayOut> = block.iter().filter(|a| a.pos != pos0).collect();
+        put_var_u32(blob, exceptions.len() as u32);
+        for a in exceptions {
+            put_var_u32(blob, a.si as u32);
+            put_var_u32(blob, a.pos as u32);
+        }
+    } else {
+        blob.push(1);
+        put_var_u32(blob, block.len() as u32);
+        for a in block {
+            put_var_u32(blob, a.si as u32);
+            put_var_u32(blob, a.pos as u32);
+        }
+    }
+}
+
+const MANIFEST_RAW: u8 = 0;
+const MANIFEST_ZLIB: u8 = 1;
+const MANIFEST_XZ: u8 = 2;
+
+/// Pick the smallest of raw, zlib -9 and xz -9e for the light manifest. The
+/// choice is stored so decode is deterministic; all three are exact.
+fn compress_manifest(raw: &[u8]) -> io::Result<(u8, Vec<u8>)> {
+    if raw.is_empty() {
+        return Ok((MANIFEST_RAW, Vec::new()));
+    }
+    let mut best = (MANIFEST_RAW, raw.to_vec());
+    let mut z = ZlibEncoder::new(Vec::new(), Compression::new(9));
+    z.write_all(raw)?;
+    let z = z.finish()?;
+    if z.len() < best.1.len() {
+        best = (MANIFEST_ZLIB, z);
+    }
+    let stream = Stream::new_easy_encoder(9 | (1 << 31), Check::Crc64).map_err(io::Error::other)?;
+    let mut xz = XzEncoder::new_stream(Vec::new(), stream);
+    xz.write_all(raw)?;
+    let xz = xz.finish()?;
+    if xz.len() < best.1.len() {
+        best = (MANIFEST_XZ, xz);
+    }
+    Ok(best)
+}
+
+fn decompress_manifest(coder: u8, raw_len: usize, coded: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(raw_len);
+    match coder {
+        MANIFEST_RAW => out.extend_from_slice(coded),
+        MANIFEST_ZLIB => {
+            ZlibDecoder::new(coded).read_to_end(&mut out)?;
+        }
+        MANIFEST_XZ => {
+            XzDecoder::new(coded).read_to_end(&mut out)?;
+        }
+        _ => return Err(bad()),
+    }
+    if out.len() != raw_len {
+        return Err(bad());
+    }
+    Ok(out)
 }
 
 #[derive(Default)]
@@ -2890,10 +2873,14 @@ where
             ..HeightmapOut::default()
         };
         if let Some(values) = recomputed {
-            if let Some((mask, saved, residual, mismatches)) = omit_heightmaps(&mut doc, &values) {
+            if let Some((mask, saved, record, raw_len, mismatches)) =
+                omit_heightmaps(&mut doc, &values)
+            {
                 rec.heightmap_mask = mask;
                 heightmap.saved = saved;
-                heightmap.residual = residual;
+                heightmap.record = Some(record);
+                heightmap.computed = Some(Box::new(values));
+                heightmap.raw_len = raw_len;
                 heightmap.mismatches = mismatches;
             }
         }
@@ -3477,7 +3464,8 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let mut vpaq_classes: Vec<u8> = Vec::new();
     let mut vpaq_below: Vec<u8> = Vec::new();
     let mut vpaq_chunk_sections: Vec<u32> = vec![0];
-    let mut heightmap_residual_blob: Vec<u8> = Vec::new();
+    let mut heightmap_chunks: Vec<(u8, hres::ChunkRecord, Box<[[i32; 256]; hres::TYPES]>)> =
+        Vec::new();
     let mut light_residual_blob: Vec<u8> = Vec::new();
     let mut light_meta_blob: Vec<u8> = Vec::new();
     let mut light_chunks: Vec<LightChunkModel> = Vec::new();
@@ -3497,11 +3485,18 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                     stats.heightmap_omitted_chunks += 1;
                     stats.heightmap_saved_bytes += out.heightmap.saved;
                     stats.heightmap_mismatch_values += out.heightmap.mismatches;
-                    put_var_u32(
-                        &mut heightmap_residual_blob,
-                        out.heightmap.residual.len() as u32,
-                    );
-                    heightmap_residual_blob.extend_from_slice(&out.heightmap.residual);
+                    stats.heightmap_residual_raw_bytes += out.heightmap.raw_len;
+                    let record = out
+                        .heightmap
+                        .record
+                        .take()
+                        .expect("omitted heightmap has a record");
+                    let computed = out
+                        .heightmap
+                        .computed
+                        .take()
+                        .expect("omitted heightmap has recomputed values");
+                    heightmap_chunks.push((out.rec.heightmap_mask, record, computed));
                 } else {
                     stats.heightmap_kept_chunks += 1;
                 }
@@ -3816,11 +3811,10 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         } else {
             let mem = palette_ppmd_mem(palette_blob.len());
             let ppmd = encode_palette_ppmd(&palette_blob, PALETTE_PPMD_ORDER, mem);
-            let block = crate::palette::encode(&palette_blob)
-                .and_then(|token| {
-                    let coded = encode_palette_ppmd(&token, PALETTE_PPMD_ORDER, mem).ok()?;
-                    Some((coded, token.len()))
-                });
+            let block = crate::palette::encode(&palette_blob).and_then(|token| {
+                let coded = encode_palette_ppmd(&token, PALETTE_PPMD_ORDER, mem).ok()?;
+                Some((coded, token.len()))
+            });
             let xz = encode_palette_xz(&palette_blob)?;
 
             let mut best = (PaletteCoder::Xz, xz, 0u32, 0u32, 0usize);
@@ -3867,23 +3861,29 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     };
     stats.heightmap_map_bytes = 4 + heightmap_table.len();
 
-    // Residual records are mostly zero or tiny, but a few chunks can have a
-    // completely different stored array. One PAQ stream shares the repeated
-    // column positions and deltas across the whole archive.
-    stats.heightmap_residual_raw_bytes = heightmap_residual_blob.len();
-    let heightmap_residual_z = if heightmap_residual_blob.is_empty() {
+    // Chunks with no residual collapse into one zero run, so an exact region
+    // costs a few bits. Mismatching chunks are coded column by column with the
+    // heightmap-aware model in `hres`.
+    let heightmap_residual_z = if heightmap_chunks.is_empty() {
         Vec::new()
     } else {
-        crate::paq::encode_stream(&heightmap_residual_blob)
+        let mut enc = hres::HeightmapEncoder::new();
+        for (mask, record, computed) in &heightmap_chunks {
+            enc.encode_chunk(&hres::ChunkInput {
+                mask: *mask,
+                computed: computed.as_ref(),
+                record,
+            })
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        }
+        enc.finish()
     };
     stats.heightmap_residual_bytes = heightmap_residual_z.len();
 
     stats.light_residual_raw_bytes = light_residual_blob.len();
-    let light_meta_z = if light_meta_blob.is_empty() {
-        Vec::new()
-    } else {
-        crate::paq::encode_stream(&light_meta_blob)
-    };
+    stats.light_manifest_raw_bytes = light_meta_blob.len();
+    let (light_manifest_coder, light_manifest_z) = compress_manifest(&light_meta_blob)?;
+    stats.light_manifest_bytes = light_manifest_z.len();
     // Separate block- and sky-light models. Array order is archive order, type
     // by type, matching the metadata stream. GPU pack keeps the exact same
     // model and order, so both paths write byte-identical streams.
@@ -3934,7 +3934,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         }
         (light_block_enc.finish(), light_sky_enc.finish())
     };
-    stats.light_residual_bytes = light_meta_z.len() + light_block_z.len() + light_sky_z.len();
+    stats.light_residual_bytes = light_manifest_z.len() + light_block_z.len() + light_sky_z.len();
 
     let mut w = BufWriter::new(File::create(archive)?);
     w.write_all(MAGIC)?;
@@ -3993,13 +3993,13 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     put_u32(&mut w, heightmap_table.len() as u32)?;
     w.write_all(&heightmap_table)?;
 
-    put_u64(&mut w, heightmap_residual_blob.len() as u64)?;
     put_u64(&mut w, heightmap_residual_z.len() as u64)?;
     w.write_all(&heightmap_residual_z)?;
 
+    w.write_all(&[light_manifest_coder])?;
     put_u64(&mut w, light_meta_blob.len() as u64)?;
-    put_u64(&mut w, light_meta_z.len() as u64)?;
-    w.write_all(&light_meta_z)?;
+    put_u64(&mut w, light_manifest_z.len() as u64)?;
+    w.write_all(&light_manifest_z)?;
 
     put_u64(&mut w, light_block_z.len() as u64)?;
     w.write_all(&light_block_z)?;
@@ -4251,13 +4251,14 @@ struct LightMeta {
     arrays: [Vec<(usize, usize)>; LIGHT_TYPES],
 }
 
-/// A chunk after voxel and heightmap restoration, kept until the dedicated
-/// light-residual stream has been decoded. Light is recomputed once here and
-/// reused when the decoded residual is applied.
+/// A chunk after voxel restoration, kept until the dedicated heightmap and
+/// light residual streams have been decoded. Heightmaps and light are
+/// recomputed once here and reused when the decoded residuals are applied.
 enum PreparedChunk {
     Raw(Vec<u8>),
     Ready {
         doc: nbt::Document,
+        heightmap: Option<Box<[[i32; 256]; hres::TYPES]>>,
         light: Option<LightData>,
     },
 }
@@ -4295,7 +4296,6 @@ fn prepare_chunk(
     palette_record: Option<&[u8]>,
     source: Option<&mut VoxelSource<'_>>,
     model: &HeightmapModel,
-    heightmap_residual: Option<&[u8]>,
 ) -> Result<PreparedChunk, String> {
     if rec.raw {
         return Ok(PreparedChunk::Raw(skel.to_vec()));
@@ -4314,16 +4314,23 @@ fn prepare_chunk(
             }
         }
     }
-    if rec.heightmap_mask != 0 {
-        let residual = heightmap_residual.ok_or("missing heightmap residual")?;
-        restore_heightmaps(&mut doc, rec.heightmap_mask, model, residual)?;
-    }
+    let heightmap = if rec.heightmap_mask != 0 {
+        Some(Box::new(
+            compute_heightmap_values(&doc, model).ok_or("cannot recompute heightmaps")?,
+        ))
+    } else {
+        None
+    };
     let light = if rec.has_light {
         Some(compute_light_data(&doc).ok_or("cannot recompute light")?)
     } else {
         None
     };
-    Ok(PreparedChunk::Ready { doc, light })
+    Ok(PreparedChunk::Ready {
+        doc,
+        heightmap,
+        light,
+    })
 }
 
 fn finish_prepared(
@@ -4333,7 +4340,7 @@ fn finish_prepared(
 ) -> Result<Vec<u8>, String> {
     match prepared {
         PreparedChunk::Raw(bytes) => Ok(bytes),
-        PreparedChunk::Ready { mut doc, light } => {
+        PreparedChunk::Ready { mut doc, light, .. } => {
             if rec.has_light {
                 let record = light_record.ok_or("missing light residual")?;
                 let light = light.ok_or("missing recomputed light")?;
@@ -4523,54 +4530,25 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         masks: heightmap_masks,
     };
 
-    let heightmap_residual_raw_len = r.u64()? as usize;
     let heightmap_residual_z_len = r.u64()? as usize;
     let heightmap_residual_z = r.take(heightmap_residual_z_len)?;
-    let heightmap_residual_raw = if heightmap_residual_raw_len == 0 {
-        Vec::new()
-    } else {
-        crate::paq::decode_stream(heightmap_residual_z, heightmap_residual_raw_len)
-    };
-    if heightmap_residual_raw.len() != heightmap_residual_raw_len {
-        return Err(bad());
-    }
-    // Split the stream up front so every worker gets an independent record.
-    let mut heightmap_residuals: Vec<Option<(usize, usize)>> = vec![None; n_chunks];
-    let mut hrr = Rd::new(&heightmap_residual_raw);
-    for (i, c) in chunks.iter().enumerate() {
-        if c.heightmap_mask == 0 {
-            continue;
-        }
-        let len = get_var_u32(&mut hrr)? as usize;
-        let start = hrr.p;
-        hrr.take(len)?;
-        heightmap_residuals[i] = Some((start, start + len));
-    }
-    if hrr.p != heightmap_residual_raw.len() {
-        return Err(bad());
-    }
 
-    let light_meta_raw_len = r.u64()? as usize;
-    let light_meta_z_len = r.u64()? as usize;
-    let light_meta_z = r.take(light_meta_z_len)?;
-    let light_meta_raw = if light_meta_raw_len == 0 {
-        Vec::new()
-    } else {
-        crate::paq::decode_stream(light_meta_z, light_meta_raw_len)
-    };
-    if light_meta_raw.len() != light_meta_raw_len {
-        return Err(bad());
-    }
+    let light_manifest_coder = r.u8()?;
+    let light_manifest_raw_len = r.u64()? as usize;
+    let light_manifest_z_len = r.u64()? as usize;
+    let light_manifest_z = r.take(light_manifest_z_len)?;
+    let light_manifest_raw = decompress_manifest(
+        light_manifest_coder,
+        light_manifest_raw_len,
+        light_manifest_z,
+    )?;
     let mut light_metas: Vec<Option<LightMeta>> = (0..n_chunks).map(|_| None).collect();
-    let mut lmr = Rd::new(&light_meta_raw);
+    let mut lmr = Rd::new(&light_manifest_raw);
     for (i, c) in chunks.iter().enumerate() {
         if !c.has_light {
             continue;
         }
-        let len = get_var_u32(&mut lmr)? as usize;
-        let rec = lmr.take(len)?;
-        let mut rr = Rd::new(rec);
-        let mask = rr.u8()?;
+        let mask = lmr.u8()?;
         if mask == 0 || mask & !((1 << LIGHT_TYPES) - 1) != 0 {
             return Err(bad());
         }
@@ -4578,27 +4556,92 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             mask,
             ..LightMeta::default()
         };
-        for ty in 0..LIGHT_TYPES {
-            if mask & (1 << ty) == 0 {
-                continue;
-            }
-            let n = get_var_u32(&mut rr)? as usize;
-            if n > n_chunks.saturating_mul(256) {
+        let limit = n_chunks.saturating_mul(256);
+        if mask & 0b10 != 0 {
+            let head = get_var_u32(&mut lmr)? as usize;
+            let n = head >> 1;
+            let contiguous = head & 1 != 0;
+            if n == 0 || n > limit {
                 return Err(bad());
             }
-            meta.arrays[ty].reserve(n);
-            for _ in 0..n {
-                let si = get_var_u32(&mut rr)? as usize;
-                let pos = get_var_u32(&mut rr)? as usize;
-                meta.arrays[ty].push((si, pos));
+            if contiguous {
+                let base = get_var_u32(&mut lmr)? as usize;
+                let pos = get_var_u32(&mut lmr)? as usize;
+                if base.checked_add(n).map_or(true, |e| e > limit) {
+                    return Err(bad());
+                }
+                for k in 0..n {
+                    meta.arrays[1].push((base + k, pos));
+                }
+            } else {
+                for _ in 0..n {
+                    let si = get_var_u32(&mut lmr)? as usize;
+                    let pos = get_var_u32(&mut lmr)? as usize;
+                    meta.arrays[1].push((si, pos));
+                }
             }
         }
-        if rr.p != rec.len() {
-            return Err(bad());
+        if mask & 0b01 != 0 {
+            match lmr.u8()? {
+                0 => {
+                    if mask & 0b10 == 0 {
+                        return Err(bad());
+                    }
+                    let pos0 = get_var_u32(&mut lmr)? as usize;
+                    let bitmap = u32::from_le_bytes(lmr.take(4)?.try_into().unwrap());
+                    let n_exc = get_var_u32(&mut lmr)? as usize;
+                    if n_exc > limit {
+                        return Err(bad());
+                    }
+                    let mut exceptions = Vec::with_capacity(n_exc);
+                    for _ in 0..n_exc {
+                        let si = get_var_u32(&mut lmr)? as usize;
+                        let pos = get_var_u32(&mut lmr)? as usize;
+                        exceptions.push((si, pos));
+                    }
+                    let sky_len = meta.arrays[1].len();
+                    if sky_len > 32 {
+                        return Err(bad());
+                    }
+                    let valid = if sky_len == 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << sky_len) - 1
+                    };
+                    if bitmap & !valid != 0 {
+                        return Err(bad());
+                    }
+                    let [block, sky] = &mut meta.arrays;
+                    for (idx, &(si, _)) in sky.iter().enumerate() {
+                        if bitmap & (1 << idx) != 0 {
+                            let pos = exceptions
+                                .iter()
+                                .find_map(|&(s, p)| (s == si).then_some(p))
+                                .unwrap_or(pos0);
+                            block.push((si, pos));
+                        }
+                    }
+                    if block.is_empty() {
+                        return Err(bad());
+                    }
+                }
+                1 => {
+                    let n = get_var_u32(&mut lmr)? as usize;
+                    if n == 0 || n > limit {
+                        return Err(bad());
+                    }
+                    for _ in 0..n {
+                        let si = get_var_u32(&mut lmr)? as usize;
+                        let pos = get_var_u32(&mut lmr)? as usize;
+                        meta.arrays[0].push((si, pos));
+                    }
+                }
+                _ => return Err(bad()),
+            }
         }
         light_metas[i] = Some(meta);
     }
-    if lmr.p != light_meta_raw.len() {
+    if lmr.p != light_manifest_raw.len() {
         return Err(bad());
     }
 
@@ -4788,9 +4831,6 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             &data[a..b]
         })
     };
-    let heightmap_residual_for = |gci: usize| -> Option<&[u8]> {
-        heightmap_residuals[gci].map(|(a, b)| &heightmap_residual_raw[a..b])
-    };
     let palette_record_for =
         |gci: usize| -> Option<&[u8]> { palette_records[gci].map(|(a, b)| &palette_raw[a..b]) };
 
@@ -4818,15 +4858,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                     let c = &chunks[gci];
                     let skel = &skeleton[skel_offsets[gci]..skel_offsets[gci + 1]];
                     out.push(
-                        prepare_chunk(
-                            c,
-                            skel,
-                            palette_record_for(gci),
-                            Some(&mut source),
-                            &model,
-                            heightmap_residual_for(gci),
-                        )
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+                        prepare_chunk(c, skel, palette_record_for(gci), Some(&mut source), &model)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
                     );
                 }
                 Ok(out)
@@ -4855,20 +4888,51 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                     decoder: RangeDecoder::new(stream_slices[gci]),
                 }
             };
-            prepare_chunk(
-                c,
-                skel,
-                palette_record_for(gci),
-                Some(&mut source),
-                &model,
-                heightmap_residual_for(gci),
-            )
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            prepare_chunk(c, skel, palette_record_for(gci), Some(&mut source), &model)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
         })?;
         for (slot, prepared) in prepared_slots.iter_mut().zip(parts) {
             *slot = Some(prepared);
         }
     }
+    // The heightmap residual shares one adaptive model over the archive, so it
+    // is decoded once, in archive order, after every chunk has its voxel widths
+    // and recomputed heights. Applying the stored arrays is cheap and needs no
+    // block walk, so only this short pass is serial.
+    let heightmap_indices: Vec<usize> = chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.heightmap_mask != 0)
+        .map(|(i, _)| i)
+        .collect();
+    if !heightmap_indices.is_empty() {
+        let mut decoder = hres::HeightmapDecoder::new();
+        let mut reader = RangeDecoder::new(heightmap_residual_z);
+        let total = heightmap_indices.len();
+        for (pos, &gci) in heightmap_indices.iter().enumerate() {
+            let computed = match prepared_slots[gci].as_ref() {
+                Some(PreparedChunk::Ready {
+                    heightmap: Some(values),
+                    ..
+                }) => **values,
+                _ => return Err(bad()),
+            };
+            let record = decoder
+                .decode_chunk(
+                    chunks[gci].heightmap_mask,
+                    &computed,
+                    total - pos,
+                    &mut reader,
+                )
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let Some(PreparedChunk::Ready { doc, .. }) = prepared_slots[gci].as_mut() else {
+                return Err(bad());
+            };
+            restore_heightmaps(doc, chunks[gci].heightmap_mask, &record, &computed)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        }
+    }
+
     let prepared: Vec<std::sync::Mutex<Option<PreparedChunk>>> = prepared_slots
         .into_iter()
         .map(std::sync::Mutex::new)
@@ -5132,6 +5196,8 @@ pub struct VerifyReport {
     pub light_block_mismatch_values: usize,
     pub light_sky_mismatch_values: usize,
     pub light_residual_raw_bytes: usize,
+    pub light_manifest_raw_bytes: usize,
+    pub light_manifest_bytes: usize,
     pub light_residual_bytes: usize,
     pub vpaq_variants: usize,
     pub vpaq_params: Option<VpaqParams>,
@@ -5186,6 +5252,8 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
         light_block_mismatch_values: s.light_block_mismatch_values,
         light_sky_mismatch_values: s.light_sky_mismatch_values,
         light_residual_raw_bytes: s.light_residual_raw_bytes,
+        light_manifest_raw_bytes: s.light_manifest_raw_bytes,
+        light_manifest_bytes: s.light_manifest_bytes,
         light_residual_bytes: s.light_residual_bytes,
         vpaq_params: s.vpaq_params,
         vpaq_variants: s.vpaq_variants,
@@ -5547,12 +5615,14 @@ mod tests {
         let token = crate::palette::encode(&data).expect("transform");
         let mem = palette_ppmd_mem(data.len());
         let coded = encode_palette_ppmd(&token, PALETTE_PPMD_ORDER, mem).unwrap();
-        let token_back =
-            decode_palette_ppmd(&coded, PALETTE_PPMD_ORDER, mem, token.len()).unwrap();
+        let token_back = decode_palette_ppmd(&coded, PALETTE_PPMD_ORDER, mem, token.len()).unwrap();
         let raw_back = crate::palette::decode(&token_back).unwrap();
         assert_eq!(raw_back, data);
 
         let generic = encode_palette_ppmd(&data, PALETTE_PPMD_ORDER, mem).unwrap();
-        assert!(coded.len() < generic.len(), "block transform should win here");
+        assert!(
+            coded.len() < generic.len(),
+            "block transform should win here"
+        );
     }
 }

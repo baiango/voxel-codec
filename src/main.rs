@@ -143,6 +143,11 @@ fn report(stats: &Stats, opts: Options) {
                 human(stats.light_residual_raw_bytes),
                 human(stats.light_residual_bytes)
             );
+            println!(
+                "light manifest    {} raw -> {} coded",
+                human(stats.light_manifest_raw_bytes),
+                human(stats.light_manifest_bytes)
+            );
         }
         println!("voxel stream      {}", human(stats.vpaq_stream_bytes));
     }
@@ -706,6 +711,11 @@ fn main() -> ExitCode {
                         r.light_sky_mismatch_values,
                         human(r.light_residual_raw_bytes),
                         human(r.light_residual_bytes)
+                    );
+                    println!(
+                        "light manifest    {} raw -> {} coded",
+                        human(r.light_manifest_raw_bytes),
+                        human(r.light_manifest_bytes)
                     );
                 }
                 println!(

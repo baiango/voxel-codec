@@ -4,11 +4,12 @@ pub mod fieldpaq;
 #[cfg(feature = "cuda")]
 pub mod gpu;
 pub mod greedy;
+pub mod hres;
 pub mod huff;
 pub mod lres;
 pub mod nbt;
-pub mod paq;
 pub mod palette;
+pub mod paq;
 pub mod parallel;
 pub mod region;
 pub mod vpaq;

@@ -405,6 +405,55 @@ cargo run --release --bin palbench -- \
   "worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca" ...
 ```
 
+#### Dedicated heightmap residual and compact light manifest (archive v21)
+
+v20 still fed two residual side streams to the generic byte PAQ: the heightmap
+records and the light manifest. v21 replaces both.
+
+* **Heightmaps (`src/hres.rs`).** The residual columns are coded directly with
+  a context-mixing model whose contexts are the heightmap type, the x/z column,
+  the left/back recomputed heights, the left/back already-decoded stored heights,
+  the zero/nonzero gap and run length, the previous delta and the sparse /
+  equal-delta-RLE / dense record type (the old size heuristic still picks it, so
+  the coded stream keeps that classification). Chunks with an all-zero residual
+  in canonical key order collapse into one consecutive-zero run per archive, so
+  a fully recomputable region costs a handful of bits instead of one record per
+  chunk. Noncanonical chunks keep their explicit insertion positions. Decode
+  recomputes the heights from the restored blocks, decodes stored arrays once in
+  archive order, then rebuilds the `Heightmaps` compound byte-exactly.
+* **Light manifest.** The BlockLight/SkyLight mask and each removed array's
+  section/field position now use a compact deterministic varint layout. Sky
+  sections are usually contiguous; block light is usually a subset of the sky
+  sections at one field position, so it becomes a 32-bit section bitmap plus
+  position exceptions, with explicit pairs for anything else. Pack tries raw,
+  zlib -9 and xz -9e and stores the winner and both lengths; all three are exact.
+  The dedicated block/sky nibble PAQ streams are unchanged.
+
+Measurement on `worlds/New World (2)/dimensions/minecraft/overworld/region/r.0.0.mca`
+(1,024 chunks, CPU, `--threads 0`, default voxel model; no large-world run).
+This region has zero heightmap exceptions, so the heightmap gain is small; the
+sparse/heavy tests below cover the non-zero residual path.
+
+| metric | v20 | v21 |
+|---|---:|---:|
+| archive | 2,482,202 B | **2,481,234 B** (-968 B) |
+| heightmap residual | 3,072 B raw -> 10 B PAQ | **6 B** dedicated model |
+| light manifest | 37,385 B raw -> 3,353 B PAQ | **11,065 B raw -> 2,396 B xz** |
+| block light residual | 96,754 B | 96,754 B (unchanged) |
+| sky light residual | 88,241 B | 88,241 B (unchanged) |
+| encode / decode | 49.8 s / — | 48.8 s / 39.4 s |
+
+A threaded pack produced the same archive bytes; threaded `verify` took
+19.7 s encode and 10.1 s decode, also with 0 mismatches.
+
+`unpack` + `compare` reported **0 mismatches**. Both CPU and GPU paths decode
+the same archive: the CUDA light stream is unchanged, while the heightmap
+residual and the light manifest are always reconstructed on the CPU host before
+chunks are finished. Tests cover zero, sparse, heavy (all six types) and
+noncanonical heightmap residual, plus a sparse/non-contiguous light manifest
+round-trip. Full numbers and commands are in
+[`results/RESIDUAL_MODELS.md`](results/RESIDUAL_MODELS.md).
+
 #### One CPU thread vs one CUDA thread (voxel-PAQ)
 
 `thrbench` encodes the same chunks with one pinned CPU thread and one CUDA thread
@@ -715,7 +764,7 @@ rows from the actual CUDA search. The 32-candidate measurement on
 ## Archive format
 
 ```
-VOXC, version 20
+VOXC, version 21
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz
 vpaq params         count, then per model: table_bits, table_shift,
@@ -732,10 +781,10 @@ palette             coder u8 (0 = PPMd7, 1 = xz, 2 = PPMd7 over the
                     coded length, bytes
 heightmaps          zlib-compressed table: key count, then per key
                     u16 length, bytes, u8 type mask
-heightmap residual  raw length, coded length, PAQ bytes; per chunk with a
-                    heightmap mask: varint record length + record
-light manifest      raw length, coded length, PAQ bytes; per chunk with bit 7:
-                    varint record length + record
+heightmap residual  coded length, dedicated heightmap-PAQ bytes (`src/hres.rs`)
+light manifest      coder u8 (0 = raw, 1 = zlib, 2 = xz), raw length,
+                    coded length, bytes; per chunk with bit 7: mask and
+                    compact section/position layout
 light block         coded length, dedicated light-PAQ bytes
 light sky           coded length, dedicated light-PAQ bytes
 streams             count, lengths, bytes
@@ -747,12 +796,15 @@ tags, while the skeleton keeps only an empty placeholder at the original field
 position. Decode parses those tags back into the sections before any voxel
 decode. PPMd7 stores no end marker (as in 7-Zip); the raw length bounds decode.
 
-The heightmap record stores an order mode, optional insertion positions, a
-nonzero-type mask and one residual per type. The light manifest stores the
-BlockLight/SkyLight mask and each removed array's section/field insertion
-position; it is generic-PAQ coded. The block and sky residual nibbles are coded
-by separate dedicated models and written as two streams. Decode rebuilds the
-sparse light record from the manifest and those two streams, then applies it.
+The heightmap residual is one adaptive stream in archive order. It codes a
+consecutive-zero run for canonical exact chunks, and for every other masked
+chunk the order mode, insertion positions, a nonzero-type mask and one
+equal-delta run list per nonzero type, with heightmap-aware contexts. The light
+manifest stores the BlockLight/SkyLight mask and each removed array's
+section/field insertion position in a compact varint layout, then writes the
+smallest of raw/zlib/xz. The block and sky residual nibbles are coded by separate
+dedicated models and written as two streams. Decode rebuilds the sparse light
+record from the manifest and those two streams, then applies it.
 
 The region and chunk tables preserve the present-chunk set and timestamps; the
 chunk NBT length is checked on decode. Nothing a game needs is inferred from
@@ -777,6 +829,7 @@ set. The reported `mismatches` must be 0.
 | `src/codec.rs` | voxel-PAQ archive format, pack/unpack/verify |
 | `src/fieldpaq.rs` | field-aware palette/biome/NBT token coders |
 | `src/lres.rs` | dedicated block/sky light-residual PAQ model |
+| `src/hres.rs` | dedicated heightmap-residual PAQ model |
 | `src/nbt.rs` | byte-exact NBT reader/writer and block-state keys |
 | `src/region.rs` | `.mca` container reader/writer |
 | `src/greedy.rs` | 16^3 constants and greedy box experiment |

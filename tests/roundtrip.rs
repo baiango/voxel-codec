@@ -699,6 +699,57 @@ fn nonstandard_light_arrays_are_preserved_byte_exactly() {
 
 // ---------------------------------------------------------------- palettes
 
+#[test]
+fn light_manifest_round_trips_sparse_sections() {
+    let stale_block = [7u8; 4096];
+    let stale_sky = [3u8; 4096];
+    // Block light exists only in sections -2 and 0, so its section list is
+    // non-contiguous while sky light covers all four. Different field
+    // positions exercise the manifest's layout modes.
+    let mut sections = vec![
+        with_light(
+            section(-2, &["minecraft:air"], None),
+            Some(&stale_block),
+            Some(&stale_sky),
+        ),
+        with_light(
+            section(-1, &["minecraft:air"], None),
+            None,
+            Some(&stale_sky),
+        ),
+        with_light(
+            section(0, &["minecraft:air"], None),
+            Some(&stale_block),
+            Some(&stale_sky),
+        ),
+    ];
+    let mut last = with_light(section(1, &["minecraft:air"], None), None, Some(&stale_sky));
+    let Tag::Compound(items) = &mut last else {
+        unreachable!();
+    };
+    items.push(("AfterSky".to_string(), Tag::Int(9)));
+    sections.push(last);
+    let nbt = chunk_with_sections(sections);
+
+    let dir = tmp("light-manifest-in");
+    write_region(&dir.join("r.0.0.mca"), 1, &nbt);
+    let archive = dir.join("light-manifest.voxc");
+    let out = tmp("light-manifest-out");
+    let opts = heightmap_opts();
+    let stats = codec::pack(&dir, &archive, opts).unwrap();
+    assert_eq!(stats.light_omitted_chunks, 1);
+    assert_eq!(stats.light_kept_chunks, 0);
+    assert!(stats.light_manifest_raw_bytes > 0);
+    assert!(stats.light_manifest_bytes > 0);
+    assert!(stats.light_mismatch_values > 0);
+
+    codec::unpack(&archive, &out, opts).unwrap();
+    let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+    assert_eq!(back.chunks[0].nbt, nbt);
+}
+
+// ---------------------------------------------------------------- palettes
+
 fn packed_long_array(indices: &[u8; 4096], bits: u32) -> Tag {
     let per = 64 / bits as usize;
     let mut words = vec![0u64; 4096usize.div_ceil(per)];
