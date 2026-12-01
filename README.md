@@ -376,11 +376,6 @@ minus 8 B for the stored token length). `verify` reported **0 mismatches**. Enco
 and decoding are also faster because PPMd sees a smaller stream: on `r.0.0` the
 palette coder took 42.6/39.6 ms (generic) versus 29.3/29.4 ms (token).
 
-```sh
-cargo run --release --bin palbench -- \
-  "worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca" ...
-```
-
 #### Dedicated heightmap residual and compact light manifest (archive v21)
 
 v20 still fed two residual side streams to the generic byte PAQ: the heightmap
@@ -486,11 +481,6 @@ are byte-identical. A delta-from-previous-array token was also measured and
 lost to the run/prediction stream (r.0.0 10,312 B vs 9,258 B), so it is not
 used.
 
-```sh
-cargo run --release --bin biomebench -- \
-  "worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca" ...
-```
-
 Full numbers are in [`results/BIOME_TRANSFORM.md`](results/BIOME_TRANSFORM.md).
 
 #### NBT-tokenised xz skeleton (archive v23)
@@ -517,7 +507,7 @@ stream unless the bytes match exactly; decode rebuilds through
 extra length field is needed (xz decompresses to EOF, then code 3 runs
 `ntok::decode`).
 
-Measured with `fieldxz` on the three-region set and `r.0.0` (see
+Measured on the three-region set and `r.0.0` (see
 [`results/NBT_XZ.md`](results/NBT_XZ.md)), the whole skeleton is:
 
 | input | raw | raw xz | ntok + xz | margin |
@@ -538,10 +528,6 @@ results: tokenising biomes and coding it with xz **loses** 500 B to raw xz
 (PPMd over the tokens wins instead), NBT tokens coded with PPMd lose badly, and
 zigzag-varint integers and chunk reordering lose to the fixed-width,
 current-order streams. Those variants are documented and not integrated.
-
-```sh
-cargo run --release --bin fieldxz -- nbt DUMP/all__other__stored.bin
-```
 
 #### Compressed archive header metadata (archive v24)
 
@@ -609,8 +595,8 @@ region-file round-trips.
 
 #### One CPU thread vs one CUDA thread (voxel-PAQ)
 
-`thrbench` encodes the same chunks with one pinned CPU thread and one CUDA thread
-(`vpaq_bench_kernel<<<1,1>>>`) using the v18 default voxel model
+The measurement encoded the same chunks with one pinned CPU thread and one CUDA
+thread (`vpaq_bench_kernel<<<1,1>>>`) using the v18 default voxel model
 (`table_bits=17`, `flags=60`) and the identical per-section arrays from
 `codec::collect_vpaq_chunk`. Twelve chunks spread over `r.0.0.mca` (585,728
 voxels) were timed for 1 warmup + 5 iterations after excluding allocation and
@@ -620,7 +606,7 @@ Xeon E5-2650 v4 core: 30,492 vs 2,635 ns/voxel and 3,811.5 vs 329.4 ns/bit
 and GPU streams were byte-identical for all 12 chunks. The one thread occupies
 1 of 46 SMs and 1 of 5,888 lanes at 1,905--1,965 MHz; the GPU's strength is many
 independent chunks, not single-thread latency. See
-[`results/THREAD_BENCH.md`](results/THREAD_BENCH.md) and `src/bin/thrbench.rs`.
+[`results/THREAD_BENCH.md`](results/THREAD_BENCH.md).
 
 ### Voxel-aware PAQ (default)
 
