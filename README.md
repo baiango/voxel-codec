@@ -899,16 +899,6 @@ set. The reported `mismatches` must be 0.
 
 MIT-0 (MIT No Attribution). See [`LICENSE`](LICENSE).
 
-## Metal backend (Apple silicon)
-
-`--features metal` builds a minimal Metal backend for the default voxel model
-(`flags=60`) and a `metal-bench` binary. It is a correctness and performance
-probe, not a shipping path: streams are byte-identical to the CPU, but Metal
-measured **3.5-4.2x slower** than 10 CPU threads on an M4 (see
-[`results/METAL.md`](results/METAL.md)). The shader lives in `gpu/vpaq.metal`,
-the Rust host side in `src/metal.rs`, mirroring `gpu/paq_cuda.cu` +
-`src/gpu.rs`.
-
 ## Limits
 
 * The archive is one file; unpack loads the non-palette NBT skeleton and the

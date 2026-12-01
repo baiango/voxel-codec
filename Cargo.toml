@@ -11,20 +11,9 @@ libloading = { version = "0.8", optional = true }
 ppmd-rust = "1.5.2"
 xz2 = "0.1"
 
-# Metal backend for the default voxel-PAQ model (macOS only).
-[target.'cfg(target_os = "macos")'.dependencies]
-metal = { version = "0.29", optional = true }
-
 [features]
 # Opt in only when the CUDA voxel-PAQ encode/decode/search FFI is used.
 cuda = ["dep:libloading"]
-# Opt in only when the native Metal voxel-PAQ backend is used.
-metal = ["dep:metal"]
-
-[[bin]]
-name = "metal-bench"
-path = "src/bin/metal_bench.rs"
-required-features = ["metal"]
 
 [profile.release]
 opt-level = 3
