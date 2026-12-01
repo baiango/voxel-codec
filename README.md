@@ -10,10 +10,10 @@ stone next to stone is predicted as stone instead of being rediscovered from a
 byte history. The default scope is one model per Minecraft chunk; the remaining
 NBT skeleton is xz -9e. With the GPU per-chunk config search on `New World`
 that is **13.61 MB** before heightmap omission (that configuration was not
-re-measured here); the fixed default model is **12.40 MB** on the CPU, down from
-13.55 MB, against 32.49 MB of Minecraft zlib payloads and 52.59 MB of `.mca`
-files. Heightmaps are now recomputed from decoded blocks and omitted when the
-result is byte-exact.
+re-measured here); the fixed default model is **12.35 MB** on the CPU after
+heightmap residual coding, down from 13.55 MB, against 32.49 MB of Minecraft
+zlib payloads and 52.59 MB of `.mca` files. Standard heightmaps and section
+light arrays are recomputed from decoded blocks; only a coded residual is kept.
 
 The archive path is voxel-PAQ only. Huffman/PAQ box code and the GPU byte/box
 PAQ search remain in the tree as explicit experiments (`dump`, `dump-nbt`,
@@ -106,7 +106,9 @@ the verify mismatch count. The normal terminal output is unchanged.
 candidate and one row per distinct final per-chunk winner. Candidate rows carry
 the candidate id, `flags`, `table_bits`, `ctx_mask`, `table_shift`,
 `weight_shift`, `weight_init`, the coded bytes summed over the searched chunks,
-the number of searched chunks it won, and a `cpu_only` flag. Winner rows have
+the number of searched chunks it won, and a `cpu_only` flag (kept for report
+compatibility; it is now always zero because every model is GPU-supported).
+Winner rows have
 `row_type=winner`, an empty `coded_bytes`, and `chunks_won` equal to the number
 of chunks that used that model after the fixed-baseline fallback. The header is
 written once and each run appends its rows with a single write. `search` runs the
@@ -129,7 +131,7 @@ encode, and xz.
 | **default (v12): voxel-aware PAQ, queued GPU config search + xz** | **13.61 MB** | **RTX 4070 Ti SUPER** | **288.1 s** | **32.0 s** | **3.86x** | **2.39x** |
 | voxel-aware PAQ, fixed default model (v12, `flags=60`) | 13.55 MB | RTX 4070 Ti SUPER | 120.9 s | 32.7 s | 3.88x | 2.40x |
 | voxel-aware PAQ, fixed default model (v12, `flags=60`) | 13.55 MB | Apple M4 (CPU, threads) | 92.9 s | 35.2 s | 3.88x | 2.40x |
-| **voxel-aware PAQ, fixed default model + heightmap omission** | **12.40 MB** | **Apple M4 (CPU, threads)** | **96.1 s** | **53.0 s** | **4.24x** | **2.62x** |
+| **voxel-aware PAQ, fixed default model + heightmap residual (v16)** | **12.35 MB** | **Apple M4 (CPU, threads)** | **106.2 s** | **34.1 s** | **4.26x** | **2.63x** |
 
 ### Previous model (v11, `flags=0`)
 
@@ -172,14 +174,15 @@ pack scaling; unpack also compresses the rebuilt `.mca` on the worker pool.
 Region scope parallelises regions rather than chunks, so a single region-scope
 archive has no chunk-level parallelism by definition.
 
-### Skeleton composition and heightmap omission
+### Skeleton composition, heightmap residual and light recomputation
 
 The packer records the NBT skeleton's xz-coded bytes by top-level field
 category. Each category is compressed on its own with the same coder as the
 skeleton stream (`xz -9e` by default), so the sum is a composition estimate;
 the archive itself uses one skeleton stream.
 
-Full world (`New World`, 7,314 chunks, fixed default model, CPU, xz skeleton):
+Before light recomputation, on the full world (`New World`, 7,314 chunks,
+fixed default model, CPU, xz skeleton), the composition was:
 
 | category | xz-coded |
 |---|---:|
@@ -193,27 +196,67 @@ Full world (`New World`, 7,314 chunks, fixed default model, CPU, xz skeleton):
 | other | 631.9 KB |
 | **skeleton total** | **127.82 MB** | **3.41 MB** |
 
-`r.0.0.mca` (794 chunks): 14.42 MB raw / 416.5 KB coded skeleton; heightmaps
-32.4 KB raw / 3.7 KB coded.
+#### Heightmap residual (archive v16)
 
-Heightmaps are now recomputed from the decoded block states before the skeleton
-is written. Pack first learns, from the stored arrays, which block-state keys
-satisfy each of the six standard heightmap types. A chunk field is removed only
-when the recomputed `y - min_y + 1` values equal the stored 9-bit array exactly,
-and only when the remaining `Heightmaps` keys are in vanilla order, so restore
-needs no per-chunk offsets. The learned key -> mask table is zlib-compressed and
-stored in the archive (1.5 KB for the whole world). Conflicts between chunks
-leave the key out of the table, and those chunks keep their original bytes.
+Pack recomputes all six standard 9-bit heightmap arrays from the decoded block
+states. It first learns the block-state -> heightmap-type mask table from the
+stored arrays, exactly as before, then always removes every standard 9-bit
+field. Differences from the recomputed `y - min_y + 1` values become a per-type
+residual: zero costs nothing, otherwise the encoder picks the smallest of a
+sparse exception list, an equal-delta RLE, or a dense delta list. All records
+share one PAQ stream, so repeated column positions and deltas are predicted
+across chunks. Insertion positions are stored only when a `Heightmaps` compound
+is not in vanilla key order; nonstandard keys stay untouched, and original NBT
+bytes and key order are restored exactly.
 
 Measured with `--vpaq-search 0` and otherwise default options, byte-exact:
 
-| input | before | after | savings | heightmap fields omitted |
+| input | v15 exact-only | v16 residual | saving | residual exceptions |
 |---|---:|---:|---:|---:|
-| `New World` | 13,552,616 B | 12,398,565 B | 1,154,051 B (8.52%) | 4,565/4,565 chunks, 5.87 MB raw |
-| `r.0.0.mca` | 1,428,043 B | 1,297,346 B | 130,697 B (9.15%) | 551/551 chunks, 665.5 KB raw |
+| `New World` | 12,398,565 B | 12,350,530 B | 48,035 B (0.39%) | 31,148 columns, 31.1 KB raw -> 8.9 KB PAQ |
+| `r.0.0.mca` | 1,297,346 B | 1,293,512 B | 3,834 B (0.30%) | 918 columns, 2.9 KB raw -> 806 B PAQ |
 
-Both runs report **0 mismatches**. The full-world run uses the same fixed
-`flags=60` PAQ model; no PAQ table or default model flag changed.
+The full-world row was measured before the light change was added; it uses the
+same fixed `flags=60` model and reports **0 mismatches**. The exact-only v15
+format already dropped every field that matched, so the residual mainly removes
+the few stale or non-vanilla columns that previously forced a whole field to be
+stored.
+
+#### Block and sky light residual (archive v17)
+
+Light is recomputed on the CPU after block decode, for both CPU and GPU decode
+paths. Block light is seeded from block-state emission (torch 14, glowstone/lava
+15, redstone components and the other usual emitters) and propagated through
+non-opaque blocks with the block's opacity as attenuation. Sky light starts at
+15 in columns with direct sky exposure and propagates through the same
+opacity grid. The opacity and emission tables are deliberately conservative;
+any stale, custom or cross-chunk-border difference is carried as a residual.
+
+Every standard 2048-byte `BlockLight`/`SkyLight` array is removed from its
+section compound. The light residual uses the same sparse/RLE/dense choice as
+heightmaps, one PAQ stream for the whole archive, and per-section original key
+positions so every section's NBT key order is reconstructed exactly. A
+nonstandard-length light array or any other custom key stays in the skeleton.
+
+Small-region measurement (`r.0.0.mca`, 794 chunks, 25.96 MB NBT,
+`--vpaq-search 0`, CPU, 10 threads, byte-exact):
+
+| metric | v16 (heightmaps only) | v17 (+ block/sky light) |
+|---|---:|---:|
+| archive | 1,293,512 B | **1,233,550 B** |
+| encode | 11.5 s | 9.8 s |
+| decode | 4.21 s | 4.46 s |
+| skeleton coded | 411.8 KB | 209.5 KB |
+| light residual | — | 505.4 KB raw -> 142.3 KB PAQ |
+
+v17 removes 6.72 MB of raw light arrays. 382,544 of roughly 13.4 million
+recomputed nibbles differ (2.87%): 99,070 block-light and 283,474 sky-light
+nibbles. The coded residual is 142.3 KB against 178.9 KB for the original two
+light categories, so light recomputation saves about 37 KB directly and the
+whole archive shrinks by 59,962 B (4.64%) versus v16. Decode pays about 0.25 s
+for the propagation passes; encode is faster because xz sees much less
+skeleton. The full/large-world light benchmark is deferred until every CPU
+model is ported to CUDA; no full-world v17 run is claimed here.
 
 ### Voxel-aware PAQ (default)
 
@@ -242,9 +285,8 @@ section is directly below it in the chunk, and is zero otherwise. The default is
 one model per Minecraft chunk. Sections with palettes above 256 entries stay
 raw, and their local indices are kept in `u8` buffers.
 
-Eleven model switches are selectable through `flags` in `--vpaq-params`. The
-first six are implemented by both the CPU and CUDA models; the last five are
-CPU-only until the CUDA kernels are ported:
+Eleven model switches are selectable through `flags` in `--vpaq-params`. All
+eleven are implemented by both the CPU and CUDA models:
 
 * `flags=1`: an SSE/APM stage after the mixer, conditioned on bit position and
   the empty/left/below/run class;
@@ -291,10 +333,13 @@ CPU-only until the CUDA kernels are ported:
   existing neighbour class. This is a section-level distribution, not another
   copy of the neighbour ids.
 
-The five new flags are CPU-only. `--gpu-lib` with any of them returns a clear
-error before loading the CUDA library, and a GPU configuration search masks
-them out. An archive containing them is decoded on the CPU even when a CUDA
-library is configured, so the GPU can never emit a stream the CPU cannot match.
+All eleven flags are GPU-supported. The CUDA kernels mirror the CPU model's
+packed tables, indirect states, match table, three APM/SSE curves, section
+histogram side information and cross-section below layer. Block classes and the
+below flags travel with the section arrays, and the histogram's ranked prefix is
+part of each range-coded stream. The GPU configuration search no longer masks
+any model flag. On `r.0.0.mca` every flag and the tested combinations produced
+byte-identical CPU and GPU archives; see the parity table below.
 
 The default is `flags=60` (counts, tags, indirect and occupancy; no APM or
 class mixer, which both measured worse) and `table_shift=1`. When the count
@@ -320,9 +365,18 @@ decodable by v14 (archive version 14); the format still stores `flags` as
 `u16`, which is wide enough for the new model bits.
 
 The same model is ported to CUDA (`src/gpu.rs` + `gpu/paq_cuda.cu`) for both
-encode and decode.
+encode and decode. The CUDA port uses the existing global job queue and default
+model unchanged.
 
-#### CPU-only model benchmark (v13)
+The CUDA and CPU encoders were checked on `r.0.0.mca` (`--vpaq-search 0`) for
+all new switches and their combinations: match (`64`), two-stage SSE (`128`),
+gradient (`256`), block class (`512`), histogram (`1024`), block+histogram, all
+five together, APM (`1`) and APM+SSE. Every archive SHA-256 matched the CPU
+archive exactly, and GPU unpack produced **0 mismatches** for each one. On the
+RTX 3070 used for the check, CPU pack took 21--24 s and GPU pack 28--37 s for
+the same single-region input.
+
+#### New-model benchmark (v13)
 
 Measured on the same Apple M4 with `--threads 10`; every row decodes with
 **0 mismatches**. The fixed default (`flags=60`, `table_bits=17`) is the
@@ -447,26 +501,35 @@ writes an archive; the fixed default model and the archive version are
 unchanged. `pack`/`verify` with `--gpu-lib` write the same candidate and winner
 rows from the actual CUDA search. The 32-candidate measurement on
 `r.0.0.mca`, including the exact flag values that never won, is in
-[`results/SEARCH_RESULTS.md`](results/SEARCH_RESULTS.md). Full/large-world
-search benchmarks are deferred until every CPU-only model is ported to CUDA.
+[`results/SEARCH_RESULTS.md`](results/SEARCH_RESULTS.md).
 
 ## Archive format
 
 ```
-VOXC, version 15
+VOXC, version 17
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz
 vpaq params         count, then per model: table_bits, table_shift,
                     weight_shift, flags u16, ctx_mask u16, weight_init u16
 regions             x, z, 1024 timestamps, first chunk, chunk count
 chunks              local index, original compression, flags u8
-                    (bit 0 raw, bits 1..6 omitted heightmap types),
+                    (bit 0 raw, bits 1..6 removed heightmap types,
+                    bit 7 light residual present),
                     NBT length, skeleton length
 skeleton            raw length, coded length, bytes
 heightmaps          zlib-compressed table: key count, then per key
                     u16 length, bytes, u8 type mask
+heightmap residual  raw length, coded length, PAQ bytes; per chunk with a
+                    heightmap mask: varint record length + record
+light residual      raw length, coded length, PAQ bytes; per chunk with bit 7:
+                    varint record length + record
 streams             count, lengths, bytes
 ```
+
+The heightmap record stores an order mode, optional insertion positions, a
+nonzero-type mask and one residual per type. The light record stores the
+BlockLight/SkyLight mask, section/field insertion positions and one residual per
+removed array. Both residual streams are PAQ-coded independently.
 
 The region and chunk tables preserve the present-chunk set and timestamps; the
 chunk NBT length is checked on decode. Nothing a game needs is inferred from

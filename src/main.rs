@@ -99,6 +99,28 @@ fn report(stats: &Stats, opts: Options) {
                 human(stats.heightmap_saved_bytes),
                 human(stats.heightmap_map_bytes)
             );
+            println!(
+                "heightmap residual {} exceptions, {} raw -> {} coded",
+                stats.heightmap_mismatch_values,
+                human(stats.heightmap_residual_raw_bytes),
+                human(stats.heightmap_residual_bytes)
+            );
+        }
+        if stats.light_omitted_chunks + stats.light_kept_chunks > 0 {
+            println!(
+                "light omit        {}/{} chunks, {} raw saved",
+                stats.light_omitted_chunks,
+                stats.light_omitted_chunks + stats.light_kept_chunks,
+                human(stats.light_saved_bytes)
+            );
+            println!(
+                "light residual    {} exceptions (block {}, sky {}), {} raw -> {} coded",
+                stats.light_mismatch_values,
+                stats.light_block_mismatch_values,
+                stats.light_sky_mismatch_values,
+                human(stats.light_residual_raw_bytes),
+                human(stats.light_residual_bytes)
+            );
         }
         println!("voxel stream      {}", human(stats.vpaq_stream_bytes));
     }
@@ -258,7 +280,7 @@ fn usage() {
          \x20                            64 match, 128 two-stage SSE, 256 gradient,\n\
          \x20                            512 block class, 1024 histogram\n\
          \x20                            (default flags=60, table_shift=1)\n\
-         \x20                            bits 64..1024 are CPU-only until ported to CUDA\n\
+         \x20                            all flags are supported on the GPU\n\
          \x20 --threads <n>             CPU workers for pack/unpack (default cores, 0 serial)\n\
          \x20 --csv <path>              append one CSV row per pack/unpack/verify run\n\
          \x20                            (or set VOXC_CSV)\n\
@@ -535,6 +557,28 @@ fn main() -> ExitCode {
                         r.heightmap_omitted_chunks + r.heightmap_kept_chunks,
                         human(r.heightmap_saved_bytes),
                         human(r.heightmap_map_bytes)
+                    );
+                    println!(
+                        "heightmap residual {} exceptions, {} raw -> {} coded",
+                        r.heightmap_mismatch_values,
+                        human(r.heightmap_residual_raw_bytes),
+                        human(r.heightmap_residual_bytes)
+                    );
+                }
+                if r.light_omitted_chunks + r.light_kept_chunks > 0 {
+                    println!(
+                        "light omit        {}/{} chunks, {} raw saved",
+                        r.light_omitted_chunks,
+                        r.light_omitted_chunks + r.light_kept_chunks,
+                        human(r.light_saved_bytes)
+                    );
+                    println!(
+                        "light residual    {} exceptions (block {}, sky {}), {} raw -> {} coded",
+                        r.light_mismatch_values,
+                        r.light_block_mismatch_values,
+                        r.light_sky_mismatch_values,
+                        human(r.light_residual_raw_bytes),
+                        human(r.light_residual_bytes)
                     );
                 }
                 println!(

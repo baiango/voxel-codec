@@ -88,9 +88,9 @@ pub const ALL_FLAGS: u16 = FLAG_APM
     | FLAG_GRAD
     | FLAG_BLOCK_CLASS
     | FLAG_HIST;
-/// The CUDA model implements only the original six switches. A flag in this set
-/// must never be handed to the GPU encoder or decoder.
-pub const CPU_ONLY_FLAGS: u16 = FLAG_MATCH | FLAG_SSE2 | FLAG_GRAD | FLAG_BLOCK_CLASS | FLAG_HIST;
+/// Every model switch is implemented by both the CPU and CUDA paths. The
+/// constant remains for report compatibility; no flag is CPU-only.
+pub const CPU_ONLY_FLAGS: u16 = 0;
 
 /// Block classes used by `FLAG_BLOCK_CLASS`.
 pub const CLASS_AIR: u8 = 0;
@@ -107,6 +107,9 @@ const HIST_BUCKETS: u8 = 5;
 /// needs. The rank buckets only distinguish ranks 0, 1, 2--3, 4--7 and the
 /// rest, so the eight most frequent local indices are enough.
 const HIST_TOP: usize = 8;
+/// Flattened block-class stride of one section. The GPU path passes one of
+/// these per section, matching the 256-entry local palette limit.
+pub const SECTION_CLASSES: usize = 256;
 /// Model switches used by the default archive and as the search baseline. The
 /// APM stage and the class-mixer weights were measured to lose on this data, so
 /// they stay available to the search but are not on by default. The newer
@@ -514,8 +517,6 @@ pub struct VpaqParams {
     /// match model over the (left, below, back, run) pattern. Bit 7: two-stage
     /// SSE/APM refinement. Bit 8: 3-D gradient and edge contexts. Bit 9:
     /// block-class contexts. Bit 10: section-histogram contexts.
-    ///
-    /// Bits 6..10 are CPU-only until the CUDA kernels implement them.
     pub flags: u16,
 }
 
@@ -1433,12 +1434,12 @@ mod tests {
             .any(|p| p.flags & FLAG_BLOCK_CLASS != 0 && p.flags & FLAG_HIST != 0));
         assert!(cfgs.iter().any(|p| p.flags & FLAG_BLOCK_CLASS == 0));
         assert!(cfgs.iter().any(|p| p.flags & FLAG_HIST == 0));
-        assert!(cfgs.iter().any(|p| p.flags & CPU_ONLY_FLAGS == 0));
+        assert!(cfgs.iter().all(|p| p.gpu_compatible()));
         assert_eq!(cfgs[0].ctx_mask, 0xFFFF);
     }
 
     #[test]
-    fn cpu_only_flags_are_rejected_for_gpu() {
+    fn every_model_flag_is_gpu_compatible() {
         let gpu = VpaqParams {
             flags: DEFAULT_FLAGS,
             ..VpaqParams::default()
@@ -1450,13 +1451,14 @@ mod tests {
             FLAG_GRAD,
             FLAG_BLOCK_CLASS,
             FLAG_HIST,
-            CPU_ONLY_FLAGS,
+            ALL_FLAGS,
         ] {
             let p = VpaqParams {
                 flags: DEFAULT_FLAGS | f,
                 ..VpaqParams::default()
             };
-            assert!(!p.gpu_compatible(), "flag {f} must not be GPU-compatible");
+            assert!(p.validate());
+            assert!(p.gpu_compatible(), "flag {f} must be GPU-compatible");
         }
     }
 

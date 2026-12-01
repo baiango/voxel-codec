@@ -8,9 +8,9 @@
 //! * Every `sections[].block_states.data` long array is decoded to 4096 local
 //!   palette indices and coded with the voxel-aware PAQ model.
 //! * Everything else in the chunk NBT -- biomes, light, heightmaps, entities,
-//!   block entities, palettes -- stays in a byte-exact NBT skeleton. Heightmaps
-//!   are removed only when recomputing them from the decoded blocks reproduces
-//!   the stored bytes exactly, and are restored on unpack.
+//!   block entities, palettes -- stays in a byte-exact NBT skeleton. Standard
+//!   9-bit heightmaps are replaced by values recomputed from the decoded blocks
+//!   plus a sparse/RLE coded residual, then restored on unpack.
 //!
 //! Entropy layer:
 //! * `vpaq`: a 3-D context-mixing bitwise coder (see `vpaq.rs`, `paq.rs`).
@@ -43,7 +43,7 @@ use crate::region::{self, Header, OutChunk};
 use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS, FLAG_BLOCK_CLASS};
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 15;
+const VERSION: u8 = 17;
 const VPAQ: &str = "__data_vpaq";
 
 /// Skeleton field categories used by the instrumentation. The order is part
@@ -203,6 +203,26 @@ pub struct Stats {
     pub heightmap_saved_bytes: usize,
     /// Bytes in the compressed block-state -> heightmap mask table.
     pub heightmap_map_bytes: usize,
+    /// Stored heightmap columns that differed from the recomputed value.
+    pub heightmap_mismatch_values: usize,
+    /// Raw size of the coded heightmap residual records.
+    pub heightmap_residual_raw_bytes: usize,
+    /// Coded size of the heightmap residual stream.
+    pub heightmap_residual_bytes: usize,
+    /// Chunks with at least one standard light array recomputed and removed.
+    pub light_omitted_chunks: usize,
+    /// Chunks that kept every light array.
+    pub light_kept_chunks: usize,
+    /// Raw skeleton bytes removed by light omission.
+    pub light_saved_bytes: usize,
+    /// Stored light nibbles that differed from the recomputed value.
+    pub light_mismatch_values: usize,
+    pub light_block_mismatch_values: usize,
+    pub light_sky_mismatch_values: usize,
+    /// Raw size of the coded light residual records.
+    pub light_residual_raw_bytes: usize,
+    /// Coded size of the light residual stream.
+    pub light_residual_bytes: usize,
     /// Box count, used by the explicit `dump` experiment.
     pub boxes: usize,
     /// Bytes in the coded voxel-PAQ streams, or in the `dump` experiment.
@@ -331,6 +351,8 @@ struct ChunkRec {
     raw: bool,
     /// Bitmask of heightmap types removed from the skeleton.
     heightmap_mask: u8,
+    /// Bitmask of standard light arrays removed from section compounds.
+    light_mask: u8,
     nbt_len: u32,
     skel_len: u32,
 }
@@ -620,6 +642,7 @@ fn collect_vpaq(
     section: &mut Tag,
     indices_out: &mut Vec<u8>,
     palettes: &mut Vec<u16>,
+    classes_out: &mut Vec<u8>,
     below_out: &mut Vec<u8>,
     below: bool,
 ) -> bool {
@@ -629,15 +652,17 @@ fn collect_vpaq(
     let Tag::Compound(items) = bc else {
         return false;
     };
-    let palette_len = match items
+    let palette_list = match items
         .iter()
         .find(|(k, _)| k == "palette")
         .map(|(_, v)| v)
         .and_then(Tag::as_list)
     {
-        Some(p) if p.len() >= 2 && p.len() <= 256 => p.len(),
+        Some(p) if p.len() >= 2 && p.len() <= 256 => p,
         _ => return false,
     };
+    let palette_len = palette_list.len();
+    let classes = palette_classes(palette_list);
     let Some(data_idx) = items
         .iter()
         .position(|(k, t)| k == "data" && matches!(t, Tag::LongArray(_)))
@@ -664,6 +689,9 @@ fn collect_vpaq(
     }
     indices_out.extend_from_slice(&indices);
     palettes.push(palette_len as u16);
+    let mut padded = [0u8; crate::vpaq::SECTION_CLASSES];
+    padded[..classes.len()].copy_from_slice(&classes);
+    classes_out.extend_from_slice(&padded);
     below_out.push(below as u8);
     items[data_idx] = (VPAQ.to_string(), Tag::Byte(0));
     true
@@ -728,7 +756,7 @@ enum VoxelSource<'a> {
 
 impl VoxelSource<'_> {
     /// Whether the decoded model needs the palette's block classes. The
-    /// predecoded GPU buffer never does: those flags are CPU-only.
+    /// predecoded GPU buffer never does: the GPU pass already applied them.
     fn needs_block_classes(&self) -> bool {
         matches!(self, VoxelSource::Coded { model, .. }
             if model.params().flags & FLAG_BLOCK_CLASS != 0)
@@ -793,13 +821,16 @@ fn encode_multi(
     lib: &Path,
     indices: &[u8],
     palettes: &[u16],
+    classes: &[u8],
     below: &[u8],
     units: &[u32],
     params: &[VpaqParams],
     gpus: usize,
 ) -> io::Result<Vec<Vec<u8>>> {
     if gpus <= 1 {
-        return crate::gpu::vpaq_encode_chunks(lib, indices, palettes, below, units, params, 0);
+        return crate::gpu::vpaq_encode_chunks(
+            lib, indices, palettes, classes, below, units, params, 0,
+        );
     }
     let ranges = gpu_ranges(units, gpus);
     let parts: Vec<io::Result<Vec<Vec<u8>>>> = std::thread::scope(|scope| {
@@ -811,12 +842,14 @@ fn encode_multi(
                 let ib = units[b] as usize;
                 let idx = &indices[ia * 4096..ib * 4096];
                 let pal = &palettes[ia..ib];
+                let cls =
+                    &classes[ia * crate::vpaq::SECTION_CLASSES..ib * crate::vpaq::SECTION_CLASSES];
                 let bel = &below[ia..ib];
                 let local: Vec<u32> = units[a..=b].iter().map(|v| v - units[a]).collect();
                 let par = &params[a..b];
                 let lib = lib.to_path_buf();
                 scope.spawn(move || {
-                    crate::gpu::vpaq_encode_chunks(&lib, idx, pal, bel, &local, par, d as i32)
+                    crate::gpu::vpaq_encode_chunks(&lib, idx, pal, cls, bel, &local, par, d as i32)
                 })
             })
             .collect();
@@ -834,6 +867,7 @@ fn search_multi(
     lib: &Path,
     indices: &[u8],
     palettes: &[u16],
+    classes: &[u8],
     below: &[u8],
     units: &[u32],
     configs: &[crate::vpaq::VpaqParams],
@@ -844,13 +878,13 @@ fn search_multi(
     if sched == SearchSched::Queue {
         let devices: Vec<i32> = (0..gpus.max(1) as i32).collect();
         return crate::gpu::vpaq_search_queue(
-            lib, indices, palettes, below, units, configs, max_units, &devices,
+            lib, indices, palettes, classes, below, units, configs, max_units, &devices,
         );
     }
     let n = units.len() - 1;
     if gpus <= 1 || max_units != 0 {
         return crate::gpu::vpaq_search(
-            lib, indices, palettes, below, units, configs, max_units, 0,
+            lib, indices, palettes, classes, below, units, configs, max_units, 0,
         );
     }
     let ranges = gpu_ranges(units, gpus);
@@ -863,11 +897,13 @@ fn search_multi(
                 let ib = units[b] as usize;
                 let idx = &indices[ia * 4096..ib * 4096];
                 let pal = &palettes[ia..ib];
+                let cls =
+                    &classes[ia * crate::vpaq::SECTION_CLASSES..ib * crate::vpaq::SECTION_CLASSES];
                 let bel = &below[ia..ib];
                 let local: Vec<u32> = units[a..=b].iter().map(|v| v - units[a]).collect();
                 let lib = lib.to_path_buf();
                 scope.spawn(move || {
-                    crate::gpu::vpaq_search(&lib, idx, pal, bel, &local, configs, 0, d as i32)
+                    crate::gpu::vpaq_search(&lib, idx, pal, cls, bel, &local, configs, 0, d as i32)
                 })
             })
             .collect();
@@ -911,13 +947,16 @@ fn decode_multi(
     lib: &Path,
     streams: &[&[u8]],
     palettes: &[u16],
+    classes: &[u8],
     below: &[u8],
     units: &[u32],
     params: &[VpaqParams],
     gpus: usize,
 ) -> io::Result<Vec<u8>> {
     if gpus <= 1 {
-        return crate::gpu::vpaq_decode_chunks(lib, streams, palettes, below, units, params, 0);
+        return crate::gpu::vpaq_decode_chunks(
+            lib, streams, palettes, classes, below, units, params, 0,
+        );
     }
     let ranges = gpu_ranges(units, gpus);
     let parts: Vec<io::Result<Vec<u8>>> = std::thread::scope(|scope| {
@@ -929,6 +968,8 @@ fn decode_multi(
                 let ib = units[b] as usize;
                 let local_streams: Vec<&[u8]> = streams[a..b].to_vec();
                 let pal = &palettes[ia..ib];
+                let cls =
+                    &classes[ia * crate::vpaq::SECTION_CLASSES..ib * crate::vpaq::SECTION_CLASSES];
                 let bel = &below[ia..ib];
                 let local: Vec<u32> = units[a..=b].iter().map(|v| v - units[a]).collect();
                 let par = &params[a..b];
@@ -938,6 +979,7 @@ fn decode_multi(
                         &lib,
                         &local_streams,
                         pal,
+                        cls,
                         bel,
                         &local,
                         par,
@@ -1301,40 +1343,529 @@ fn canonical_heightmap_order(items: &[(String, Tag)]) -> bool {
     true
 }
 
-fn heightmap_matches(values: &[i32; 256], raw: &[i64]) -> Option<usize> {
-    let stored = decode_heightmap_9(raw)?;
-    for (calc, &stored) in values.iter().zip(stored.iter()) {
-        if *calc != stored as i32 {
-            return None;
-        }
-    }
-    Some(1 + 2 + 4 + raw.len() * 8)
+const LIGHT_ARRAY_BYTES: usize = 2048;
+const LIGHT_VOXELS: usize = 4096;
+const LIGHT_TYPES: usize = 2;
+const LIGHT_NAMES: [&str; LIGHT_TYPES] = ["BlockLight", "SkyLight"];
+
+#[derive(Clone, Copy, Default)]
+struct LightProps {
+    emission: u8,
+    opacity: u8,
 }
 
-/// Remove every heightmap whose recomputation matches its stored bytes.
-/// Returns `(type bitmask, raw skeleton bytes removed)`. `values` must have
-/// been computed before section data was replaced by voxel sentinels.
+fn key_base(key: &str) -> &str {
+    let base = key.split('[').next().unwrap_or(key);
+    base.strip_prefix("minecraft:").unwrap_or(base)
+}
+
+fn key_prop<'a>(key: &'a str, name: &str) -> Option<&'a str> {
+    let props = key.split_once('[')?.1.strip_suffix(']')?;
+    for prop in props.split(',') {
+        let (k, v) = prop.split_once('=')?;
+        if k == name {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn light_props(key: &str) -> LightProps {
+    let name = key_base(key);
+    let lit = key_prop(key, "lit") != Some("false");
+    let berries = key_prop(key, "berries") == Some("true");
+    let emission = match name {
+        "lava"
+        | "glowstone"
+        | "sea_lantern"
+        | "shroomlight"
+        | "jack_o_lantern"
+        | "beacon"
+        | "conduit"
+        | "end_gateway"
+        | "fire"
+        | "soul_fire"
+        | "campfire"
+        | "soul_campfire"
+        | "lantern"
+        | "soul_lantern"
+        | "respawn_anchor"
+        | "ochre_froglight"
+        | "verdant_froglight"
+        | "pearlescent_froglight" => 15,
+        "torch" | "wall_torch" => 14,
+        "cave_vines" | "cave_vines_plant" => {
+            if berries {
+                14
+            } else {
+                0
+            }
+        }
+        "crying_obsidian" => 10,
+        "soul_torch" | "soul_wall_torch" => 10,
+        "redstone_ore" | "deepslate_redstone_ore" => {
+            if lit {
+                9
+            } else {
+                0
+            }
+        }
+        "glow_lichen" => 7,
+        "redstone_torch" | "redstone_wall_torch" => {
+            if lit {
+                7
+            } else {
+                0
+            }
+        }
+        "sculk_catalyst" => 6,
+        "amethyst_cluster" => 5,
+        "magma_block" => 3,
+        "sculk_sensor" | "calibrated_sculk_sensor" => 1,
+        "light" => key_prop(key, "level")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(15),
+        _ => 0,
+    };
+
+    let opacity = if matches!(
+        name,
+        "air" | "cave_air" | "void_air" | "glass" | "tinted_glass" | "glass_pane"
+    ) || name.ends_with("_glass")
+        || name.ends_with("_glass_pane")
+        || name.contains("torch")
+        || name.ends_with("_rail")
+        || name == "rail"
+        || name.ends_with("_button")
+        || name.ends_with("_lever")
+        || name.ends_with("_pressure_plate")
+        || name.ends_with("_sign")
+        || name.ends_with("_banner")
+        || name.ends_with("_carpet")
+        || name.ends_with("_sapling")
+        || name.ends_with("_flower")
+        || name == "flower_pot"
+        || name == "ladder"
+        || name == "chain"
+        || name == "vine"
+        || name == "glow_lichen"
+        || name == "sculk_vein"
+        || name == "sugar_cane"
+        || name == "short_grass"
+        || name == "tall_grass"
+        || name == "fern"
+        || name == "large_fern"
+        || name == "dead_bush"
+        || name == "brown_mushroom"
+        || name == "red_mushroom"
+        || name == "crimson_fungus"
+        || name == "warped_fungus"
+    {
+        0
+    } else if name == "lava" {
+        15
+    } else if name == "water" || name == "bubble_column" {
+        1
+    } else if name == "ice" || name == "packed_ice" || name == "blue_ice" || name == "frosted_ice" {
+        3
+    } else if name.ends_with("_leaves")
+        || name.ends_with("_stairs")
+        || name.ends_with("_slab")
+        || name.ends_with("_fence")
+        || name.ends_with("_fence_gate")
+        || name.ends_with("_wall")
+        || name.ends_with("_door")
+        || name.ends_with("_trapdoor")
+        || name.ends_with("_pane")
+        || name == "cobweb"
+        || name == "slime_block"
+        || name == "honey_block"
+        || name == "sculk"
+    {
+        1
+    } else if name == "snow" {
+        0
+    } else {
+        15
+    };
+
+    LightProps { emission, opacity }
+}
+
+fn light_nibble(raw: &[i8], i: usize) -> u8 {
+    ((raw[i / 2] as u8) >> ((i & 1) * 4)) & 0x0f
+}
+
+fn pack_light_nibbles(values: &[u8]) -> Vec<i8> {
+    values
+        .chunks_exact(2)
+        .map(|p| (p[0] | (p[1] << 4)) as i8)
+        .collect()
+}
+
+fn push_light_neighbours(index: usize, n: usize, out: &mut [usize; 6]) -> usize {
+    let x = index % 16;
+    let z = (index / 16) % 16;
+    let mut k = 0;
+    if x > 0 {
+        out[k] = index - 1;
+        k += 1;
+    }
+    if x < 15 {
+        out[k] = index + 1;
+        k += 1;
+    }
+    if z > 0 {
+        out[k] = index - 16;
+        k += 1;
+    }
+    if z < 15 {
+        out[k] = index + 16;
+        k += 1;
+    }
+    if index >= 256 {
+        out[k] = index - 256;
+        k += 1;
+    }
+    if index + 256 < n {
+        out[k] = index + 256;
+        k += 1;
+    }
+    k
+}
+
+/// Build the per-voxel opacity/emission grid of a chunk from its block states.
+/// Returns `(lowest section Y, section count, emission, opacity)`.
+fn chunk_light_grid(doc: &nbt::Document) -> Option<(i32, usize, Vec<u8>, Vec<u8>)> {
+    let Some(sections) = doc.root.get("sections").and_then(Tag::as_list) else {
+        return Some((0, 0, Vec::new(), Vec::new()));
+    };
+    if sections.is_empty() {
+        return Some((0, 0, Vec::new(), Vec::new()));
+    }
+    let mut ys = Vec::with_capacity(sections.len());
+    for section in sections {
+        let y = section.get("Y").and_then(Tag::as_i64)?;
+        if !(-1024..=1024).contains(&y) {
+            return None;
+        }
+        ys.push(y as i32);
+    }
+    let mut sorted = ys.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    if sorted.len() != ys.len() {
+        return None;
+    }
+    let min_y = sorted[0];
+    let max_y = *sorted.last().unwrap();
+    let ny = (max_y - min_y + 1) as usize;
+    if ny > 256 {
+        return None;
+    }
+    let mut emission = vec![0u8; ny * LIGHT_VOXELS];
+    let mut opacity = vec![0u8; ny * LIGHT_VOXELS];
+    for (section, &y) in sections.iter().zip(ys.iter()) {
+        let off = (y - min_y) as usize * LIGHT_VOXELS;
+        let Some(bc) = section.get("block_states") else {
+            continue;
+        };
+        let palette = bc.get("palette").and_then(Tag::as_list)?;
+        if palette.is_empty() {
+            return None;
+        }
+        let mut props = Vec::with_capacity(palette.len());
+        for entry in palette {
+            props.push(light_props(&nbt::block_state_key(entry)?));
+        }
+        match bc.get("data").and_then(Tag::as_long_array) {
+            None => {
+                if palette.len() != 1 {
+                    return None;
+                }
+                emission[off..off + LIGHT_VOXELS].fill(props[0].emission);
+                opacity[off..off + LIGHT_VOXELS].fill(props[0].opacity);
+            }
+            Some(data) => {
+                if palette.len() < 2 {
+                    return None;
+                }
+                let bits = packed_bits(palette.len());
+                if data.len() != longs_for(bits) {
+                    return None;
+                }
+                let mut indices = [0u16; VOL];
+                if !unpack_indices(data, bits, &mut indices) {
+                    return None;
+                }
+                for (i, &idx) in indices.iter().enumerate() {
+                    let p = props.get(idx as usize)?;
+                    emission[off + i] = p.emission;
+                    opacity[off + i] = p.opacity;
+                }
+            }
+        }
+    }
+    Some((min_y, ny, emission, opacity))
+}
+
+fn propagate_light(mut light: Vec<u8>, opacity: &[u8]) -> Vec<u8> {
+    let n = light.len();
+    if n == 0 {
+        return light;
+    }
+    let mut buckets: [Vec<u32>; 16] = std::array::from_fn(|_| Vec::new());
+    for (i, &v) in light.iter().enumerate() {
+        if v > 1 {
+            buckets[v as usize].push(i as u32);
+        }
+    }
+    let mut neighbours = [0usize; 6];
+    for level in (1..=15usize).rev() {
+        while let Some(i) = buckets[level].pop() {
+            let i = i as usize;
+            if light[i] as usize != level {
+                continue;
+            }
+            let k = push_light_neighbours(i, n, &mut neighbours);
+            for &j in &neighbours[..k] {
+                if opacity[j] >= 15 {
+                    continue;
+                }
+                let dec = opacity[j].max(1) as usize;
+                let nl = level.saturating_sub(dec);
+                if nl > light[j] as usize {
+                    light[j] = nl as u8;
+                    if nl > 1 {
+                        buckets[nl].push(j as u32);
+                    }
+                }
+            }
+        }
+    }
+    light
+}
+
+fn compute_block_light(opacity: &[u8], emission: &[u8]) -> Vec<u8> {
+    propagate_light(emission.to_vec(), opacity)
+}
+
+fn compute_sky_light(opacity: &[u8], ny: usize) -> Vec<u8> {
+    let n = ny * LIGHT_VOXELS;
+    let mut light = vec![0u8; n];
+    if n == 0 {
+        return light;
+    }
+    for z in 0..16usize {
+        for x in 0..16usize {
+            for wy in (0..ny * 16).rev() {
+                let i = wy * 256 + z * 16 + x;
+                if opacity[i] != 0 {
+                    break;
+                }
+                light[i] = 15;
+            }
+        }
+    }
+    // Direct-sky cells hold 15; the common propagation fills the shadowed cells.
+    propagate_light(light, opacity)
+}
+
+fn compute_light_values(doc: &nbt::Document) -> Option<([Vec<u8>; LIGHT_TYPES], i32)> {
+    let (min_y, ny, emission, opacity) = chunk_light_grid(doc)?;
+    if ny == 0 {
+        return Some(([Vec::new(), Vec::new()], min_y));
+    }
+    let block = compute_block_light(&opacity, &emission);
+    let sky = compute_sky_light(&opacity, ny);
+    Some(([block, sky], min_y))
+}
+
+const RESIDUAL_SPARSE: u8 = 1;
+const RESIDUAL_RLE: u8 = 2;
+const RESIDUAL_DENSE: u8 = 3;
+
+#[inline]
+fn put_var_u32(out: &mut Vec<u8>, mut v: u32) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+#[inline]
+fn get_var_u32(r: &mut Rd<'_>) -> io::Result<u32> {
+    let mut v = 0u32;
+    for shift in (0..35).step_by(7) {
+        let b = r.u8()?;
+        v |= ((b & 0x7f) as u32) << shift;
+        if b & 0x80 == 0 {
+            return Ok(v);
+        }
+    }
+    Err(bad())
+}
+
+#[inline]
+fn zigzag(v: i32) -> u32 {
+    ((v << 1) ^ (v >> 31)) as u32
+}
+
+#[inline]
+fn unzigzag(v: u32) -> i32 {
+    ((v >> 1) as i32) ^ -((v & 1) as i32)
+}
+
+/// Serialise the difference between stored and recomputed 9-bit heightmap
+/// columns. Zero residuals cost one mode byte at the caller; nonzero arrays
+/// choose the smallest of a sparse exception list, an RLE of equal deltas, and
+/// a dense delta list. The whole residual stream is PAQ-coded afterwards, so
+/// repeated column positions and deltas across chunks share statistics.
+fn encode_residual(stored: &[u16; 256], computed: &[i32; 256]) -> Vec<u8> {
+    let mut diff = [0i32; 256];
+    let mut nonzero = 0usize;
+    for col in 0..256 {
+        diff[col] = stored[col] as i32 - computed[col];
+        nonzero += (diff[col] != 0) as usize;
+    }
+    if nonzero == 0 {
+        return Vec::new();
+    }
+
+    let mut sparse = Vec::new();
+    sparse.push(RESIDUAL_SPARSE);
+    put_var_u32(&mut sparse, nonzero as u32);
+    for (col, &d) in diff.iter().enumerate() {
+        if d != 0 {
+            sparse.push(col as u8);
+            put_var_u32(&mut sparse, zigzag(d));
+        }
+    }
+
+    let mut rle = Vec::new();
+    rle.push(RESIDUAL_RLE);
+    let mut runs = Vec::new();
+    let mut col = 0usize;
+    while col < 256 {
+        let d = diff[col];
+        let start = col;
+        col += 1;
+        while col < 256 && diff[col] == d {
+            col += 1;
+        }
+        runs.push((col - start, d));
+    }
+    put_var_u32(&mut rle, runs.len() as u32);
+    for (len, d) in runs {
+        put_var_u32(&mut rle, len as u32);
+        put_var_u32(&mut rle, zigzag(d));
+    }
+
+    let mut dense = Vec::with_capacity(1 + 256);
+    dense.push(RESIDUAL_DENSE);
+    for &d in &diff {
+        put_var_u32(&mut dense, zigzag(d));
+    }
+
+    if rle.len() < sparse.len() && rle.len() <= dense.len() {
+        rle
+    } else if dense.len() < sparse.len() {
+        dense
+    } else {
+        sparse
+    }
+}
+
+fn apply_residual(values: &mut [i32; 256], record: &mut Rd<'_>) -> Result<usize, String> {
+    let mode = record.u8().map_err(|e| e.to_string())?;
+    let mut changed = 0usize;
+    match mode {
+        RESIDUAL_SPARSE => {
+            let n = get_var_u32(record).map_err(|e| e.to_string())? as usize;
+            if n > 256 {
+                return Err("bad sparse heightmap residual".into());
+            }
+            for _ in 0..n {
+                let col = record.u8().map_err(|e| e.to_string())? as usize;
+                let d = unzigzag(get_var_u32(record).map_err(|e| e.to_string())?);
+                values[col] = values[col]
+                    .checked_add(d)
+                    .ok_or("heightmap residual overflow")?;
+                changed += 1;
+            }
+        }
+        RESIDUAL_RLE => {
+            let runs = get_var_u32(record).map_err(|e| e.to_string())? as usize;
+            let mut col = 0usize;
+            for _ in 0..runs {
+                let len = get_var_u32(record).map_err(|e| e.to_string())? as usize;
+                let d = unzigzag(get_var_u32(record).map_err(|e| e.to_string())?);
+                let end = col.checked_add(len).ok_or("bad heightmap RLE")?;
+                if end > 256 {
+                    return Err("bad heightmap RLE".into());
+                }
+                for value in &mut values[col..end] {
+                    *value = value.checked_add(d).ok_or("heightmap residual overflow")?;
+                }
+                changed += (d != 0) as usize * len;
+                col = end;
+            }
+            if col != 256 {
+                return Err("heightmap RLE does not cover 256 columns".into());
+            }
+        }
+        RESIDUAL_DENSE => {
+            for value in values.iter_mut() {
+                let d = unzigzag(get_var_u32(record).map_err(|e| e.to_string())?);
+                *value = value.checked_add(d).ok_or("heightmap residual overflow")?;
+                changed += (d != 0) as usize;
+            }
+        }
+        _ => return Err("bad heightmap residual mode".into()),
+    }
+    Ok(changed)
+}
+
+/// Replace every standard 9-bit heightmap with a recomputation plus a residual
+/// record. Returns `(type bitmask, raw skeleton bytes removed, residual record,
+/// mismatching columns)`. Nonstandard keys stay untouched, and explicit
+/// insertion positions preserve key order when the compound is not in canonical
+/// form. `values` must have been computed before section data was replaced by
+/// voxel sentinels.
 fn omit_heightmaps(
     doc: &mut nbt::Document,
     values: &[[i32; 256]; HEIGHTMAP_COUNT],
-) -> Option<(u8, usize)> {
+) -> Option<(u8, usize, Vec<u8>, usize)> {
     let Some(Tag::Compound(items)) = doc.root.get_mut("Heightmaps") else {
         return None;
     };
-    if !canonical_heightmap_order(items) {
-        return None;
+    let canonical = canonical_heightmap_order(items);
+    let original_len = items.len();
+    let mut occurrences = [0u8; HEIGHTMAP_COUNT];
+    for (key, _) in items.iter() {
+        if let Some(ty) = heightmap_rank(key) {
+            occurrences[ty] += 1;
+        }
     }
+
     let mut mask = 0u8;
     let mut saved = 0usize;
-    let mut kept = Vec::with_capacity(items.len());
-    for (key, value) in std::mem::take(items) {
+    let mut positions = [0u8; HEIGHTMAP_COUNT];
+    let mut stored = [None::<[u16; 256]>; HEIGHTMAP_COUNT];
+    let mut kept = Vec::with_capacity(original_len);
+    for (pos, (key, value)) in std::mem::take(items).into_iter().enumerate() {
         let mut removed = false;
         if let Some(ty) = heightmap_rank(&key) {
-            if let Tag::LongArray(raw) = &value {
-                if let Some(bytes) = heightmap_matches(&values[ty], raw) {
-                    mask |= 1 << ty;
-                    saved += bytes + key.len();
-                    removed = true;
+            if occurrences[ty] == 1 {
+                if let Tag::LongArray(raw) = &value {
+                    if let Some(arr) = decode_heightmap_9(raw) {
+                        mask |= 1 << ty;
+                        positions[ty] = pos as u8;
+                        stored[ty] = Some(arr);
+                        saved += 1 + 2 + key.len() + 4 + raw.len() * 8;
+                        removed = true;
+                    }
                 }
             }
         }
@@ -1344,36 +1875,134 @@ fn omit_heightmaps(
     }
     *items = kept;
     if mask == 0 {
-        None
-    } else {
-        Some((mask, saved))
+        return None;
     }
-}
 
-/// Reinsert omitted heightmaps at their canonical positions.
-fn restore_heightmaps(
-    doc: &mut nbt::Document,
-    mask: u8,
-    model: &HeightmapModel,
-) -> Result<(), String> {
-    if mask == 0 {
-        return Ok(());
+    let mut record = Vec::new();
+    if canonical {
+        record.push(0);
+    } else {
+        record.push(1);
+        for ty in 0..HEIGHTMAP_COUNT {
+            if mask & (1 << ty) != 0 {
+                record.push(positions[ty]);
+            }
+        }
     }
-    let values = compute_heightmap_values(doc, model).ok_or("cannot recompute heightmaps")?;
-    let Some(Tag::Compound(items)) = doc.root.get_mut("Heightmaps") else {
-        return Err("heightmaps were omitted but Heightmaps is missing".into());
-    };
+
+    let mut nonzero_mask = 0u8;
+    let mut payloads = Vec::with_capacity(HEIGHTMAP_COUNT);
+    let mut mismatches = 0usize;
     for ty in 0..HEIGHTMAP_COUNT {
         if mask & (1 << ty) == 0 {
             continue;
         }
-        let raw = pack_heightmap_9(&values[ty]).ok_or("recomputed heightmap is out of range")?;
-        let pos = items
-            .iter()
-            .position(|(key, _)| heightmap_rank(key).is_some_and(|rank| rank > ty))
-            .unwrap_or(items.len());
-        items.insert(pos, (HEIGHTMAP_ORDER[ty].to_string(), Tag::LongArray(raw)));
+        let arr = stored[ty].expect("removed heightmap has stored values");
+        let payload = encode_residual(&arr, &values[ty]);
+        if !payload.is_empty() {
+            nonzero_mask |= 1 << ty;
+            for (col, &v) in arr.iter().enumerate() {
+                mismatches += (v as i32 != values[ty][col]) as usize;
+            }
+            payloads.push((ty, payload));
+        }
     }
+    record.push(nonzero_mask);
+    for (_, payload) in payloads {
+        record.extend_from_slice(&payload);
+    }
+    Some((mask, saved, record, mismatches))
+}
+
+/// Reinsert omitted heightmaps with their recomputed values and coded residual.
+fn restore_heightmaps(
+    doc: &mut nbt::Document,
+    mask: u8,
+    model: &HeightmapModel,
+    record: &[u8],
+) -> Result<(), String> {
+    if mask == 0 {
+        return Ok(());
+    }
+    let mut values = compute_heightmap_values(doc, model).ok_or("cannot recompute heightmaps")?;
+    let mut r = Rd::new(record);
+    let order = r.u8().map_err(|e| e.to_string())?;
+    let mut positions = [0u8; HEIGHTMAP_COUNT];
+    match order {
+        0 => {}
+        1 => {
+            for ty in 0..HEIGHTMAP_COUNT {
+                if mask & (1 << ty) != 0 {
+                    positions[ty] = r.u8().map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        _ => return Err("bad heightmap order mode".into()),
+    }
+    let nonzero = r.u8().map_err(|e| e.to_string())?;
+    if nonzero & !mask != 0 {
+        return Err("heightmap residual for a kept field".into());
+    }
+    for ty in 0..HEIGHTMAP_COUNT {
+        if nonzero & (1 << ty) != 0 {
+            apply_residual(&mut values[ty], &mut r)?;
+        }
+    }
+    if r.p != record.len() {
+        return Err("trailing heightmap residual bytes".into());
+    }
+
+    let Some(Tag::Compound(items)) = doc.root.get_mut("Heightmaps") else {
+        return Err("heightmaps were omitted but Heightmaps is missing".into());
+    };
+    let mut rebuilt = Vec::with_capacity(items.len() + mask.count_ones() as usize);
+    match order {
+        0 => {
+            let mut remaining = std::mem::take(items);
+            for ty in 0..HEIGHTMAP_COUNT {
+                if mask & (1 << ty) == 0 {
+                    continue;
+                }
+                let raw =
+                    pack_heightmap_9(&values[ty]).ok_or("recomputed heightmap is out of range")?;
+                let pos = remaining
+                    .iter()
+                    .position(|(key, _)| heightmap_rank(key).is_some_and(|rank| rank > ty))
+                    .unwrap_or(remaining.len());
+                remaining.insert(pos, (HEIGHTMAP_ORDER[ty].to_string(), Tag::LongArray(raw)));
+            }
+            rebuilt = remaining;
+        }
+        1 => {
+            let mut removed: Vec<(usize, usize)> = (0..HEIGHTMAP_COUNT)
+                .filter(|&ty| mask & (1 << ty) != 0)
+                .map(|ty| (positions[ty] as usize, ty))
+                .collect();
+            removed.sort_by_key(|(pos, _)| *pos);
+            let original_len = removed.len() + items.len();
+            let mut remaining = std::mem::take(items).into_iter();
+            let mut next_removed = 0usize;
+            for pos in 0..original_len {
+                if next_removed < removed.len() && removed[next_removed].0 == pos {
+                    let ty = removed[next_removed].1;
+                    let raw = pack_heightmap_9(&values[ty])
+                        .ok_or("recomputed heightmap is out of range")?;
+                    rebuilt.push((HEIGHTMAP_ORDER[ty].to_string(), Tag::LongArray(raw)));
+                    next_removed += 1;
+                } else {
+                    let Some(item) = remaining.next() else {
+                        return Err("heightmap insertion position is out of range".into());
+                    };
+                    rebuilt.push(item);
+                }
+            }
+            if next_removed != removed.len() || remaining.next().is_some() {
+                return Err("heightmap insertion positions do not match".into());
+            }
+        }
+        _ => return Err("bad heightmap order mode".into()),
+    }
+    *items = rebuilt;
     Ok(())
 }
 
@@ -1381,6 +2010,297 @@ fn restore_heightmaps(
 /// decodable heightmap. A bit is set only when the key was seen at that
 /// heightmap's stored boundary and never above one. Conflicts stay out; those
 /// chunks simply keep their original bytes.
+fn light_rank(key: &str) -> Option<usize> {
+    LIGHT_NAMES.iter().position(|name| *name == key)
+}
+
+fn choose_light_payload(sparse: Vec<u8>, rle: Vec<u8>, dense: Vec<u8>) -> Vec<u8> {
+    if rle.len() < sparse.len() && rle.len() <= dense.len() {
+        rle
+    } else if dense.len() < sparse.len() {
+        dense
+    } else {
+        sparse
+    }
+}
+
+/// Residual for one 2048-byte light array (4096 nibbles). Zero arrays cost one
+/// mode byte; excess light is coded as sparse columns, equal-value runs, or a
+/// dense delta list, whichever is smallest before the PAQ pass.
+fn encode_light_residual(raw: &[i8], computed: &[u8]) -> (Vec<u8>, usize) {
+    debug_assert_eq!(raw.len(), LIGHT_ARRAY_BYTES);
+    debug_assert_eq!(computed.len(), LIGHT_VOXELS);
+    let mut diff = Vec::with_capacity(LIGHT_VOXELS);
+    let mut nonzero = 0usize;
+    for (i, &value) in computed.iter().enumerate() {
+        let d = light_nibble(raw, i) as i32 - value as i32;
+        nonzero += (d != 0) as usize;
+        diff.push(d);
+    }
+    if nonzero == 0 {
+        return (vec![0], 0);
+    }
+
+    let mut sparse = Vec::new();
+    sparse.push(RESIDUAL_SPARSE);
+    put_var_u32(&mut sparse, nonzero as u32);
+    for (i, &d) in diff.iter().enumerate() {
+        if d != 0 {
+            put_var_u32(&mut sparse, i as u32);
+            put_var_u32(&mut sparse, zigzag(d));
+        }
+    }
+
+    let mut rle = Vec::new();
+    rle.push(RESIDUAL_RLE);
+    let mut runs = Vec::new();
+    let mut i = 0usize;
+    while i < diff.len() {
+        let d = diff[i];
+        let start = i;
+        i += 1;
+        while i < diff.len() && diff[i] == d {
+            i += 1;
+        }
+        runs.push((i - start, d));
+    }
+    put_var_u32(&mut rle, runs.len() as u32);
+    for (len, d) in runs {
+        put_var_u32(&mut rle, len as u32);
+        put_var_u32(&mut rle, zigzag(d));
+    }
+
+    let mut dense = Vec::with_capacity(1 + LIGHT_VOXELS);
+    dense.push(RESIDUAL_DENSE);
+    for &d in &diff {
+        put_var_u32(&mut dense, zigzag(d));
+    }
+
+    (choose_light_payload(sparse, rle, dense), nonzero)
+}
+
+fn apply_light_residual(values: &mut [u8], record: &mut Rd<'_>) -> Result<(), String> {
+    let mode = record.u8().map_err(|e| e.to_string())?;
+    let add = |value: u8, d: i32| -> Result<u8, String> {
+        let v = value as i32 + d;
+        if (0..=15).contains(&v) {
+            Ok(v as u8)
+        } else {
+            Err("light residual out of range".into())
+        }
+    };
+    match mode {
+        0 => {}
+        RESIDUAL_SPARSE => {
+            let n = get_var_u32(record).map_err(|e| e.to_string())? as usize;
+            if n > values.len() {
+                return Err("bad sparse light residual".into());
+            }
+            for _ in 0..n {
+                let i = get_var_u32(record).map_err(|e| e.to_string())? as usize;
+                let d = unzigzag(get_var_u32(record).map_err(|e| e.to_string())?);
+                if i >= values.len() {
+                    return Err("sparse light residual index out of range".into());
+                }
+                values[i] = add(values[i], d)?;
+            }
+        }
+        RESIDUAL_RLE => {
+            let runs = get_var_u32(record).map_err(|e| e.to_string())? as usize;
+            let mut i = 0usize;
+            for _ in 0..runs {
+                let len = get_var_u32(record).map_err(|e| e.to_string())? as usize;
+                let d = unzigzag(get_var_u32(record).map_err(|e| e.to_string())?);
+                let end = i.checked_add(len).ok_or("bad light RLE")?;
+                if end > values.len() {
+                    return Err("bad light RLE".into());
+                }
+                for value in &mut values[i..end] {
+                    *value = add(*value, d)?;
+                }
+                i = end;
+            }
+            if i != values.len() {
+                return Err("light RLE does not cover the array".into());
+            }
+        }
+        RESIDUAL_DENSE => {
+            for value in values.iter_mut() {
+                let d = unzigzag(get_var_u32(record).map_err(|e| e.to_string())?);
+                *value = add(*value, d)?;
+            }
+        }
+        _ => return Err("bad light residual mode".into()),
+    }
+    Ok(())
+}
+
+/// Remove standard 2048-byte light arrays from every section and return the
+/// chunk's `(type mask, raw saved, record, mismatching nibbles)`.
+fn omit_light(
+    doc: &mut nbt::Document,
+    values: &[Vec<u8>; LIGHT_TYPES],
+    min_section_y: i32,
+) -> Option<(u8, usize, Vec<u8>, [usize; LIGHT_TYPES])> {
+    let ys: Vec<i32> = doc
+        .root
+        .get("sections")
+        .and_then(Tag::as_list)?
+        .iter()
+        .map(|section| section.get("Y").and_then(Tag::as_i64).map(|y| y as i32))
+        .collect::<Option<Vec<_>>>()?;
+    let sections = doc.root.get_mut("sections").and_then(Tag::as_list_mut)?;
+    if sections.len() != ys.len() {
+        return None;
+    }
+
+    let mut fields: [Vec<(usize, usize)>; LIGHT_TYPES] = std::array::from_fn(|_| Vec::new());
+    let mut payloads: [Vec<u8>; LIGHT_TYPES] = std::array::from_fn(|_| Vec::new());
+    let mut mask = 0u8;
+    let mut saved = 0usize;
+    let mut mismatches = [0usize; LIGHT_TYPES];
+
+    for (si, section) in sections.iter_mut().enumerate() {
+        let Tag::Compound(items) = section else {
+            continue;
+        };
+        let mut counts = [0u8; LIGHT_TYPES];
+        for (key, _) in items.iter() {
+            if let Some(ty) = light_rank(key) {
+                counts[ty] += 1;
+            }
+        }
+        let off = (ys[si] - min_section_y) as usize * LIGHT_VOXELS;
+        if off + LIGHT_VOXELS > values[0].len() {
+            return None;
+        }
+        let mut kept = Vec::with_capacity(items.len());
+        for (pos, (key, value)) in std::mem::take(items).into_iter().enumerate() {
+            let mut removed = false;
+            if let Some(ty) = light_rank(&key) {
+                if counts[ty] == 1 {
+                    if let Tag::ByteArray(raw) = &value {
+                        if raw.len() == LIGHT_ARRAY_BYTES {
+                            let (payload, changed) =
+                                encode_light_residual(raw, &values[ty][off..off + LIGHT_VOXELS]);
+                            fields[ty].push((si, pos));
+                            payloads[ty].extend_from_slice(&payload);
+                            mask |= 1 << ty;
+                            saved += 1 + 2 + key.len() + 4 + raw.len();
+                            mismatches[ty] += changed;
+                            removed = true;
+                        }
+                    }
+                }
+            }
+            if !removed {
+                kept.push((key, value));
+            }
+        }
+        *items = kept;
+    }
+    if mask == 0 {
+        return None;
+    }
+
+    let mut record = Vec::new();
+    record.push(mask);
+    for ty in 0..LIGHT_TYPES {
+        if mask & (1 << ty) == 0 {
+            continue;
+        }
+        put_var_u32(&mut record, fields[ty].len() as u32);
+        for &(si, pos) in &fields[ty] {
+            put_var_u32(&mut record, si as u32);
+            put_var_u32(&mut record, pos as u32);
+        }
+    }
+    for ty in 0..LIGHT_TYPES {
+        if mask & (1 << ty) != 0 {
+            record.extend_from_slice(&payloads[ty]);
+        }
+    }
+    Some((mask, saved, record, mismatches))
+}
+
+/// Recompute both light types, apply the per-section residual, and put each
+/// array back at its original position inside the section compound.
+fn restore_light(doc: &mut nbt::Document, record: &[u8]) -> Result<(), String> {
+    let Some((values, min_y)) = compute_light_values(doc) else {
+        return Err("cannot recompute light".into());
+    };
+    let ys: Vec<i32> = doc
+        .root
+        .get("sections")
+        .and_then(Tag::as_list)
+        .ok_or("light sections missing")?
+        .iter()
+        .map(|section| {
+            section
+                .get("Y")
+                .and_then(Tag::as_i64)
+                .map(|y| y as i32)
+                .ok_or("bad section Y")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut r = Rd::new(record);
+    let mask = r.u8().map_err(|e| e.to_string())?;
+    if mask & !((1 << LIGHT_TYPES) - 1) != 0 {
+        return Err("bad light residual mask".into());
+    }
+    let mut metas: [Vec<(usize, usize)>; LIGHT_TYPES] = std::array::from_fn(|_| Vec::new());
+    for ty in 0..LIGHT_TYPES {
+        if mask & (1 << ty) == 0 {
+            continue;
+        }
+        let n = get_var_u32(&mut r).map_err(|e| e.to_string())? as usize;
+        metas[ty].reserve(n);
+        for _ in 0..n {
+            let si = get_var_u32(&mut r).map_err(|e| e.to_string())? as usize;
+            let pos = get_var_u32(&mut r).map_err(|e| e.to_string())? as usize;
+            if si >= ys.len() {
+                return Err("light section index out of range".into());
+            }
+            metas[ty].push((si, pos));
+        }
+    }
+    let mut inserts: Vec<(usize, usize, usize, Vec<i8>)> = Vec::new();
+    for ty in 0..LIGHT_TYPES {
+        if mask & (1 << ty) == 0 {
+            continue;
+        }
+        for &(si, pos) in &metas[ty] {
+            let off = (ys[si] - min_y) as usize * LIGHT_VOXELS;
+            if off + LIGHT_VOXELS > values[ty].len() {
+                return Err("light section outside recomputed grid".into());
+            }
+            let mut arr = values[ty][off..off + LIGHT_VOXELS].to_vec();
+            apply_light_residual(&mut arr, &mut r)?;
+            inserts.push((si, pos, ty, pack_light_nibbles(&arr)));
+        }
+    }
+    if r.p != record.len() {
+        return Err("trailing light residual bytes".into());
+    }
+    inserts.sort_by_key(|(si, pos, _, _)| (*si, *pos));
+    let sections = doc
+        .root
+        .get_mut("sections")
+        .and_then(Tag::as_list_mut)
+        .ok_or("light sections missing")?;
+    for (si, pos, ty, payload) in inserts {
+        let Tag::Compound(items) = &mut sections[si] else {
+            return Err("light section is not a compound".into());
+        };
+        if pos > items.len() {
+            return Err("light insertion position out of range".into());
+        }
+        items.insert(pos, (LIGHT_NAMES[ty].to_string(), Tag::ByteArray(payload)));
+    }
+    Ok(())
+}
+
 fn train_heightmap_model(
     raw_regions: &[(i32, i32, region::RawRegion)],
     threads: usize,
@@ -1460,17 +2380,36 @@ fn train_heightmap_chunk(
 /// Result of turning one raw chunk into a skeleton plus (optionally) its coded
 /// voxel stream or the indices the GPU path needs. Every field is produced
 /// independently of the other chunks, so a worker can own one of these.
+#[derive(Default)]
+struct HeightmapOut {
+    present: bool,
+    saved: usize,
+    /// Per-chunk order metadata and residual records, empty when no standard
+    /// heightmap was removed. The global stream prepends each record's length.
+    residual: Vec<u8>,
+    mismatches: usize,
+}
+
+#[derive(Default)]
+struct LightOut {
+    present: bool,
+    saved: usize,
+    residual: Vec<u8>,
+    mismatches: [usize; LIGHT_TYPES],
+}
+
 struct ChunkOut {
     rec: ChunkRec,
     skel: Vec<u8>,
     cat_ranges: CatRanges,
-    heightmap_present: bool,
-    heightmap_saved: usize,
+    heightmap: HeightmapOut,
+    light: LightOut,
     /// Range-coded stream for the CPU chunk scope. A region-scope stream is
     /// shared by all of a region's chunks and returned by `encode_region_cpu`.
     stream: Option<Vec<u8>>,
     vpaq_indices: Vec<u8>,
     vpaq_palettes: Vec<u16>,
+    vpaq_classes: Vec<u8>,
     vpaq_below: Vec<u8>,
 }
 
@@ -1481,7 +2420,7 @@ fn rewrite_chunk<F>(
     chunk: &region::RawChunk,
     model: &HeightmapModel,
     mut code: F,
-) -> (ChunkRec, Vec<u8>, CatRanges, bool, usize)
+) -> (ChunkRec, Vec<u8>, CatRanges, HeightmapOut, LightOut)
 where
     F: FnMut(&mut Vec<Tag>),
 {
@@ -1490,6 +2429,7 @@ where
         compression: chunk.compression,
         raw: true,
         heightmap_mask: 0,
+        light_mask: 0,
         nbt_len: chunk.nbt.len() as u32,
         skel_len: 0,
     };
@@ -1503,31 +2443,65 @@ where
         // Heightmaps are recomputed from the original block data, before the
         // callback replaces coded sections with voxel sentinels.
         let recomputed = compute_heightmap_values(&doc, model);
+        let recomputed_light = compute_light_values(&doc);
         let heightmap_present = HEIGHTMAP_ORDER.iter().any(|ty| {
             doc.root
                 .get("Heightmaps")
                 .and_then(|h| h.get(*ty))
                 .is_some()
         });
+        let light_present =
+            doc.root
+                .get("sections")
+                .and_then(Tag::as_list)
+                .is_some_and(|sections| {
+                    sections
+                        .iter()
+                        .any(|section| LIGHT_NAMES.iter().any(|name| section.get(name).is_some()))
+                });
         if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
             code(sections);
         }
-        let mut heightmap_saved = 0;
+        let mut heightmap = HeightmapOut {
+            present: heightmap_present,
+            ..HeightmapOut::default()
+        };
         if let Some(values) = recomputed {
-            if let Some((mask, saved)) = omit_heightmaps(&mut doc, &values) {
+            if let Some((mask, saved, residual, mismatches)) = omit_heightmaps(&mut doc, &values) {
                 rec.heightmap_mask = mask;
-                heightmap_saved = saved;
+                heightmap.saved = saved;
+                heightmap.residual = residual;
+                heightmap.mismatches = mismatches;
+            }
+        }
+        let mut light = LightOut {
+            present: light_present,
+            ..LightOut::default()
+        };
+        if let Some((values, min_y)) = recomputed_light {
+            if let Some((mask, saved, residual, mismatches)) = omit_light(&mut doc, &values, min_y)
+            {
+                rec.light_mask = mask;
+                light.saved = saved;
+                light.residual = residual;
+                light.mismatches = mismatches;
             }
         }
         let (skel, cat_ranges) = write_skeleton_categorized(&doc);
         rec.raw = false;
         rec.skel_len = skel.len() as u32;
-        (rec, skel, cat_ranges, heightmap_present, heightmap_saved)
+        (rec, skel, cat_ranges, heightmap, light)
     } else {
         rec.skel_len = chunk.nbt.len() as u32;
         let mut cat_ranges = empty_cat_ranges();
         cat_ranges[CAT_OTHER].push((0, chunk.nbt.len() as u32));
-        (rec, chunk.nbt.clone(), cat_ranges, false, 0)
+        (
+            rec,
+            chunk.nbt.clone(),
+            cat_ranges,
+            HeightmapOut::default(),
+            LightOut::default(),
+        )
     }
 }
 
@@ -1539,25 +2513,25 @@ fn encode_chunk_cpu(
 ) -> ChunkOut {
     let mut vpaq_model = crate::vpaq::VoxelModel::with_params(params);
     let mut enc = RangeEncoder::new();
-    let (rec, skel, cat_ranges, heightmap_present, heightmap_saved) =
-        rewrite_chunk(chunk, model, |sections| {
-            let mut below = BelowTracker::default();
-            for section in sections {
-                let y = section_y(section);
-                let layer = below.layer(y);
-                let top = plan_vpaq(section, &mut vpaq_model, &mut enc, layer);
-                below.advance(y, top);
-            }
-        });
+    let (rec, skel, cat_ranges, heightmap, light) = rewrite_chunk(chunk, model, |sections| {
+        let mut below = BelowTracker::default();
+        for section in sections {
+            let y = section_y(section);
+            let layer = below.layer(y);
+            let top = plan_vpaq(section, &mut vpaq_model, &mut enc, layer);
+            below.advance(y, top);
+        }
+    });
     ChunkOut {
         rec,
         skel,
         cat_ranges,
-        heightmap_present,
-        heightmap_saved,
+        heightmap,
+        light,
         stream: Some(enc.finish()),
         vpaq_indices: Vec::new(),
         vpaq_palettes: Vec::new(),
+        vpaq_classes: Vec::new(),
         vpaq_below: Vec::new(),
     }
 }
@@ -1575,7 +2549,7 @@ fn encode_region_cpu(
     let out = chunks
         .iter()
         .map(|chunk| {
-            let (rec, skel, cat_ranges, heightmap_present, heightmap_saved) =
+            let (rec, skel, cat_ranges, heightmap, light) =
                 rewrite_chunk(chunk, model, |sections| {
                     let mut below = BelowTracker::default();
                     for section in sections {
@@ -1589,11 +2563,12 @@ fn encode_region_cpu(
                 rec,
                 skel,
                 cat_ranges,
-                heightmap_present,
-                heightmap_saved,
+                heightmap,
+                light,
                 stream: None,
                 vpaq_indices: Vec::new(),
                 vpaq_palettes: Vec::new(),
+                vpaq_classes: Vec::new(),
                 vpaq_below: Vec::new(),
             }
         })
@@ -1607,34 +2582,36 @@ fn encode_region_cpu(
 fn collect_chunk_gpu(chunk: &region::RawChunk, model: &HeightmapModel) -> ChunkOut {
     let mut indices = Vec::new();
     let mut palettes = Vec::new();
+    let mut classes = Vec::new();
     let mut below_flags = Vec::new();
-    let (rec, skel, cat_ranges, heightmap_present, heightmap_saved) =
-        rewrite_chunk(chunk, model, |sections| {
-            let mut prev_y = None;
-            let mut prev_coded = false;
-            for section in sections {
-                let y = section_y(section);
-                let below = prev_coded && matches!((prev_y, y), (Some(p), Some(c)) if p + 1 == c);
-                let coded = collect_vpaq(
-                    section,
-                    &mut indices,
-                    &mut palettes,
-                    &mut below_flags,
-                    below,
-                );
-                prev_y = y;
-                prev_coded = coded;
-            }
-        });
+    let (rec, skel, cat_ranges, heightmap, light) = rewrite_chunk(chunk, model, |sections| {
+        let mut prev_y = None;
+        let mut prev_coded = false;
+        for section in sections {
+            let y = section_y(section);
+            let below = prev_coded && matches!((prev_y, y), (Some(p), Some(c)) if p + 1 == c);
+            let coded = collect_vpaq(
+                section,
+                &mut indices,
+                &mut palettes,
+                &mut classes,
+                &mut below_flags,
+                below,
+            );
+            prev_y = y;
+            prev_coded = coded;
+        }
+    });
     ChunkOut {
         rec,
         skel,
         cat_ranges,
-        heightmap_present,
-        heightmap_saved,
+        heightmap,
+        light,
         stream: None,
         vpaq_indices: indices,
         vpaq_palettes: palettes,
+        vpaq_classes: classes,
         vpaq_below: below_flags,
     }
 }
@@ -1891,16 +2868,6 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         .collect();
 
     let gpu_chunk = opts.gpu && opts.paq_scope == PaqScope::Chunk;
-    if gpu_chunk && opts.vpaq_params.flags & CPU_ONLY_FLAGS != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "voxel-PAQ flags {:#x} are CPU-only (match/SSE2/gradient/block-class/histogram); \
-                 the CUDA model does not implement them yet. Drop --gpu-lib to encode on the CPU.",
-                opts.vpaq_params.flags & CPU_ONLY_FLAGS
-            ),
-        ));
-    }
     #[cfg(not(feature = "cuda"))]
     if gpu_chunk {
         return Err(io::Error::new(
@@ -1982,8 +2949,11 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let mut vpaq_streams: Vec<Vec<u8>> = Vec::new();
     let mut vpaq_indices: Vec<u8> = Vec::new();
     let mut vpaq_palettes: Vec<u16> = Vec::new();
+    let mut vpaq_classes: Vec<u8> = Vec::new();
     let mut vpaq_below: Vec<u8> = Vec::new();
     let mut vpaq_chunk_sections: Vec<u32> = vec![0];
+    let mut heightmap_residual_blob: Vec<u8> = Vec::new();
+    let mut light_residual_blob: Vec<u8> = Vec::new();
 
     for (ri, (x, z, raw)) in raw_regions.iter().enumerate() {
         let first_chunk = chunks.len() as u32;
@@ -1995,12 +2965,31 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                     stats.skeleton_cat_raw[cat] += len as usize;
                 }
             }
-            if out.heightmap_present {
+            if out.heightmap.present {
                 if out.rec.heightmap_mask != 0 {
                     stats.heightmap_omitted_chunks += 1;
-                    stats.heightmap_saved_bytes += out.heightmap_saved;
+                    stats.heightmap_saved_bytes += out.heightmap.saved;
+                    stats.heightmap_mismatch_values += out.heightmap.mismatches;
+                    put_var_u32(
+                        &mut heightmap_residual_blob,
+                        out.heightmap.residual.len() as u32,
+                    );
+                    heightmap_residual_blob.extend_from_slice(&out.heightmap.residual);
                 } else {
                     stats.heightmap_kept_chunks += 1;
+                }
+            }
+            if out.light.present {
+                if out.rec.light_mask != 0 {
+                    stats.light_omitted_chunks += 1;
+                    stats.light_saved_bytes += out.light.saved;
+                    stats.light_block_mismatch_values += out.light.mismatches[0];
+                    stats.light_sky_mismatch_values += out.light.mismatches[1];
+                    stats.light_mismatch_values += out.light.mismatches.iter().sum::<usize>();
+                    put_var_u32(&mut light_residual_blob, out.light.residual.len() as u32);
+                    light_residual_blob.extend_from_slice(&out.light.residual);
+                } else {
+                    stats.light_kept_chunks += 1;
                 }
             }
             skeleton_blob.extend_from_slice(&out.skel);
@@ -2008,6 +2997,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
             chunks.push(out.rec);
             vpaq_indices.extend_from_slice(&out.vpaq_indices);
             vpaq_palettes.extend_from_slice(&out.vpaq_palettes);
+            vpaq_classes.extend_from_slice(&out.vpaq_classes);
             vpaq_below.extend_from_slice(&out.vpaq_below);
             vpaq_chunk_sections.push(vpaq_palettes.len() as u32);
             if let Some(stream) = out.stream {
@@ -2066,22 +3056,14 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 // many of those jobs run at once. 64 configs is already
                 // enough diversity for this model family.
                 let want = opts.vpaq_search as usize;
-                // The CUDA kernels only implement the original six switches.
-                // Keep the CPU-only flags out of the GPU search rather than
-                // emitting a stream the CPU could not reproduce.
-                let configs: Vec<VpaqParams> = crate::vpaq::search_configs(want, seed)
-                    .into_iter()
-                    .map(|mut p| {
-                        p.flags &= !CPU_ONLY_FLAGS;
-                        p
-                    })
-                    .collect();
+                let configs: Vec<VpaqParams> = crate::vpaq::search_configs(want, seed);
                 let util = start_gpu_util();
                 let search_started = Instant::now();
                 let search_res = search_multi(
                     &lib,
                     &vpaq_indices,
                     &vpaq_palettes,
+                    &vpaq_classes,
                     &vpaq_below,
                     &vpaq_units,
                     &configs,
@@ -2202,6 +3184,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 &lib,
                 &vpaq_indices,
                 &vpaq_palettes,
+                &vpaq_classes,
                 &vpaq_below,
                 &vpaq_units,
                 &vpaq_chunk_params,
@@ -2215,6 +3198,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                     &lib,
                     &vpaq_indices,
                     &vpaq_palettes,
+                    &vpaq_classes,
                     &vpaq_below,
                     &vpaq_units,
                     &base_params,
@@ -2295,6 +3279,25 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     };
     stats.heightmap_map_bytes = 4 + heightmap_table.len();
 
+    // Residual records are mostly zero or tiny, but a few chunks can have a
+    // completely different stored array. One PAQ stream shares the repeated
+    // column positions and deltas across the whole archive.
+    stats.heightmap_residual_raw_bytes = heightmap_residual_blob.len();
+    let heightmap_residual_z = if heightmap_residual_blob.is_empty() {
+        Vec::new()
+    } else {
+        crate::paq::encode_stream(&heightmap_residual_blob)
+    };
+    stats.heightmap_residual_bytes = heightmap_residual_z.len();
+
+    stats.light_residual_raw_bytes = light_residual_blob.len();
+    let light_residual_z = if light_residual_blob.is_empty() {
+        Vec::new()
+    } else {
+        crate::paq::encode_stream(&light_residual_blob)
+    };
+    stats.light_residual_bytes = light_residual_z.len();
+
     let mut w = BufWriter::new(File::create(archive)?);
     w.write_all(MAGIC)?;
     w.write_all(&[VERSION])?;
@@ -2323,7 +3326,8 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     put_u32(&mut w, chunks.len() as u32)?;
     for c in &chunks {
         w.write_all(&c.index.to_le_bytes())?;
-        let flags = (c.raw as u8) | (c.heightmap_mask << 1);
+        let flags =
+            (c.raw as u8) | (c.heightmap_mask << 1) | if c.light_mask != 0 { 0x80 } else { 0 };
         w.write_all(&[c.compression, flags])?;
         put_u32(&mut w, c.nbt_len)?;
         put_u32(&mut w, c.skel_len)?;
@@ -2335,6 +3339,14 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
 
     put_u32(&mut w, heightmap_table.len() as u32)?;
     w.write_all(&heightmap_table)?;
+
+    put_u64(&mut w, heightmap_residual_blob.len() as u64)?;
+    put_u64(&mut w, heightmap_residual_z.len() as u64)?;
+    w.write_all(&heightmap_residual_z)?;
+
+    put_u64(&mut w, light_residual_blob.len() as u64)?;
+    put_u64(&mut w, light_residual_z.len() as u64)?;
+    w.write_all(&light_residual_z)?;
 
     put_u32(&mut w, vpaq_streams.len() as u32)?;
     for s in &vpaq_streams {
@@ -2569,6 +3581,7 @@ struct ArchiveChunk {
     compression: u8,
     raw: bool,
     heightmap_mask: u8,
+    has_light: bool,
     nbt_len: u32,
     skel_len: u32,
 }
@@ -2581,6 +3594,8 @@ fn restore_chunk(
     skel: &[u8],
     source: Option<&mut VoxelSource<'_>>,
     model: &HeightmapModel,
+    heightmap_residual: Option<&[u8]>,
+    light_residual: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     if rec.raw {
         return Ok(skel.to_vec());
@@ -2597,7 +3612,12 @@ fn restore_chunk(
         }
     }
     if rec.heightmap_mask != 0 {
-        restore_heightmaps(&mut doc, rec.heightmap_mask, model)?;
+        let residual = heightmap_residual.ok_or("missing heightmap residual")?;
+        restore_heightmaps(&mut doc, rec.heightmap_mask, model, residual)?;
+    }
+    if rec.has_light {
+        let residual = light_residual.ok_or("missing light residual")?;
+        restore_light(&mut doc, residual)?;
     }
     Ok(nbt::write(&doc))
 }
@@ -2673,11 +3693,9 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         let index = r.u16()?;
         let compression = r.u8()?;
         let flags = r.u8()?;
-        if flags & 0x80 != 0 {
-            return Err(bad());
-        }
         let raw = flags & 1 != 0;
-        let heightmap_mask = flags >> 1;
+        let heightmap_mask = (flags >> 1) & 0x3f;
+        let has_light = flags & 0x80 != 0;
         let nbt_len = r.u32()?;
         let skel_len = r.u32()?;
         chunks.push(ArchiveChunk {
@@ -2685,6 +3703,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             compression,
             raw,
             heightmap_mask,
+            has_light,
             nbt_len,
             skel_len,
         });
@@ -2732,6 +3751,59 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         masks: heightmap_masks,
     };
 
+    let heightmap_residual_raw_len = r.u64()? as usize;
+    let heightmap_residual_z_len = r.u64()? as usize;
+    let heightmap_residual_z = r.take(heightmap_residual_z_len)?;
+    let heightmap_residual_raw = if heightmap_residual_raw_len == 0 {
+        Vec::new()
+    } else {
+        crate::paq::decode_stream(heightmap_residual_z, heightmap_residual_raw_len)
+    };
+    if heightmap_residual_raw.len() != heightmap_residual_raw_len {
+        return Err(bad());
+    }
+    // Split the stream up front so every worker gets an independent record.
+    let mut heightmap_residuals: Vec<Option<(usize, usize)>> = vec![None; n_chunks];
+    let mut hrr = Rd::new(&heightmap_residual_raw);
+    for (i, c) in chunks.iter().enumerate() {
+        if c.heightmap_mask == 0 {
+            continue;
+        }
+        let len = get_var_u32(&mut hrr)? as usize;
+        let start = hrr.p;
+        hrr.take(len)?;
+        heightmap_residuals[i] = Some((start, start + len));
+    }
+    if hrr.p != heightmap_residual_raw.len() {
+        return Err(bad());
+    }
+
+    let light_residual_raw_len = r.u64()? as usize;
+    let light_residual_z_len = r.u64()? as usize;
+    let light_residual_z = r.take(light_residual_z_len)?;
+    let light_residual_raw = if light_residual_raw_len == 0 {
+        Vec::new()
+    } else {
+        crate::paq::decode_stream(light_residual_z, light_residual_raw_len)
+    };
+    if light_residual_raw.len() != light_residual_raw_len {
+        return Err(bad());
+    }
+    let mut light_residuals: Vec<Option<(usize, usize)>> = vec![None; n_chunks];
+    let mut lrr = Rd::new(&light_residual_raw);
+    for (i, c) in chunks.iter().enumerate() {
+        if !c.has_light {
+            continue;
+        }
+        let len = get_var_u32(&mut lrr)? as usize;
+        let start = lrr.p;
+        lrr.take(len)?;
+        light_residuals[i] = Some((start, start + len));
+    }
+    if lrr.p != light_residual_raw.len() {
+        return Err(bad());
+    }
+
     let n_streams = r.u32()? as usize;
     let want = match scope {
         PaqScope::Region => n_regions,
@@ -2773,14 +3845,11 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     #[allow(unused_mut)]
     let mut gpu_vpaq: Option<(Vec<u8>, Vec<u32>)> = None;
     #[cfg(feature = "cuda")]
-    if scope == PaqScope::Chunk
-        && std::env::var("VOXC_GPU_DECODE").as_deref() != Ok("0")
-        && vpaq_params.iter().all(|p| p.flags & CPU_ONLY_FLAGS == 0)
-    {
-        // Archives that enable the CPU-only match/SSE2/gradient models are
-        // decoded on the CPU even when a CUDA library is available.
+    if scope == PaqScope::Chunk && std::env::var("VOXC_GPU_DECODE").as_deref() != Ok("0") {
         if let Some(lib) = std::env::var_os("VOXC_PAQ_LIB").map(PathBuf::from) {
+            let need_classes = vpaq_params.iter().any(|p| p.flags & FLAG_BLOCK_CLASS != 0);
             let mut palettes: Vec<u16> = Vec::new();
+            let mut classes: Vec<u8> = Vec::new();
             let mut below_flags: Vec<u8> = Vec::new();
             let mut sec_off: Vec<u32> = vec![0];
             let mut scan = 0usize;
@@ -2805,21 +3874,27 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                                     .iter()
                                     .any(|(k, t)| k == VPAQ && matches!(t, Tag::Byte(_)));
                                 if sentinel {
-                                    let Some(len) = items
+                                    let Some(palette) = items
                                         .iter()
                                         .find(|(k, _)| k == "palette")
                                         .map(|(_, v)| v)
                                         .and_then(Tag::as_list)
-                                        .map(|p| p.len())
                                     else {
                                         return Err(bad());
                                     };
+                                    let len = palette.len();
                                     if !(2..=256).contains(&len) {
                                         return Err(bad());
                                     }
                                     let below = prev_coded
                                         && matches!((prev_y, y), (Some(p), Some(c)) if p + 1 == c);
                                     palettes.push(len as u16);
+                                    let mut padded = [0u8; crate::vpaq::SECTION_CLASSES];
+                                    if need_classes {
+                                        let cls = palette_classes(palette);
+                                        padded[..cls.len()].copy_from_slice(&cls);
+                                    }
+                                    classes.extend_from_slice(&padded);
                                     below_flags.push(below as u8);
                                     coded = true;
                                 }
@@ -2856,6 +3931,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                     &lib,
                     &stream_slices,
                     &palettes,
+                    &classes,
                     &below_flags,
                     &units,
                     &decode_params,
@@ -2900,6 +3976,12 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             &data[a..b]
         })
     };
+    let heightmap_residual_for = |gci: usize| -> Option<&[u8]> {
+        heightmap_residuals[gci].map(|(a, b)| &heightmap_residual_raw[a..b])
+    };
+    let light_residual_for = |gci: usize| -> Option<&[u8]> {
+        light_residuals[gci].map(|(a, b)| &light_residual_raw[a..b])
+    };
 
     if scope == PaqScope::Region {
         // A region's model is sequential inside the region; independent regions
@@ -2919,8 +4001,15 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             for gci in reg.first..reg.first + reg.n {
                 let c = &chunks[gci];
                 let skel = &skeleton[skel_offsets[gci]..skel_offsets[gci + 1]];
-                let nbt = restore_chunk(c, skel, Some(&mut source), &model)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                let nbt = restore_chunk(
+                    c,
+                    skel,
+                    Some(&mut source),
+                    &model,
+                    heightmap_residual_for(gci),
+                    light_residual_for(gci),
+                )
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 let nbt = checked_nbt_len(c, nbt)?;
                 out_chunks.push((c.index, c.compression, nbt));
             }
@@ -2961,8 +4050,15 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                     decoder: RangeDecoder::new(stream_slices[gci]),
                 }
             };
-            let nbt = restore_chunk(c, skel, Some(&mut source), &model)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let nbt = restore_chunk(
+                c,
+                skel,
+                Some(&mut source),
+                &model,
+                heightmap_residual_for(gci),
+                light_residual_for(gci),
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             checked_nbt_len(c, nbt)
         })?;
         stats.nbt_bytes = decoded.iter().map(|nbt| nbt.len()).sum();
@@ -3066,6 +4162,17 @@ pub struct VerifyReport {
     pub heightmap_kept_chunks: usize,
     pub heightmap_saved_bytes: usize,
     pub heightmap_map_bytes: usize,
+    pub heightmap_mismatch_values: usize,
+    pub heightmap_residual_raw_bytes: usize,
+    pub heightmap_residual_bytes: usize,
+    pub light_omitted_chunks: usize,
+    pub light_kept_chunks: usize,
+    pub light_saved_bytes: usize,
+    pub light_mismatch_values: usize,
+    pub light_block_mismatch_values: usize,
+    pub light_sky_mismatch_values: usize,
+    pub light_residual_raw_bytes: usize,
+    pub light_residual_bytes: usize,
     pub vpaq_variants: usize,
     pub vpaq_params: Option<VpaqParams>,
     pub encode_ms: f64,
@@ -3103,6 +4210,17 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
         heightmap_kept_chunks: s.heightmap_kept_chunks,
         heightmap_saved_bytes: s.heightmap_saved_bytes,
         heightmap_map_bytes: s.heightmap_map_bytes,
+        heightmap_mismatch_values: s.heightmap_mismatch_values,
+        heightmap_residual_raw_bytes: s.heightmap_residual_raw_bytes,
+        heightmap_residual_bytes: s.heightmap_residual_bytes,
+        light_omitted_chunks: s.light_omitted_chunks,
+        light_kept_chunks: s.light_kept_chunks,
+        light_saved_bytes: s.light_saved_bytes,
+        light_mismatch_values: s.light_mismatch_values,
+        light_block_mismatch_values: s.light_block_mismatch_values,
+        light_sky_mismatch_values: s.light_sky_mismatch_values,
+        light_residual_raw_bytes: s.light_residual_raw_bytes,
+        light_residual_bytes: s.light_residual_bytes,
         vpaq_params: s.vpaq_params,
         vpaq_variants: s.vpaq_variants,
         search_ms: s.search_ms,

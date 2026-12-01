@@ -354,9 +354,7 @@ fn heightmap_long_array(values: &[i32; 256]) -> Tag {
     Tag::LongArray(words.into_iter().map(|w| w as i64).collect())
 }
 
-/// One stone/air section at Y=4 above an all-air section at Y=-4. The stone
-/// top is y=71, so with min_y=-64 MOTION_BLOCKING is 136 in every column.
-fn heightmap_chunk(all_columns_exact: bool) -> Vec<u8> {
+fn heightmap_chunk_fields(fields: &[(&str, &[i32; 256])]) -> Vec<u8> {
     let mut idx = [0u8; 4096];
     for ly in 0..8usize {
         for z in 0..16usize {
@@ -365,19 +363,13 @@ fn heightmap_chunk(all_columns_exact: bool) -> Vec<u8> {
             }
         }
     }
-    let mut values = [136i32; 256];
-    if !all_columns_exact {
-        values[37] = 137;
-    }
+    let heightmaps = fields
+        .iter()
+        .map(|(key, values)| ((*key).to_string(), heightmap_long_array(values)))
+        .collect();
     let root = Tag::Compound(vec![
         ("DataVersion".to_string(), Tag::Int(5023)),
-        (
-            "Heightmaps".to_string(),
-            Tag::Compound(vec![
-                ("MOTION_BLOCKING".to_string(), heightmap_long_array(&values)),
-                ("WORLD_SURFACE".to_string(), heightmap_long_array(&values)),
-            ]),
-        ),
+        ("Heightmaps".to_string(), Tag::Compound(heightmaps)),
         (
             "sections".to_string(),
             Tag::List {
@@ -396,17 +388,18 @@ fn heightmap_chunk(all_columns_exact: bool) -> Vec<u8> {
     })
 }
 
-#[test]
-fn heightmap_is_recomputed_only_when_exact() {
-    let dir = tmp("heightmap-in");
-    let exact = heightmap_chunk(true);
-    let kept = heightmap_chunk(false);
-    write_region(&dir.join("r.0.0.mca"), 1, &exact);
-    write_region(&dir.join("r.1.0.mca"), 2, &kept);
+/// One stone/air section at Y=4 above an all-air section at Y=-4. The stone
+/// top is y=71, so with min_y=-64 MOTION_BLOCKING is 136 in every column.
+fn heightmap_chunk(all_columns_exact: bool) -> Vec<u8> {
+    let mut values = [136i32; 256];
+    if !all_columns_exact {
+        values[37] = 137;
+    }
+    heightmap_chunk_fields(&[("MOTION_BLOCKING", &values), ("WORLD_SURFACE", &values)])
+}
 
-    let archive = dir.join("heightmap.voxc");
-    let out = tmp("heightmap-out");
-    let opts = Options {
+fn heightmap_opts() -> Options {
+    Options {
         paq_scope: PaqScope::Chunk,
         skeleton: SkeletonCoder::Xz,
         gpu: false,
@@ -415,53 +408,291 @@ fn heightmap_is_recomputed_only_when_exact() {
         vpaq_search_chunks: 0,
         vpaq_search_sched: SearchSched::Queue,
         threads: 0,
-    };
+    }
+}
+
+#[test]
+fn zero_residual_heightmaps_round_trip() {
+    let dir = tmp("heightmap-zero-in");
+    let nbt = heightmap_chunk(true);
+    write_region(&dir.join("r.0.0.mca"), 1, &nbt);
+
+    let archive = dir.join("heightmap-zero.voxc");
+    let out = tmp("heightmap-zero-out");
+    let opts = heightmap_opts();
     let stats = codec::pack(&dir, &archive, opts).unwrap();
     assert_eq!(stats.heightmap_omitted_chunks, 1);
-    assert_eq!(stats.heightmap_kept_chunks, 1);
+    assert_eq!(stats.heightmap_kept_chunks, 0);
+    assert_eq!(stats.heightmap_mismatch_values, 0);
     assert!(stats.heightmap_saved_bytes > 0);
+
+    codec::unpack(&archive, &out, opts).unwrap();
+    let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+    assert_eq!(back.chunks[0].nbt, nbt);
+}
+
+#[test]
+fn sparse_heightmap_residual_round_trips() {
+    let dir = tmp("heightmap-sparse-in");
+    let exact = heightmap_chunk(true);
+    let sparse = heightmap_chunk(false);
+    write_region(&dir.join("r.0.0.mca"), 1, &exact);
+    write_region(&dir.join("r.1.0.mca"), 2, &sparse);
+
+    let archive = dir.join("heightmap-sparse.voxc");
+    let out = tmp("heightmap-sparse-out");
+    let opts = heightmap_opts();
+    let stats = codec::pack(&dir, &archive, opts).unwrap();
+    // Both chunks lose all their standard fields; the mismatching chunk sends
+    // two exceptions (one column in each of its two heightmap types).
+    assert_eq!(stats.heightmap_omitted_chunks, 2);
+    assert_eq!(stats.heightmap_kept_chunks, 0);
+    assert_eq!(stats.heightmap_mismatch_values, 2);
+    assert!(stats.heightmap_residual_raw_bytes > 0);
+    assert!(stats.heightmap_residual_bytes > 0);
 
     codec::unpack(&archive, &out, opts).unwrap();
     let a = region::read_region(&out.join("r.0.0.mca")).unwrap();
     let b = region::read_region(&out.join("r.1.0.mca")).unwrap();
     assert_eq!(a.chunks[0].nbt, exact);
-    assert_eq!(b.chunks[0].nbt, kept);
+    assert_eq!(b.chunks[0].nbt, sparse);
 }
 
-#[cfg(feature = "cuda")]
 #[test]
-fn gpu_path_rejects_cpu_only_flags_before_loading_a_library() {
-    let dir = tmp("gpu-flags-in");
-    let nbt = chunk_nbt();
+fn heavy_heightmap_residual_round_trips_all_types() {
+    let names = [
+        "OCEAN_FLOOR",
+        "MOTION_BLOCKING_NO_LEAVES",
+        "MOTION_BLOCKING",
+        "WORLD_SURFACE",
+        "OCEAN_FLOOR_WG",
+        "WORLD_SURFACE_WG",
+    ];
+    let arrays: Vec<[i32; 256]> = (0..6)
+        .map(|ty| {
+            let mut values = [0i32; 256];
+            for (col, value) in values.iter_mut().enumerate() {
+                *value = 300 + ty as i32 * 10 + (col % 23) as i32;
+            }
+            values
+        })
+        .collect();
+    let fields: Vec<(&str, &[i32; 256])> = names
+        .iter()
+        .zip(arrays.iter())
+        .map(|(&name, values)| (name, values))
+        .collect();
+    let nbt = heightmap_chunk_fields(&fields);
+
+    let dir = tmp("heightmap-heavy-in");
     write_region(&dir.join("r.0.0.mca"), 1, &nbt);
-    for extra in [
-        FLAG_MATCH,
-        FLAG_SSE2,
-        FLAG_GRAD,
-        FLAG_BLOCK_CLASS,
-        FLAG_HIST,
-        FLAG_BLOCK_CLASS | FLAG_HIST,
-    ] {
-        let opts = Options {
-            paq_scope: PaqScope::Chunk,
-            skeleton: SkeletonCoder::Zlib,
-            gpu: true,
-            vpaq_params: VpaqParams {
-                flags: DEFAULT_FLAGS | extra,
-                ..VpaqParams::default()
-            },
-            vpaq_search: 0,
-            vpaq_search_chunks: 0,
-            vpaq_search_sched: SearchSched::Queue,
-            threads: 0,
-        };
-        let err = match codec::pack(&dir, &dir.join("gpu.voxc"), opts) {
-            Ok(_) => panic!("GPU pack accepted CPU-only model flags {extra}"),
-            Err(e) => e,
-        };
-        assert!(
-            err.to_string().contains("CPU-only"),
-            "unexpected error: {err}"
-        );
+    let archive = dir.join("heightmap-heavy.voxc");
+    let out = tmp("heightmap-heavy-out");
+    let opts = heightmap_opts();
+    let stats = codec::pack(&dir, &archive, opts).unwrap();
+    assert_eq!(stats.heightmap_omitted_chunks, 1);
+    assert_eq!(stats.heightmap_kept_chunks, 0);
+    assert_eq!(stats.heightmap_mismatch_values, 6 * 256);
+    assert!(stats.heightmap_residual_raw_bytes > 0);
+    assert!(stats.heightmap_residual_bytes > 0);
+
+    codec::unpack(&archive, &out, opts).unwrap();
+    let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+    assert_eq!(back.chunks[0].nbt, nbt);
+}
+
+#[test]
+fn noncanonical_and_nonstandard_heightmaps_keep_exact_order() {
+    let mut ocean = [136i32; 256];
+    ocean[1] = 130;
+    ocean[99] = 131;
+    let mut motion = [136i32; 256];
+    motion[7] = 200;
+    let mut surface = [136i32; 256];
+    surface[255] = 140;
+    let nbt = {
+        let mut idx = [0u8; 4096];
+        for ly in 0..8usize {
+            for z in 0..16usize {
+                for x in 0..16usize {
+                    idx[x + 16 * (z + 16 * ly)] = 1;
+                }
+            }
+        }
+        let root = Tag::Compound(vec![
+            ("DataVersion".to_string(), Tag::Int(5023)),
+            (
+                "Heightmaps".to_string(),
+                Tag::Compound(vec![
+                    ("WORLD_SURFACE".to_string(), heightmap_long_array(&surface)),
+                    ("custom:roof".to_string(), Tag::LongArray(vec![7, 8, 9])),
+                    ("MOTION_BLOCKING".to_string(), heightmap_long_array(&motion)),
+                    ("OCEAN_FLOOR".to_string(), heightmap_long_array(&ocean)),
+                ]),
+            ),
+            (
+                "sections".to_string(),
+                Tag::List {
+                    elem_type: TAG_COMPOUND,
+                    items: vec![
+                        section(-4, &["minecraft:air"], None),
+                        section(-3, &["minecraft:stone"], None),
+                        section(4, &["minecraft:air", "minecraft:stone"], Some(&idx)),
+                    ],
+                },
+            ),
+        ]);
+        nbt::write(&Document {
+            root_name: String::new(),
+            root,
+        })
+    };
+
+    let dir = tmp("heightmap-order-in");
+    write_region(&dir.join("r.0.0.mca"), 1, &nbt);
+    let archive = dir.join("heightmap-order.voxc");
+    let out = tmp("heightmap-order-out");
+    let opts = heightmap_opts();
+    let stats = codec::pack(&dir, &archive, opts).unwrap();
+    assert_eq!(stats.heightmap_omitted_chunks, 1);
+    assert_eq!(stats.heightmap_kept_chunks, 0);
+
+    codec::unpack(&archive, &out, opts).unwrap();
+    let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+    assert_eq!(back.chunks[0].nbt, nbt);
+}
+
+fn light_array(values: &[u8; 4096]) -> Tag {
+    let bytes = values
+        .chunks_exact(2)
+        .map(|p| (p[0] | (p[1] << 4)) as i8)
+        .collect();
+    Tag::ByteArray(bytes)
+}
+
+fn with_light(mut section: Tag, block: Option<&[u8; 4096]>, sky: Option<&[u8; 4096]>) -> Tag {
+    let Tag::Compound(items) = &mut section else {
+        panic!("section is not a compound");
+    };
+    if let Some(values) = block {
+        items.push(("BlockLight".to_string(), light_array(values)));
     }
+    if let Some(values) = sky {
+        items.push(("SkyLight".to_string(), light_array(values)));
+    }
+    section
+}
+
+fn chunk_with_sections(sections: Vec<Tag>) -> Vec<u8> {
+    nbt::write(&Document {
+        root_name: String::new(),
+        root: Tag::Compound(vec![
+            ("DataVersion".to_string(), Tag::Int(5023)),
+            (
+                "sections".to_string(),
+                Tag::List {
+                    elem_type: TAG_COMPOUND,
+                    items: sections,
+                },
+            ),
+        ]),
+    })
+}
+
+#[test]
+fn exact_light_recompute_round_trips() {
+    let zero = [0u8; 4096];
+    let full = [15u8; 4096];
+    let sections = vec![
+        with_light(
+            section(-1, &["minecraft:air"], None),
+            Some(&zero),
+            Some(&full),
+        ),
+        with_light(
+            section(0, &["minecraft:air"], None),
+            Some(&zero),
+            Some(&full),
+        ),
+    ];
+    let nbt = chunk_with_sections(sections);
+
+    let dir = tmp("light-exact-in");
+    write_region(&dir.join("r.0.0.mca"), 1, &nbt);
+    let archive = dir.join("light-exact.voxc");
+    let out = tmp("light-exact-out");
+    let opts = heightmap_opts();
+    let stats = codec::pack(&dir, &archive, opts).unwrap();
+    assert_eq!(stats.light_omitted_chunks, 1);
+    assert_eq!(stats.light_kept_chunks, 0);
+    assert_eq!(stats.light_mismatch_values, 0);
+    assert!(stats.light_saved_bytes > 0);
+
+    codec::unpack(&archive, &out, opts).unwrap();
+    let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+    assert_eq!(back.chunks[0].nbt, nbt);
+}
+
+#[test]
+fn stale_light_round_trips_through_residual() {
+    let stale_block = [7u8; 4096];
+    let stale_sky = [0u8; 4096];
+    let sections = vec![
+        with_light(
+            section(-1, &["minecraft:air"], None),
+            Some(&stale_block),
+            Some(&stale_sky),
+        ),
+        with_light(
+            section(0, &["minecraft:air"], None),
+            Some(&stale_block),
+            Some(&stale_sky),
+        ),
+    ];
+    let nbt = chunk_with_sections(sections);
+
+    let dir = tmp("light-stale-in");
+    write_region(&dir.join("r.0.0.mca"), 1, &nbt);
+    let archive = dir.join("light-stale.voxc");
+    let out = tmp("light-stale-out");
+    let opts = heightmap_opts();
+    let stats = codec::pack(&dir, &archive, opts).unwrap();
+    assert_eq!(stats.light_omitted_chunks, 1);
+    assert_eq!(stats.light_kept_chunks, 0);
+    assert_eq!(stats.light_mismatch_values, 2 * 2 * 4096);
+    assert!(stats.light_residual_raw_bytes > 0);
+    assert!(stats.light_residual_bytes > 0);
+
+    codec::unpack(&archive, &out, opts).unwrap();
+    let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+    assert_eq!(back.chunks[0].nbt, nbt);
+}
+
+#[test]
+fn nonstandard_light_arrays_are_preserved_byte_exactly() {
+    let full = [15u8; 4096];
+    let mut section = section(0, &["minecraft:air"], None);
+    let Tag::Compound(items) = &mut section else {
+        unreachable!();
+    };
+    // A nonstandard-length standard key and a custom light-like key both stay
+    // in the skeleton; only the standard 2048-byte SkyLight array is removed.
+    items.push(("BlockLight".to_string(), Tag::ByteArray(vec![1, 2, 3])));
+    items.push(("custom:Glow".to_string(), Tag::ByteArray(vec![9; 2048])));
+    items.push(("SkyLight".to_string(), light_array(&full)));
+    items.push(("AfterLight".to_string(), Tag::Int(7)));
+    let nbt = chunk_with_sections(vec![section]);
+
+    let dir = tmp("light-custom-in");
+    write_region(&dir.join("r.0.0.mca"), 1, &nbt);
+    let archive = dir.join("light-custom.voxc");
+    let out = tmp("light-custom-out");
+    let opts = heightmap_opts();
+    let stats = codec::pack(&dir, &archive, opts).unwrap();
+    assert_eq!(stats.light_omitted_chunks, 1);
+    assert_eq!(stats.light_mismatch_values, 0);
+
+    codec::unpack(&archive, &out, opts).unwrap();
+    let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+    assert_eq!(back.chunks[0].nbt, nbt);
 }

@@ -281,6 +281,7 @@ fn vpaq_lib(lib_path: &Path) -> io::Result<Library> {
 fn vpaq_check(
     indices: &[u8],
     palettes: &[u16],
+    classes: &[u8],
     below: &[u8],
     chunk_sections: &[u32],
 ) -> io::Result<()> {
@@ -288,6 +289,12 @@ fn vpaq_check(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "bad section arrays",
+        ));
+    }
+    if classes.len() != palettes.len() * crate::vpaq::SECTION_CLASSES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "block-class array does not match the section count",
         ));
     }
     if below.len() != palettes.len() {
@@ -363,6 +370,7 @@ type VpaqEncodeFn = unsafe extern "C" fn(
     u64,
     *const u16,
     *const u8,
+    *const u8,
     *const u32,
     i32,
     i32,
@@ -380,6 +388,7 @@ type VpaqSearchFn = unsafe extern "C" fn(
     u64,
     *const u16,
     *const u8,
+    *const u8,
     *const u32,
     i32,
     *const VpaqParamsC,
@@ -396,6 +405,7 @@ type VpaqDecodeFn = unsafe extern "C" fn(
     *const u64,
     u64,
     *const u16,
+    *const u8,
     *const u8,
     *const u32,
     i32,
@@ -416,9 +426,8 @@ fn vpaq_err(err: &[i8], rc: i32) -> io::Error {
     )
 }
 
-/// Reject the CPU-only match, two-stage SSE and gradient models. The CUDA
-/// kernels do not implement them, so accepting them here would produce streams
-/// or voxel data that differ from the CPU model.
+/// The CUDA kernels implement every voxel-PAQ model switch. Only structural
+/// parameter validation remains here.
 fn validate_vpaq_gpu(p: &crate::vpaq::VpaqParams) -> io::Result<()> {
     if !p.validate() {
         return Err(io::Error::new(
@@ -426,31 +435,24 @@ fn validate_vpaq_gpu(p: &crate::vpaq::VpaqParams) -> io::Result<()> {
             "invalid voxel-PAQ params",
         ));
     }
-    let unsupported = p.flags & crate::vpaq::CPU_ONLY_FLAGS;
-    if unsupported != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "voxel-PAQ flags {unsupported:#x} are CPU-only; the CUDA model does not implement match/SSE2/gradient/block-class/histogram yet"
-            ),
-        ));
-    }
     Ok(())
 }
 
 /// GPU voxel-PAQ: one thread per Minecraft chunk, model reset per chunk.
 /// `indices` is 4096 bytes per section; `palettes` one length per section;
-/// `chunk_sections` has n_chunks+1 section offsets.
+/// `classes` is `SECTION_CLASSES` bytes per section; `chunk_sections` has
+/// n_chunks+1 section offsets.
 pub fn vpaq_encode_chunks(
     lib_path: &Path,
     indices: &[u8],
     palettes: &[u16],
+    classes: &[u8],
     below: &[u8],
     chunk_sections: &[u32],
     params: &[crate::vpaq::VpaqParams],
     device: i32,
 ) -> io::Result<Vec<Vec<u8>>> {
-    vpaq_check(indices, palettes, below, chunk_sections)?;
+    vpaq_check(indices, palettes, classes, below, chunk_sections)?;
     if chunk_sections.len() < 2 {
         return Ok(Vec::new());
     }
@@ -490,6 +492,7 @@ pub fn vpaq_encode_chunks(
             indices.as_ptr(),
             indices.len() as u64,
             palettes.as_ptr(),
+            classes.as_ptr(),
             below.as_ptr(),
             chunk_sections.as_ptr(),
             n_chunks as i32,
@@ -574,13 +577,14 @@ pub fn vpaq_search(
     lib_path: &Path,
     indices: &[u8],
     palettes: &[u16],
+    classes: &[u8],
     below: &[u8],
     unit_sections: &[u32],
     configs: &[crate::vpaq::VpaqParams],
     max_units: usize,
     device: i32,
 ) -> io::Result<VpaqSearch> {
-    vpaq_check(indices, palettes, below, unit_sections)?;
+    vpaq_check(indices, palettes, classes, below, unit_sections)?;
     for c in configs {
         validate_vpaq_gpu(c)?;
         if c.table_bits > 15 {
@@ -612,6 +616,7 @@ pub fn vpaq_search(
     let ids: Vec<usize> = (0..units).map(|i| i * n_units / units).collect();
     let mut sample_indices = Vec::new();
     let mut sample_palettes = Vec::new();
+    let mut sample_classes = Vec::new();
     let mut sample_below = Vec::new();
     let mut sample_sec = vec![0u32];
     for &unit in &ids {
@@ -619,6 +624,8 @@ pub fn vpaq_search(
         let b = unit_sections[unit + 1] as usize;
         sample_indices.extend_from_slice(&indices[a * 4096..b * 4096]);
         sample_palettes.extend_from_slice(&palettes[a..b]);
+        let stride = crate::vpaq::SECTION_CLASSES;
+        sample_classes.extend_from_slice(&classes[a * stride..b * stride]);
         sample_below.extend_from_slice(&below[a..b]);
         sample_sec.push(sample_palettes.len() as u32);
     }
@@ -638,6 +645,7 @@ pub fn vpaq_search(
             sample_indices.as_ptr(),
             sample_indices.len() as u64,
             sample_palettes.as_ptr(),
+            sample_classes.as_ptr(),
             sample_below.as_ptr(),
             sample_sec.as_ptr(),
             units as i32,
@@ -692,6 +700,7 @@ type VpaqSearchQueueFn = unsafe extern "C" fn(
     u64,
     *const u16,
     *const u8,
+    *const u8,
     *const u32,
     i32,
     *const VpaqParamsC,
@@ -722,13 +731,14 @@ pub fn vpaq_search_queue(
     lib_path: &Path,
     indices: &[u8],
     palettes: &[u16],
+    classes: &[u8],
     below: &[u8],
     unit_sections: &[u32],
     configs: &[crate::vpaq::VpaqParams],
     max_units: usize,
     devices: &[i32],
 ) -> io::Result<VpaqSearch> {
-    vpaq_check(indices, palettes, below, unit_sections)?;
+    vpaq_check(indices, palettes, classes, below, unit_sections)?;
     for c in configs {
         validate_vpaq_gpu(c)?;
         if c.table_bits > 15 {
@@ -763,6 +773,7 @@ pub fn vpaq_search_queue(
     let ids: Vec<usize> = (0..units).map(|i| i * n_units / units).collect();
     let mut sample_indices = Vec::new();
     let mut sample_palettes = Vec::new();
+    let mut sample_classes = Vec::new();
     let mut sample_below = Vec::new();
     let mut sample_sec = vec![0u32];
     for &unit in &ids {
@@ -770,6 +781,8 @@ pub fn vpaq_search_queue(
         let b = unit_sections[unit + 1] as usize;
         sample_indices.extend_from_slice(&indices[a * 4096..b * 4096]);
         sample_palettes.extend_from_slice(&palettes[a..b]);
+        let stride = crate::vpaq::SECTION_CLASSES;
+        sample_classes.extend_from_slice(&classes[a * stride..b * stride]);
         sample_below.extend_from_slice(&below[a..b]);
         sample_sec.push(sample_palettes.len() as u32);
     }
@@ -801,6 +814,7 @@ pub fn vpaq_search_queue(
             sample_indices.as_ptr(),
             sample_indices.len() as u64,
             sample_palettes.as_ptr(),
+            sample_classes.as_ptr(),
             sample_below.as_ptr(),
             sample_sec.as_ptr(),
             units as i32,
@@ -883,6 +897,7 @@ pub fn vpaq_decode_chunks(
     lib_path: &Path,
     streams: &[&[u8]],
     palettes: &[u16],
+    classes: &[u8],
     below: &[u8],
     chunk_sections: &[u32],
     params: &[crate::vpaq::VpaqParams],
@@ -916,6 +931,12 @@ pub fn vpaq_decode_chunks(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "palette count does not match section count",
+        ));
+    }
+    if classes.len() != n_sections * crate::vpaq::SECTION_CLASSES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "block-class array does not match section count",
         ));
     }
     if below.len() != n_sections {
@@ -953,6 +974,7 @@ pub fn vpaq_decode_chunks(
             lens.as_ptr(),
             total,
             palettes.as_ptr(),
+            classes.as_ptr(),
             below.as_ptr(),
             chunk_sections.as_ptr(),
             n_chunks as i32,
