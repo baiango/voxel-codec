@@ -45,7 +45,7 @@ use crate::hres;
 use crate::huff;
 use crate::lres;
 use crate::nbt::{self, Tag};
-use crate::paq::{PaqParams, RangeDecoder, RangeEncoder};
+use crate::paq::{RangeDecoder, RangeEncoder};
 use crate::region::{self, Header, OutChunk};
 use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS, FLAG_BLOCK_CLASS};
 
@@ -99,23 +99,6 @@ const HEIGHTMAP_COUNT: usize = HEIGHTMAP_ORDER.len();
 fn heightmap_rank(key: &str) -> Option<usize> {
     HEIGHTMAP_ORDER.iter().position(|k| *k == key)
 }
-
-/// The model configuration implemented by the CUDA byte/box search: the PAQ
-/// core without APM, 15-bit tables. Kept for the explicit `gpu-search`
-/// experiments.
-pub const GPU_PARAMS: PaqParams = PaqParams {
-    table_bits: 15,
-    orders: 5,
-    cross: 4,
-    block_ctx: true,
-    lr_shift: 13,
-    rate_shift: 2,
-    weight_init: 8192,
-    apm: false,
-    apm_blend: 0,
-    apm_rate_shift: 6,
-    match_model: false,
-};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaqScope {
@@ -2543,23 +2526,6 @@ fn apply_light_residual(values: &mut [u8], record: &mut Rd<'_>) -> Result<(), St
     Ok(())
 }
 
-/// Build the v17 sparse payload (`[1, count, index, zigzag(delta), ...]`) from
-/// a decoded residual diff. The GPU decoder returns the diff array; this is the
-/// same record `lres::LightDecoder` produces.
-fn light_diff_payload(diff: &[i8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push(RESIDUAL_SPARSE);
-    let nonzero = diff.iter().filter(|&&d| d != 0).count();
-    put_var_u32(&mut out, nonzero as u32);
-    for (i, &d) in diff.iter().enumerate() {
-        if d != 0 {
-            put_var_u32(&mut out, i as u32);
-            put_var_u32(&mut out, zigzag(d as i32));
-        }
-    }
-    out
-}
-
 /// Remove standard 2048-byte light arrays from every section and return the
 /// chunk's `(type mask, raw saved, record, mismatching nibbles)`.
 fn omit_light(
@@ -3195,93 +3161,6 @@ fn encode_region_cpu(
         })
         .collect();
     (out, enc.finish())
-}
-
-/// Encode the dedicated light-residual streams on the GPU. Arrays are pushed in
-/// the same order as the CPU encoder: block arrays first, then sky arrays, each
-/// in archive chunk order.
-#[cfg(feature = "cuda")]
-fn encode_light_gpu(light_chunks: &[LightChunkModel]) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    let lib = std::env::var_os("VOXC_PAQ_LIB")
-        .map(PathBuf::from)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "VOXC_PAQ_LIB is not set"))?;
-    let mut input = crate::gpu::LresEncoderInputs::new();
-    for ty in 0..LIGHT_TYPES {
-        for chunk in light_chunks {
-            for array in &chunk.arrays[ty] {
-                let section_y = *chunk.context.ys.get(array.si).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "bad light section")
-                })?;
-                let off = (section_y - chunk.context.min_y) as usize * LIGHT_VOXELS;
-                let ctx = crate::gpu::LightArrayCtx {
-                    ty: ty as u8,
-                    values: &chunk.context.values[ty],
-                    emission: &chunk.context.emission,
-                    top: &chunk.context.top,
-                    min_y: chunk.context.min_y,
-                    section_y,
-                    off,
-                };
-                input.push(&ctx, &array.diff)?;
-            }
-        }
-    }
-    input.encode(&lib, 0)
-}
-
-/// Decode the dedicated light-residual streams on the GPU. Array order matches
-/// the CPU decoder exactly.
-#[cfg(feature = "cuda")]
-fn decode_light_gpu(
-    lib: &Path,
-    light_metas: &[Option<LightMeta>],
-    prepared: &[std::sync::Mutex<Option<PreparedChunk>>],
-    block_z: &[u8],
-    sky_z: &[u8],
-) -> io::Result<Vec<i8>> {
-    let mut input = crate::gpu::LresDecoderInputs::new();
-    for ty in 0..LIGHT_TYPES {
-        for (i, meta) in light_metas.iter().enumerate() {
-            let Some(meta) = meta else {
-                continue;
-            };
-            if meta.mask & (1 << ty) == 0 {
-                continue;
-            }
-            let guard = prepared[i]
-                .lock()
-                .map_err(|_| io::Error::new(io::ErrorKind::Other, "light worker poisoned"))?;
-            let Some(PreparedChunk::Ready {
-                light: Some(data), ..
-            }) = guard.as_ref()
-            else {
-                return Err(bad());
-            };
-            for &(si, _pos) in &meta.arrays[ty] {
-                let Some(&section_y) = data.ys.get(si) else {
-                    return Err(bad());
-                };
-                if section_y < data.min_y {
-                    return Err(bad());
-                }
-                let off = (section_y - data.min_y) as usize * LIGHT_VOXELS;
-                if off + LIGHT_VOXELS > data.values[ty].len() {
-                    return Err(bad());
-                }
-                let ctx = crate::gpu::LightArrayCtx {
-                    ty: ty as u8,
-                    values: &data.values[ty],
-                    emission: &data.emission,
-                    top: &data.top,
-                    min_y: data.min_y,
-                    section_y,
-                    off,
-                };
-                input.push(&ctx)?;
-            }
-        }
-    }
-    input.decode(lib, block_z, sky_z, 0)
 }
 
 /// Collect one chunk's section indices for the GPU search/encode path. This is
@@ -4085,55 +3964,35 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let (light_manifest_coder, light_manifest_z) = compress_manifest(&light_meta_blob)?;
     stats.light_manifest_bytes = light_manifest_z.len();
     // Separate block- and sky-light models. Array order is archive order, type
-    // by type, matching the metadata stream. GPU pack keeps the exact same
-    // model and order, so both paths write byte-identical streams.
-    let gpu_light = if opts.gpu {
-        #[cfg(feature = "cuda")]
-        {
-            Some(encode_light_gpu(&light_chunks)?)
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "GPU light residual needs a build with --features cuda",
-            ));
-        }
-    } else {
-        None
-    };
-    let (light_block_z, light_sky_z) = if let Some(streams) = gpu_light {
-        streams
-    } else {
-        let mut light_block_enc = lres::LightEncoder::new(0);
-        let mut light_sky_enc = lres::LightEncoder::new(1);
-        for ty in 0..LIGHT_TYPES {
-            for chunk in &light_chunks {
-                for array in &chunk.arrays[ty] {
-                    let section_y = chunk.context.ys.get(array.si).copied().ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "bad light section")
-                    })?;
-                    let off = (section_y - chunk.context.min_y) as usize * LIGHT_VOXELS;
-                    let ctx = lres::ArrayCtx {
-                        ty: ty as u8,
-                        values: &chunk.context.values[ty],
-                        emission: &chunk.context.emission,
-                        top: &chunk.context.top,
-                        min_y: chunk.context.min_y,
-                        section_y,
-                        off,
-                    };
-                    let res = if ty == 0 {
-                        light_block_enc.encode_array(&ctx, &array.diff)
-                    } else {
-                        light_sky_enc.encode_array(&ctx, &array.diff)
-                    };
-                    res.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                }
+    // by type, matching the metadata stream.
+    let mut light_block_enc = lres::LightEncoder::new(0);
+    let mut light_sky_enc = lres::LightEncoder::new(1);
+    for ty in 0..LIGHT_TYPES {
+        for chunk in &light_chunks {
+            for array in &chunk.arrays[ty] {
+                let section_y = chunk.context.ys.get(array.si).copied().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "bad light section")
+                })?;
+                let off = (section_y - chunk.context.min_y) as usize * LIGHT_VOXELS;
+                let ctx = lres::ArrayCtx {
+                    ty: ty as u8,
+                    values: &chunk.context.values[ty],
+                    emission: &chunk.context.emission,
+                    top: &chunk.context.top,
+                    min_y: chunk.context.min_y,
+                    section_y,
+                    off,
+                };
+                let res = if ty == 0 {
+                    light_block_enc.encode_array(&ctx, &array.diff)
+                } else {
+                    light_sky_enc.encode_array(&ctx, &array.diff)
+                };
+                res.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             }
         }
-        (light_block_enc.finish(), light_sky_enc.finish())
-    };
+    }
+    let (light_block_z, light_sky_z) = (light_block_enc.finish(), light_sky_enc.finish());
     stats.light_residual_bytes = light_manifest_z.len() + light_block_z.len() + light_sky_z.len();
 
     let mut w = BufWriter::new(File::create(archive)?);
@@ -4300,8 +4159,8 @@ pub fn vpaq_stat(input: &Path) -> io::Result<(usize, usize, usize)> {
 
 /// Write all decompressed chunk NBT back to back (the "uncompressed"
 /// experiment input). Also writes `<out>.chunks` and `<out>.regions` (u64 LE
-/// byte offsets) for GPU encoding at Minecraft-chunk or region scope. These are
-/// NBT chunk boundaries, not 16^3 sections.
+/// byte offsets) for chunk- or region-scope experiments. These are NBT chunk
+/// boundaries, not 16^3 sections.
 pub fn dump_nbt(input: &Path, out: &Path) -> io::Result<Stats> {
     let paths = if input.is_file() {
         vec![input.to_path_buf()]
@@ -4349,8 +4208,8 @@ fn write_offsets(path: &Path, offsets: &[u64]) -> io::Result<()> {
 }
 
 /// Write the greedy box decomposition as an 8-bytes-per-box symbol stream, in
-/// section order. This is the input for the explicit CUDA `gpu-search --mode
-/// boxes` experiment; the archive itself uses voxel indices.
+/// section order. This backs the Huffman/box experiment; the archive itself
+/// uses voxel indices.
 pub fn dump_boxes(input: &Path, out: &Path) -> io::Result<Stats> {
     let paths = if input.is_file() {
         vec![input.to_path_buf()]
@@ -5273,116 +5132,57 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         light_records[i] = Some(record);
     }
 
-    let gpu_light: Option<Vec<i8>> = {
-        #[cfg(feature = "cuda")]
-        {
-            if std::env::var("VOXC_GPU_LIGHT").as_deref() != Ok("0") {
-                if let Some(lib) = std::env::var_os("VOXC_PAQ_LIB").map(PathBuf::from) {
-                    Some(decode_light_gpu(
-                        &lib,
-                        &light_metas,
-                        &prepared,
-                        light_block_z,
-                        light_sky_z,
-                    )?)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (&light_metas, &prepared, light_block_z, light_sky_z);
-            None
-        }
-    };
-    if let Some(diffs) = gpu_light {
-        let mut expected = 0usize;
-        for meta in light_metas.iter().flatten() {
-            for ty in 0..LIGHT_TYPES {
-                if meta.mask & (1 << ty) != 0 {
-                    expected += meta.arrays[ty].len();
-                }
-            }
-        }
-        if diffs.len() != expected * LIGHT_VOXELS {
-            return Err(bad());
-        }
-        let mut ai = 0usize;
-        for ty in 0..LIGHT_TYPES {
-            for (i, meta) in light_metas.iter().enumerate() {
-                let Some(meta) = meta else {
-                    continue;
-                };
-                if meta.mask & (1 << ty) == 0 {
-                    continue;
-                }
-                for _ in &meta.arrays[ty] {
-                    let start = ai * LIGHT_VOXELS;
-                    let payload = light_diff_payload(&diffs[start..start + LIGHT_VOXELS]);
-                    light_records[i]
-                        .as_mut()
-                        .ok_or_else(bad)?
-                        .extend_from_slice(&payload);
-                    ai += 1;
-                }
-            }
-        }
-    } else {
-        let mut block_decoder = lres::LightDecoder::new(0);
-        let mut sky_decoder = lres::LightDecoder::new(1);
-        let mut block_reader = RangeDecoder::new(light_block_z);
-        let mut sky_reader = RangeDecoder::new(light_sky_z);
-        for ty in 0..LIGHT_TYPES {
-            let (decoder, reader) = if ty == 0 {
-                (&mut block_decoder, &mut block_reader)
-            } else {
-                (&mut sky_decoder, &mut sky_reader)
+    let mut block_decoder = lres::LightDecoder::new(0);
+    let mut sky_decoder = lres::LightDecoder::new(1);
+    let mut block_reader = RangeDecoder::new(light_block_z);
+    let mut sky_reader = RangeDecoder::new(light_sky_z);
+    for ty in 0..LIGHT_TYPES {
+        let (decoder, reader) = if ty == 0 {
+            (&mut block_decoder, &mut block_reader)
+        } else {
+            (&mut sky_decoder, &mut sky_reader)
+        };
+        for (i, meta) in light_metas.iter().enumerate() {
+            let Some(meta) = meta else {
+                continue;
             };
-            for (i, meta) in light_metas.iter().enumerate() {
-                let Some(meta) = meta else {
-                    continue;
-                };
-                if meta.mask & (1 << ty) == 0 {
-                    continue;
-                }
-                let guard = prepared[i].lock().unwrap();
-                let Some(PreparedChunk::Ready {
-                    light: Some(data), ..
-                }) = guard.as_ref()
-                else {
+            if meta.mask & (1 << ty) == 0 {
+                continue;
+            }
+            let guard = prepared[i].lock().unwrap();
+            let Some(PreparedChunk::Ready {
+                light: Some(data), ..
+            }) = guard.as_ref()
+            else {
+                return Err(bad());
+            };
+            for &(si, _pos) in &meta.arrays[ty] {
+                let Some(&section_y) = data.ys.get(si) else {
                     return Err(bad());
                 };
-                for &(si, _pos) in &meta.arrays[ty] {
-                    let Some(&section_y) = data.ys.get(si) else {
-                        return Err(bad());
-                    };
-                    if section_y < data.min_y {
-                        return Err(bad());
-                    }
-                    let off = (section_y - data.min_y) as usize * LIGHT_VOXELS;
-                    if off + LIGHT_VOXELS > data.values[ty].len() {
-                        return Err(bad());
-                    }
-                    let ctx = lres::ArrayCtx {
-                        ty: ty as u8,
-                        values: &data.values[ty],
-                        emission: &data.emission,
-                        top: &data.top,
-                        min_y: data.min_y,
-                        section_y,
-                        off,
-                    };
-                    let payload = decoder
-                        .decode_array(&ctx, reader)
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    light_records[i]
-                        .as_mut()
-                        .ok_or_else(bad)?
-                        .extend_from_slice(&payload);
+                if section_y < data.min_y {
+                    return Err(bad());
                 }
+                let off = (section_y - data.min_y) as usize * LIGHT_VOXELS;
+                if off + LIGHT_VOXELS > data.values[ty].len() {
+                    return Err(bad());
+                }
+                let ctx = lres::ArrayCtx {
+                    ty: ty as u8,
+                    values: &data.values[ty],
+                    emission: &data.emission,
+                    top: &data.top,
+                    min_y: data.min_y,
+                    section_y,
+                    off,
+                };
+                let payload = decoder
+                    .decode_array(&ctx, reader)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                light_records[i]
+                    .as_mut()
+                    .ok_or_else(bad)?
+                    .extend_from_slice(&payload);
             }
         }
     }
@@ -5715,8 +5515,8 @@ fn plan_section_inputs(section: &Tag, below: Option<&Layer>) -> Option<(SectionP
 }
 
 /// Parse one raw chunk into the per-section inputs a voxel model needs. A
-/// chunk that cannot be parsed byte-exactly yields an empty plan, matching the
-/// GPU path, where it contributes no coded sections.
+/// chunk that cannot be parsed byte-exactly yields an empty plan, matching
+/// the full-world collector, where it contributes no coded sections.
 fn collect_chunk_plan(chunk: &region::RawChunk) -> ChunkPlan {
     let Some(doc) = nbt::parse(&chunk.nbt)
         .ok()

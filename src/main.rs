@@ -4,8 +4,6 @@ use std::process::ExitCode;
 use voxel_codec::codec::{
     self, Options, PaqScope, SearchSched, Stats, SKEL_CATEGORIES, SKEL_CATEGORY_NAMES,
 };
-#[cfg(feature = "cuda")]
-use voxel_codec::gpu::GpuMode;
 use voxel_codec::region;
 
 fn human(n: usize) -> String {
@@ -357,7 +355,6 @@ fn usage() {
          \x20 voxel-codec dump   <region-dir|file.mca> <boxes.bin>\n\
          \x20 voxel-codec dump-nbt <region-dir|file.mca> <nbt.bin>\n\
          \x20 voxel-codec vpaq-stat <region-dir|file.mca>\n\
-         \x20 voxel-codec gpu-search <boxes.bin> --lib <libpaq_cuda.so> [options]\n\
          \n\
          OPTIONS:\n\
          \x20 --paq-scope chunk|region   PAQ model reset per chunk or per region\n\
@@ -512,20 +509,6 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let cmd = args[0].clone();
-    #[cfg(feature = "cuda")]
-    if cmd == "gpu-search" {
-        return match run_gpu_search(&args[1..]) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("error: {e}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    if cmd == "gpu-search" {
-        eprintln!("gpu-search needs a build with --features cuda");
-        return ExitCode::FAILURE;
-    }
     let (opts, csv, search_csv, search_all_csv, pos) = match parse_options(&args[1..]) {
         Ok(v) => v,
         Err(e) => {
@@ -899,182 +882,6 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-#[cfg(feature = "cuda")]
-fn run_gpu_search(args: &[String]) -> std::io::Result<()> {
-    let mut data: Option<PathBuf> = None;
-    let mut lib: Option<PathBuf> = None;
-    let mut gpus = 1usize;
-    let mut n_configs = 64usize;
-    let mut seed = 1234u64;
-    let mut max_boxes = 2_000_000u64;
-    let mut chunk_boxes = 4096u64;
-    let mut out: Option<PathBuf> = None;
-    let mut mode = "boxes".to_string();
-    let mut offsets_path: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        let mut value = |name: &str| -> std::io::Result<String> {
-            i += 1;
-            args.get(i).cloned().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("{name} needs a value"),
-                )
-            })
-        };
-        match a {
-            "--lib" => lib = Some(PathBuf::from(value("--lib")?)),
-            "--gpus" => gpus = value("--gpus")?.parse().map_err(bad_num)?,
-            "--configs" => n_configs = value("--configs")?.parse().map_err(bad_num)?,
-            "--seed" => seed = value("--seed")?.parse().map_err(bad_num)?,
-            "--max-boxes" => max_boxes = value("--max-boxes")?.parse().map_err(bad_num)?,
-            "--chunk-boxes" => chunk_boxes = value("--chunk-boxes")?.parse().map_err(bad_num)?,
-            "--out" => out = Some(PathBuf::from(value("--out")?)),
-            "--mode" => mode = value("--mode")?,
-            "--offsets" => offsets_path = Some(PathBuf::from(value("--offsets")?)),
-            other if other.starts_with("--") => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("unknown option {other}"),
-                ))
-            }
-            other => {
-                if data.is_some() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        "gpu-search takes one boxes.bin path",
-                    ));
-                }
-                data = Some(PathBuf::from(other));
-            }
-        }
-        i += 1;
-    }
-    let data_path = data.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "gpu-search needs a boxes.bin path",
-        )
-    })?;
-    let lib = lib
-        .or_else(|| std::env::var("VOXC_PAQ_LIB").ok().map(PathBuf::from))
-        .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "gpu-search needs --lib <libpaq_cuda.so> (or VOXC_PAQ_LIB)",
-            )
-        })?;
-    let gpu_mode = match mode.as_str() {
-        "boxes" => GpuMode::Boxes,
-        "bytes" => GpuMode::Bytes,
-        other => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("unknown GPU mode {other} (boxes|bytes)"),
-            ))
-        }
-    };
-    let item_size: u64 = if gpu_mode == GpuMode::Bytes { 1 } else { 8 };
-    let mut bytes = std::fs::read(&data_path)?;
-    let mut offsets: Option<Vec<u64>> = None;
-    if let Some(p) = &offsets_path {
-        let raw = std::fs::read(p)?;
-        if raw.len() % 8 != 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "offset file is not a u64 list",
-            ));
-        }
-        let mut v = Vec::with_capacity(raw.len() / 8);
-        for c in raw.chunks_exact(8) {
-            v.push(u64::from_le_bytes(c.try_into().unwrap()));
-        }
-        let end = *v.last().unwrap_or(&0);
-        let want = (end * item_size) as usize;
-        if want > bytes.len() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "offset file points past the data",
-            ));
-        }
-        bytes.truncate(want);
-        offsets = Some(v);
-    } else {
-        let limit = max_boxes.saturating_mul(item_size).min(bytes.len() as u64) as usize;
-        bytes.truncate(limit - limit % item_size as usize);
-    }
-    if bytes.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "empty input stream",
-        ));
-    }
-    let items = bytes.len() as u64 / item_size;
-    println!(
-        "gpu-search         {} configs, {} GPUs, {} {}s, {} jobs",
-        n_configs,
-        gpus,
-        items,
-        if gpu_mode == GpuMode::Bytes {
-            "byte"
-        } else {
-            "box"
-        },
-        offsets.as_ref().map(|o| o.len() - 1).unwrap_or(0)
-    );
-    let rows = if let Some(off) = offsets {
-        voxel_codec::gpu::random_search_offsets(
-            &lib, &bytes, &off, n_configs, seed, gpus, gpu_mode,
-        )?
-    } else {
-        voxel_codec::gpu::random_search(&lib, &bytes, n_configs, seed, chunk_boxes, gpus, gpu_mode)?
-    };
-    println!("{:>4} {:>12} {:>10}  params", "id", "bytes", "bits/item");
-    for r in rows.iter().take(10) {
-        println!(
-            "{:4} {:12} {:10.4}  tb={} ord={} cross={} blk={} lr={} rate={} w={}",
-            r.id,
-            r.bytes,
-            r.bits_per_item(),
-            r.params.table_bits,
-            r.params.orders,
-            r.params.cross,
-            r.params.block_ctx as u8,
-            r.params.lr_shift,
-            r.params.rate_shift,
-            r.params.weight_init
-        );
-    }
-    if let Some(path) = out {
-        let mut s =
-            String::from("# id bytes bits_per_item table_bits orders cross block lr rate weight\n");
-        for r in &rows {
-            s.push_str(&format!(
-                "{} {} {:.6} {} {} {} {} {} {} {}\n",
-                r.id,
-                r.bytes,
-                r.bits_per_item(),
-                r.params.table_bits,
-                r.params.orders,
-                r.params.cross,
-                r.params.block_ctx as u8,
-                r.params.lr_shift,
-                r.params.rate_shift,
-                r.params.weight_init
-            ));
-        }
-        std::fs::write(&path, s)?;
-        println!("wrote {}", path.display());
-    }
-    Ok(())
-}
-
-#[cfg(feature = "cuda")]
-fn bad_num(e: std::num::ParseIntError) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string())
 }
 
 fn stat(input: &Path) -> std::io::Result<()> {

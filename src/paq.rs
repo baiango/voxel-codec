@@ -15,9 +15,8 @@
 //! Byte position modulo 8 identifies the field, and field id is mixed into every
 //! context hash, so the eight box fields do not pollute one another's statistics.
 //!
-//! `PaqParams` is shared with the CUDA encoder. The GPU build uses the same
-//! model without the APM stage (and with smaller tables); an archive records
-//! the parameters so the decoder builds exactly the model the encoder used.
+//! `PaqParams` configures this CPU PAQ experiment. The CUDA build implements
+//! voxel-PAQ instead and does not use this model.
 
 pub const FIELDS: usize = 8;
 pub const MAX_ORDERS: usize = 6;

@@ -19,9 +19,9 @@ on the CPU after heightmap residual coding, down from 13.55 MB, against
 heightmaps and section light arrays are recomputed from decoded blocks; only a
 coded residual is kept.
 
-The archive path is voxel-PAQ only. Huffman/PAQ box code and the GPU byte/box
-PAQ search remain in the tree as explicit experiments (`dump`, `dump-nbt`,
-`gpu-search`), but they are not archive transforms.
+The archive path is voxel-PAQ only. The Huffman/box code remains in the tree as
+an explicit CPU experiment (`dump`), but it is not an archive transform, and
+CUDA is used only for voxel-PAQ encode/decode/search.
 
 A **chunk** below means one Minecraft chunk (a 16 x height x 16 NBT column),
 not a 16^3 section. The voxel model operates per section; PAQ scopes and GPU
@@ -60,13 +60,6 @@ voxel-codec search <region-dir|file.mca> \
 
 # Dump raw decompressed NBT with Minecraft-chunk offsets for PAQ experiments
 voxel-codec dump-nbt <region-dir> world.nbt
-cargo run --release --features cuda -- gpu-search world.nbt \
-  --offsets world.nbt.chunks --mode bytes \
-  --lib /path/to/libpaq_cuda.so --configs 64 --gpus 1
-
-# GPU PAQ configuration search over box symbols
-cargo run --release --features cuda -- gpu-search world.boxes \
-  --lib /path/to/libpaq_cuda.so --configs 64 --gpus 1
 ```
 
 Options:
@@ -317,17 +310,9 @@ the archive is 49,481 B smaller (4.01%). Decode is slightly faster (about
 5--6% over three warm runs) because the 505 KB generic-PAQ residual stream is
 gone. The full/large-world v18 benchmark is not claimed here.
 
-The model is ported to CUDA in `gpu/paq_cuda.cu` and driven by `src/gpu.rs`.
-Block and sky light are still one serial range-coded stream each, so the format
-is unchanged; the two types run on separate GPU threads. GPU encode first runs a
-count-only device pass to get the exact stream sizes, then writes them. On
-`r.0.0.mca` with `--vpaq-search 0`, the CPU (10 threads) and RTX 3070 builds
-produced the same 1,184,069-byte archive,
-SHA-256 `352f3f9b6f1b9d8dc1746df76533a1e96c1a88dcfa152f62dd9609280bf0aa89`.
-CPU and GPU unpack both matched the input byte-for-byte (0 mismatches), and a
-GPU `verify` run reported 0. End-to-end time on this small region: CPU pack
-17.6 s vs GPU pack 32.7 s; CPU unpack 8.4 s vs GPU unpack 17.7 s (the GPU
-decode also runs the voxel streams on the device).
+The light-residual model stays on the CPU. Block and sky light are one serial
+range-coded stream each; CUDA handles only the voxel streams, so `--gpu-lib`
+does not change the light bytes.
 
 #### Dedicated PPMd palette stream (archive v19)
 
@@ -446,7 +431,7 @@ A threaded pack produced the same archive bytes; threaded `verify` took
 19.7 s encode and 10.1 s decode, also with 0 mismatches.
 
 `unpack` + `compare` reported **0 mismatches**. Both CPU and GPU paths decode
-the same archive: the CUDA light stream is unchanged, while the heightmap
+the same archive: the CPU-coded light stream is unchanged, while the heightmap
 residual and the light manifest are always reconstructed on the CPU host before
 chunks are finished. Tests cover zero, sparse, heavy (all six types) and
 noncanonical heightmap residual, plus a sparse/non-contiguous light manifest

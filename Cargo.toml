@@ -12,7 +12,7 @@ ppmd-rust = "1.5.2"
 xz2 = "0.1"
 
 [features]
-# Opt in only when the CUDA PAQ search/FFI is actually used.
+# Opt in only when the CUDA voxel-PAQ encode/decode/search FFI is used.
 cuda = ["dep:libloading"]
 
 [profile.release]
