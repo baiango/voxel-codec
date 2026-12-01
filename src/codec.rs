@@ -7,10 +7,14 @@
 //! Layout, per chunk:
 //! * Every `sections[].block_states.data` long array is decoded to 4096 local
 //!   palette indices and coded with the voxel-aware PAQ model.
+//! * Every section's `block_states` compound is moved to a dedicated palette
+//!   stream, PPMd7-coded with order 32 and 7-Zip's reduced memory. A placeholder
+//!   keeps its exact position in the section field order, and decode restores
+//!   the palettes before the voxel stream is read.
 //! * Everything else in the chunk NBT -- biomes, light, heightmaps, entities,
-//!   block entities, palettes -- stays in a byte-exact NBT skeleton. Standard
-//!   9-bit heightmaps are replaced by values recomputed from the decoded blocks
-//!   plus a sparse/RLE coded residual, then restored on unpack.
+//!   block entities -- stays in a byte-exact xz NBT skeleton. Standard 9-bit
+//!   heightmaps are replaced by values recomputed from the decoded blocks plus a
+//!   sparse/RLE coded residual, then restored on unpack.
 //!
 //! Entropy layer:
 //! * `vpaq`: a 3-D context-mixing bitwise coder (see `vpaq.rs`, `paq.rs`).
@@ -31,6 +35,7 @@ use std::time::Instant;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use ppmd_rust::{Ppmd7Decoder, Ppmd7Encoder};
 use xz2::read::XzDecoder;
 use xz2::stream::{Check, Stream};
 use xz2::write::XzEncoder;
@@ -44,8 +49,15 @@ use crate::region::{self, Header, OutChunk};
 use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS, FLAG_BLOCK_CLASS};
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 18;
+const VERSION: u8 = 19;
 const VPAQ: &str = "__data_vpaq";
+
+/// 7-Zip's PPMd ultra preset uses order 32. Its `CEncProps::Normalize`
+/// reduces the 256 MiB default to the smallest power of two that covers
+/// 16x the input, which is exactly what `7zz -m0=PPMd:o32` does for a
+/// single file. The chosen memory is stored in the archive.
+const PALETTE_PPMD_ORDER: u32 = 32;
+const PALETTE_PPMD_DEFAULT_MEM: u64 = 1 << 28;
 
 /// Skeleton field categories used by the instrumentation. The order is part
 /// of the CSV contract: append, do not reorder.
@@ -121,6 +133,24 @@ pub enum SkeletonCoder {
     Xz,
 }
 
+/// Coder used for the dedicated palette/block-state stream. PPMd7 is the
+/// primary choice; xz is the fallback when PPMd is unavailable or does not
+/// produce a smaller stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteCoder {
+    Ppmd7,
+    Xz,
+}
+
+impl PaletteCoder {
+    pub fn name(self) -> &'static str {
+        match self {
+            PaletteCoder::Ppmd7 => "ppmd7",
+            PaletteCoder::Xz => "xz",
+        }
+    }
+}
+
 /// How the (config, chunk) search jobs are distributed over the usable GPUs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchSched {
@@ -190,6 +220,15 @@ pub struct Stats {
     pub on_disk_payload: usize,
     pub skeleton_bytes: usize,
     pub skeleton_zlib_bytes: usize,
+    /// Raw dedicated palette stream: concatenated named `block_states` tags.
+    pub palette_raw_bytes: usize,
+    /// Coded dedicated palette stream.
+    pub palette_stream_bytes: usize,
+    /// Coder chosen for the palette stream.
+    pub palette_coder: Option<PaletteCoder>,
+    /// PPMd7 order and reduced memory actually used (zero for xz fallback).
+    pub palette_ppmd_order: u32,
+    pub palette_ppmd_mem: u32,
     /// Raw skeleton bytes per field category, in `SKEL_CATEGORY_NAMES` order.
     pub skeleton_cat_raw: [usize; SKEL_CATEGORIES],
     /// Independently coded bytes per category (same coder as the skeleton),
@@ -356,6 +395,8 @@ struct ChunkRec {
     light_mask: u8,
     nbt_len: u32,
     skel_len: u32,
+    /// Number of named `block_states` tags moved to the palette stream.
+    palette_entries: u16,
 }
 
 struct RegionRec {
@@ -638,7 +679,6 @@ fn plan_vpaq(
 }
 
 /// Validate a section and append its indices for the GPU voxel-PAQ path.
-#[cfg(feature = "cuda")]
 fn collect_vpaq(
     section: &mut Tag,
     indices_out: &mut Vec<u8>,
@@ -696,6 +736,73 @@ fn collect_vpaq(
     below_out.push(below as u8);
     items[data_idx] = (VPAQ.to_string(), Tag::Byte(0));
     true
+}
+
+/// Section arrays for one chunk's voxel-PAQ model, in the exact shape the GPU
+/// path gathers (`collect_chunk_gpu`). Both the CPU benchmark and the CUDA
+/// kernel encode these same arrays, so the per-thread comparison uses identical
+/// input, palette lengths and block-class / below-layer side information.
+///
+/// This does not touch the archive format and is not used by `pack`.
+#[derive(Clone, Debug, Default)]
+pub struct VpaqChunkArrays {
+    /// 4096 local palette indices per coded section, in section order.
+    pub indices: Vec<u8>,
+    /// Palette length per coded section.
+    pub palettes: Vec<u16>,
+    /// `vpaq::SECTION_CLASSES` block classes per coded section.
+    pub classes: Vec<u8>,
+    /// One byte per coded section: 1 when the section immediately below it was
+    /// coded and is at `Y - 1`, so its top layer supplies the below neighbour.
+    pub below: Vec<u8>,
+    /// Coded-section offsets into `indices`, always `[0, ..., n_sections]`.
+    pub sections: Vec<u32>,
+}
+
+impl VpaqChunkArrays {
+    pub fn section_count(&self) -> usize {
+        self.palettes.len()
+    }
+
+    pub fn voxels(&self) -> usize {
+        self.palettes.len() * 4096
+    }
+
+    pub fn bits(&self) -> u64 {
+        self.voxels() as u64 * 8
+    }
+}
+
+/// Parse one chunk and collect the voxel-PAQ section arrays. Sections without a
+/// codable `block_states` are skipped exactly like `plan_vpaq` / the GPU
+/// collector do.
+pub fn collect_vpaq_chunk(chunk: &region::RawChunk) -> Option<VpaqChunkArrays> {
+    let mut doc = nbt::parse(&chunk.nbt).ok()?;
+    let sections = doc.root.get_mut("sections")?.as_list_mut()?;
+    let mut out = VpaqChunkArrays {
+        sections: vec![0],
+        ..VpaqChunkArrays::default()
+    };
+    let mut prev_y = None;
+    let mut prev_coded = false;
+    for section in sections.iter_mut() {
+        let y = section_y(section);
+        let below = prev_coded && matches!((prev_y, y), (Some(p), Some(c)) if p + 1 == c);
+        let coded = collect_vpaq(
+            section,
+            &mut out.indices,
+            &mut out.palettes,
+            &mut out.classes,
+            &mut out.below,
+            below,
+        );
+        if coded {
+            out.sections.push(out.palettes.len() as u32);
+        }
+        prev_y = y;
+        prev_coded = coded;
+    }
+    Some(out)
 }
 
 fn restore_section(
@@ -1008,11 +1115,14 @@ fn empty_cat_ranges() -> CatRanges {
 }
 
 /// Serialize a parsed chunk exactly like `nbt::write`, while recording which
-/// byte ranges belong to each skeleton category. Summing the recorded ranges
-/// reproduces the whole skeleton byte for byte.
-fn write_skeleton_categorized(doc: &nbt::Document) -> (Vec<u8>, CatRanges) {
+/// byte ranges belong to each skeleton category. Every `block_states` compound
+/// is replaced by an empty compound placeholder and its exact payload bytes are
+/// returned separately for the dedicated palette stream. Summing the recorded
+/// ranges still reproduces the whole (placeholder) skeleton byte for byte.
+fn write_skeleton_categorized(doc: &nbt::Document) -> (Vec<u8>, CatRanges, Vec<Vec<u8>>) {
     let mut out = Vec::new();
     let mut ranges = empty_cat_ranges();
+    let mut palettes = Vec::new();
 
     out.push(doc.root.type_id());
     nbt::write_string(&mut out, &doc.root_name);
@@ -1021,7 +1131,7 @@ fn write_skeleton_categorized(doc: &nbt::Document) -> (Vec<u8>, CatRanges) {
         // `parse` only produces compound roots; keep a safe fallback.
         nbt::write_payload(&mut out, &doc.root);
         ranges[CAT_OTHER].push((0, out.len() as u32));
-        return (out, ranges);
+        return (out, ranges, palettes);
     };
 
     for (key, value) in items {
@@ -1048,7 +1158,18 @@ fn write_skeleton_categorized(doc: &nbt::Document) -> (Vec<u8>, CatRanges) {
                                 _ => CAT_OTHER,
                             };
                             let start = out.len();
-                            nbt::write_named(&mut out, field, value);
+                            if field == "block_states" && matches!(value, Tag::Compound(_)) {
+                                // Keep the field name in place (so section key
+                                // order is preserved) but move the complete
+                                // named tag to the palette stream. This is the
+                                // exact stream 7-Zip was verified on.
+                                let mut named = Vec::new();
+                                nbt::write_named(&mut named, field, value);
+                                palettes.push(named);
+                                nbt::write_named(&mut out, field, &Tag::Compound(Vec::new()));
+                            } else {
+                                nbt::write_named(&mut out, field, value);
+                            }
                             ranges[cat].push((start as u32, (out.len() - start) as u32));
                         }
                         let start = out.len();
@@ -1083,7 +1204,59 @@ fn write_skeleton_categorized(doc: &nbt::Document) -> (Vec<u8>, CatRanges) {
         out.push(nbt::TAG_END);
         ranges[CAT_OTHER].push((start as u32, 1));
     }
-    (out, ranges)
+    (out, ranges, palettes)
+}
+
+/// 7-Zip `CEncProps::Normalize` for PPMd, with the ultra level's 256 MiB
+/// default. `raw_len` is the size of the single stream being compressed.
+fn palette_ppmd_mem(raw_len: usize) -> u32 {
+    let reduce = raw_len as u64;
+    let mut mem = PALETTE_PPMD_DEFAULT_MEM;
+    if mem / 16 > reduce {
+        for i in 16..32 {
+            let m = 1u64 << i;
+            if reduce <= m / 16 {
+                if mem > m {
+                    mem = m;
+                }
+                break;
+            }
+        }
+    }
+    mem as u32
+}
+
+fn encode_palette_ppmd(data: &[u8], order: u32, mem: u32) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut enc = Ppmd7Encoder::new(&mut out, order, mem).map_err(io::Error::other)?;
+    enc.write_all(data)?;
+    // 7-Zip's PPMd7 coder does not write an end marker; the raw length bounds
+    // the decoder. `finish(false)` matches that behaviour byte for byte.
+    enc.finish(false)?;
+    Ok(out)
+}
+
+fn decode_palette_ppmd(data: &[u8], order: u32, mem: u32, raw_len: usize) -> io::Result<Vec<u8>> {
+    let mut out = vec![0u8; raw_len];
+    let mut dec = Ppmd7Decoder::new(data, order, mem).map_err(io::Error::other)?;
+    dec.read_exact(&mut out)?;
+    Ok(out)
+}
+
+fn encode_palette_xz(data: &[u8]) -> io::Result<Vec<u8>> {
+    let stream = Stream::new_easy_encoder(9 | (1 << 31), Check::Crc64).map_err(io::Error::other)?;
+    let mut enc = XzEncoder::new_stream(Vec::new(), stream);
+    enc.write_all(data)?;
+    enc.finish()
+}
+
+fn decode_palette_xz(data: &[u8], raw_len: usize) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    XzDecoder::new(data).read_to_end(&mut out)?;
+    if out.len() != raw_len {
+        return Err(bad());
+    }
+    Ok(out)
 }
 
 /// Per-block-state bitmask of the heightmap types the block satisfies. Bit
@@ -2514,6 +2687,8 @@ struct ChunkOut {
     rec: ChunkRec,
     skel: Vec<u8>,
     cat_ranges: CatRanges,
+    /// Exact `block_states` compound payloads, in section order.
+    palettes: Vec<Vec<u8>>,
     heightmap: HeightmapOut,
     light: LightOut,
     /// Range-coded stream for the CPU chunk scope. A region-scope stream is
@@ -2532,7 +2707,14 @@ fn rewrite_chunk<F>(
     chunk: &region::RawChunk,
     model: &HeightmapModel,
     mut code: F,
-) -> (ChunkRec, Vec<u8>, CatRanges, HeightmapOut, LightOut)
+) -> (
+    ChunkRec,
+    Vec<u8>,
+    CatRanges,
+    Vec<Vec<u8>>,
+    HeightmapOut,
+    LightOut,
+)
 where
     F: FnMut(&mut Vec<Tag>),
 {
@@ -2544,6 +2726,7 @@ where
         light_mask: 0,
         nbt_len: chunk.nbt.len() as u32,
         skel_len: 0,
+        palette_entries: 0,
     };
 
     let parsed = nbt::parse(&chunk.nbt).ok().filter(|doc| {
@@ -2605,10 +2788,12 @@ where
                 }
             }
         }
-        let (skel, cat_ranges) = write_skeleton_categorized(&doc);
+        let (skel, cat_ranges, palettes) = write_skeleton_categorized(&doc);
         rec.raw = false;
         rec.skel_len = skel.len() as u32;
-        (rec, skel, cat_ranges, heightmap, light)
+        debug_assert!(palettes.len() <= u16::MAX as usize);
+        rec.palette_entries = palettes.len() as u16;
+        (rec, skel, cat_ranges, palettes, heightmap, light)
     } else {
         rec.skel_len = chunk.nbt.len() as u32;
         let mut cat_ranges = empty_cat_ranges();
@@ -2617,6 +2802,7 @@ where
             rec,
             chunk.nbt.clone(),
             cat_ranges,
+            Vec::new(),
             HeightmapOut::default(),
             LightOut::default(),
         )
@@ -2631,19 +2817,21 @@ fn encode_chunk_cpu(
 ) -> ChunkOut {
     let mut vpaq_model = crate::vpaq::VoxelModel::with_params(params);
     let mut enc = RangeEncoder::new();
-    let (rec, skel, cat_ranges, heightmap, light) = rewrite_chunk(chunk, model, |sections| {
-        let mut below = BelowTracker::default();
-        for section in sections {
-            let y = section_y(section);
-            let layer = below.layer(y);
-            let top = plan_vpaq(section, &mut vpaq_model, &mut enc, layer);
-            below.advance(y, top);
-        }
-    });
+    let (rec, skel, cat_ranges, palettes, heightmap, light) =
+        rewrite_chunk(chunk, model, |sections| {
+            let mut below = BelowTracker::default();
+            for section in sections {
+                let y = section_y(section);
+                let layer = below.layer(y);
+                let top = plan_vpaq(section, &mut vpaq_model, &mut enc, layer);
+                below.advance(y, top);
+            }
+        });
     ChunkOut {
         rec,
         skel,
         cat_ranges,
+        palettes,
         heightmap,
         light,
         stream: Some(enc.finish()),
@@ -2667,7 +2855,7 @@ fn encode_region_cpu(
     let out = chunks
         .iter()
         .map(|chunk| {
-            let (rec, skel, cat_ranges, heightmap, light) =
+            let (rec, skel, cat_ranges, palettes, heightmap, light) =
                 rewrite_chunk(chunk, model, |sections| {
                     let mut below = BelowTracker::default();
                     for section in sections {
@@ -2681,6 +2869,7 @@ fn encode_region_cpu(
                 rec,
                 skel,
                 cat_ranges,
+                palettes,
                 heightmap,
                 light,
                 stream: None,
@@ -2789,28 +2978,30 @@ fn collect_chunk_gpu(chunk: &region::RawChunk, model: &HeightmapModel) -> ChunkO
     let mut palettes = Vec::new();
     let mut classes = Vec::new();
     let mut below_flags = Vec::new();
-    let (rec, skel, cat_ranges, heightmap, light) = rewrite_chunk(chunk, model, |sections| {
-        let mut prev_y = None;
-        let mut prev_coded = false;
-        for section in sections {
-            let y = section_y(section);
-            let below = prev_coded && matches!((prev_y, y), (Some(p), Some(c)) if p + 1 == c);
-            let coded = collect_vpaq(
-                section,
-                &mut indices,
-                &mut palettes,
-                &mut classes,
-                &mut below_flags,
-                below,
-            );
-            prev_y = y;
-            prev_coded = coded;
-        }
-    });
+    let (rec, skel, cat_ranges, palette_entries, heightmap, light) =
+        rewrite_chunk(chunk, model, |sections| {
+            let mut prev_y = None;
+            let mut prev_coded = false;
+            for section in sections {
+                let y = section_y(section);
+                let below = prev_coded && matches!((prev_y, y), (Some(p), Some(c)) if p + 1 == c);
+                let coded = collect_vpaq(
+                    section,
+                    &mut indices,
+                    &mut palettes,
+                    &mut classes,
+                    &mut below_flags,
+                    below,
+                );
+                prev_y = y;
+                prev_coded = coded;
+            }
+        });
     ChunkOut {
         rec,
         skel,
         cat_ranges,
+        palettes: palette_entries,
         heightmap,
         light,
         stream: None,
@@ -3151,6 +3342,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let mut chunks: Vec<ChunkRec> = Vec::with_capacity(stats.chunks);
     let mut skeleton_blob: Vec<u8> = Vec::new();
     let mut skel_cat_ranges: CatRanges = empty_cat_ranges();
+    let mut palette_blob: Vec<u8> = Vec::new();
     let mut vpaq_streams: Vec<Vec<u8>> = Vec::new();
     let mut vpaq_indices: Vec<u8> = Vec::new();
     let mut vpaq_palettes: Vec<u16> = Vec::new();
@@ -3211,6 +3403,9 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
             }
             skeleton_blob.extend_from_slice(&out.skel);
             stats.skeleton_bytes += out.rec.skel_len as usize;
+            for entry in &out.palettes {
+                palette_blob.extend_from_slice(entry);
+            }
             chunks.push(out.rec);
             vpaq_indices.extend_from_slice(&out.vpaq_indices);
             vpaq_palettes.extend_from_slice(&out.vpaq_palettes);
@@ -3454,7 +3649,8 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
 
     stats.vpaq_stream_bytes = vpaq_streams.iter().map(|s| s.len()).sum();
 
-    // Compress the skeleton as one stream so chunks and regions share context.
+    // Compress the non-palette skeleton as one stream so chunks and regions
+    // share context.
     let skeleton_raw_len = skeleton_blob.len();
     let skeleton_z = match opts.skeleton {
         SkeletonCoder::Zlib => {
@@ -3464,8 +3660,8 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         }
         SkeletonCoder::Paq => crate::paq::encode_stream(&skeleton_blob),
         SkeletonCoder::Xz => {
-            // xz -9e: the extreme preset is what makes the long light/palette
-            // matches across chunks pay off.
+            // xz -9e: the extreme preset is what makes the long light matches
+            // across chunks pay off.
             let stream =
                 Stream::new_easy_encoder(9 | (1 << 31), Check::Crc64).map_err(io::Error::other)?;
             let mut enc = XzEncoder::new_stream(Vec::new(), stream);
@@ -3480,6 +3676,31 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     for (dst, value) in stats.skeleton_cat_coded.iter_mut().zip(cat_coded) {
         *dst = value;
     }
+
+    // The palette/block-state stream gets PPMd7 order 32 with 7-Zip's reduced
+    // memory. Keep xz as the fallback when PPMd errors or does not win.
+    stats.palette_raw_bytes = palette_blob.len();
+    let (palette_coder, palette_z, palette_order, palette_mem) = if palette_blob.is_empty() {
+        (PaletteCoder::Xz, Vec::new(), 0, 0)
+    } else {
+        let mem = palette_ppmd_mem(palette_blob.len());
+        let ppmd = encode_palette_ppmd(&palette_blob, PALETTE_PPMD_ORDER, mem);
+        let xz = encode_palette_xz(&palette_blob)?;
+        match ppmd {
+            Ok(ppmd) if ppmd.len() < xz.len() => {
+                (PaletteCoder::Ppmd7, ppmd, PALETTE_PPMD_ORDER, mem)
+            }
+            _ => (PaletteCoder::Xz, xz, 0, 0),
+        }
+    };
+    stats.palette_stream_bytes = palette_z.len();
+    stats.palette_coder = Some(palette_coder);
+    stats.palette_ppmd_order = palette_order;
+    stats.palette_ppmd_mem = palette_mem;
+    // The palette category is no longer part of the xz skeleton. Report its
+    // actual raw/coded sizes so the per-category composition stays meaningful.
+    stats.skeleton_cat_raw[CAT_PALETTE] = palette_blob.len();
+    stats.skeleton_cat_coded[CAT_PALETTE] = palette_z.len();
 
     let heightmap_entries = model.sorted_entries();
     let heightmap_table = {
@@ -3598,11 +3819,22 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         w.write_all(&[c.compression, flags])?;
         put_u32(&mut w, c.nbt_len)?;
         put_u32(&mut w, c.skel_len)?;
+        w.write_all(&c.palette_entries.to_le_bytes())?;
     }
 
     put_u64(&mut w, skeleton_raw_len as u64)?;
     put_u64(&mut w, skeleton_z.len() as u64)?;
     w.write_all(&skeleton_z)?;
+
+    w.write_all(&[match palette_coder {
+        PaletteCoder::Ppmd7 => 0,
+        PaletteCoder::Xz => 1,
+    }])?;
+    put_u32(&mut w, palette_order)?;
+    put_u32(&mut w, palette_mem)?;
+    put_u64(&mut w, palette_blob.len() as u64)?;
+    put_u64(&mut w, palette_z.len() as u64)?;
+    w.write_all(&palette_z)?;
 
     put_u32(&mut w, heightmap_table.len() as u32)?;
     w.write_all(&heightmap_table)?;
@@ -3856,6 +4088,7 @@ struct ArchiveChunk {
     has_light: bool,
     nbt_len: u32,
     skel_len: u32,
+    palette_entries: u16,
 }
 
 #[derive(Default)]
@@ -3875,9 +4108,37 @@ enum PreparedChunk {
     },
 }
 
+/// Put the exact named `block_states` tags back into the empty placeholders
+/// before any voxel decode reads the palettes.
+fn restore_palettes(doc: &mut nbt::Document, stream: &[u8]) -> Result<(), String> {
+    let mut pos = 0usize;
+    if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
+        for section in sections {
+            let Tag::Compound(fields) = section else {
+                continue;
+            };
+            for (key, value) in fields.iter_mut() {
+                if key == "block_states" && matches!(value, Tag::Compound(v) if v.is_empty()) {
+                    let (name, tag) =
+                        nbt::parse_named(stream, &mut pos).map_err(|e| e.to_string())?;
+                    if name != "block_states" {
+                        return Err("palette stream has an unexpected field".into());
+                    }
+                    *value = tag;
+                }
+            }
+        }
+    }
+    if pos != stream.len() {
+        return Err("unused palette stream bytes".into());
+    }
+    Ok(())
+}
+
 fn prepare_chunk(
     rec: &ArchiveChunk,
     skel: &[u8],
+    palette_record: Option<&[u8]>,
     source: Option<&mut VoxelSource<'_>>,
     model: &HeightmapModel,
     heightmap_residual: Option<&[u8]>,
@@ -3886,6 +4147,7 @@ fn prepare_chunk(
         return Ok(PreparedChunk::Raw(skel.to_vec()));
     }
     let mut doc = nbt::parse(skel).map_err(|e| e.to_string())?;
+    restore_palettes(&mut doc, palette_record.ok_or("missing palette record")?)?;
     {
         let source = source.ok_or("missing voxel stream")?;
         if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
@@ -4004,6 +4266,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         let has_light = flags & 0x80 != 0;
         let nbt_len = r.u32()?;
         let skel_len = r.u32()?;
+        let palette_entries = r.u16()?;
         chunks.push(ArchiveChunk {
             index,
             compression,
@@ -4012,6 +4275,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             has_light,
             nbt_len,
             skel_len,
+            palette_entries,
         });
     }
 
@@ -4031,6 +4295,46 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             v
         }
     };
+
+    let palette_coder = match r.u8()? {
+        0 => PaletteCoder::Ppmd7,
+        1 => PaletteCoder::Xz,
+        _ => return Err(bad()),
+    };
+    let palette_order = r.u32()?;
+    let palette_mem = r.u32()?;
+    let palette_raw_len = r.u64()? as usize;
+    let palette_z_len = r.u64()? as usize;
+    let palette_z = r.take(palette_z_len)?;
+    let palette_raw = if palette_raw_len == 0 {
+        Vec::new()
+    } else {
+        match palette_coder {
+            PaletteCoder::Ppmd7 => {
+                decode_palette_ppmd(palette_z, palette_order, palette_mem, palette_raw_len)?
+            }
+            PaletteCoder::Xz => decode_palette_xz(palette_z, palette_raw_len)?,
+        }
+    };
+    if palette_raw.len() != palette_raw_len {
+        return Err(bad());
+    }
+    let mut palette_records: Vec<Option<(usize, usize)>> = Vec::with_capacity(n_chunks);
+    let mut pos = 0usize;
+    for c in &chunks {
+        let start = pos;
+        for _ in 0..c.palette_entries {
+            let (name, _) = nbt::parse_named(&palette_raw, &mut pos)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            if name != "block_states" {
+                return Err(bad());
+            }
+        }
+        palette_records.push(Some((start, pos)));
+    }
+    if pos != palette_raw.len() {
+        return Err(bad());
+    }
 
     let heightmap_table_len = r.u32()? as usize;
     let heightmap_table_z = r.take(heightmap_table_len)?;
@@ -4172,6 +4476,11 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         archive_bytes: buf.len(),
         regions: n_regions,
         chunks: n_chunks,
+        palette_raw_bytes: palette_raw_len,
+        palette_stream_bytes: palette_z_len,
+        palette_coder: Some(palette_coder),
+        palette_ppmd_order: palette_order,
+        palette_ppmd_mem: palette_mem,
         vpaq_params: vpaq_params.first().copied(),
         search_seed: env_seed("VOXC_VPAQ_SEED", DEFAULT_VPAQ_SEED),
         ..Stats::default()
@@ -4190,7 +4499,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             let mut below_flags: Vec<u8> = Vec::new();
             let mut sec_off: Vec<u32> = vec![0];
             let mut scan = 0usize;
-            for c in &chunks {
+            for (gci, c) in chunks.iter().enumerate() {
                 let end = scan.checked_add(c.skel_len as usize).ok_or_else(bad)?;
                 if end > skeleton.len() {
                     return Err(bad());
@@ -4198,8 +4507,11 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                 let skel = &skeleton[scan..end];
                 scan = end;
                 if !c.raw {
-                    let doc = nbt::parse(skel)
+                    let mut doc = nbt::parse(skel)
                         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                    let (pa, pb) = palette_records[gci].ok_or_else(bad)?;
+                    restore_palettes(&mut doc, &palette_raw[pa..pb])
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                     if let Some(sections) = doc.root.get("sections").and_then(Tag::as_list) {
                         let mut prev_y = None;
                         let mut prev_coded = false;
@@ -4316,6 +4628,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let heightmap_residual_for = |gci: usize| -> Option<&[u8]> {
         heightmap_residuals[gci].map(|(a, b)| &heightmap_residual_raw[a..b])
     };
+    let palette_record_for =
+        |gci: usize| -> Option<&[u8]> { palette_records[gci].map(|(a, b)| &palette_raw[a..b]) };
 
     // Decode voxel streams and recompute light once. The dedicated residual
     // stream needs the recomputed light as context, so this pass must finish
@@ -4344,6 +4658,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                         prepare_chunk(
                             c,
                             skel,
+                            palette_record_for(gci),
                             Some(&mut source),
                             &model,
                             heightmap_residual_for(gci),
@@ -4380,6 +4695,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             prepare_chunk(
                 c,
                 skel,
+                palette_record_for(gci),
                 Some(&mut source),
                 &model,
                 heightmap_residual_for(gci),
@@ -4631,6 +4947,11 @@ pub struct VerifyReport {
     pub archive_bytes: usize,
     pub skeleton_bytes: usize,
     pub skeleton_zlib_bytes: usize,
+    pub palette_raw_bytes: usize,
+    pub palette_stream_bytes: usize,
+    pub palette_coder: Option<PaletteCoder>,
+    pub palette_ppmd_order: u32,
+    pub palette_ppmd_mem: u32,
     pub skeleton_cat_raw: [usize; SKEL_CATEGORIES],
     pub skeleton_cat_coded: [usize; SKEL_CATEGORIES],
     pub heightmap_omitted_chunks: usize,
@@ -4679,6 +5000,11 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
         archive_bytes: s.archive_bytes,
         skeleton_bytes: s.skeleton_bytes,
         skeleton_zlib_bytes: s.skeleton_zlib_bytes,
+        palette_raw_bytes: s.palette_raw_bytes,
+        palette_stream_bytes: s.palette_stream_bytes,
+        palette_coder: s.palette_coder,
+        palette_ppmd_order: s.palette_ppmd_order,
+        palette_ppmd_mem: s.palette_ppmd_mem,
         skeleton_cat_raw: s.skeleton_cat_raw,
         skeleton_cat_coded: s.skeleton_cat_coded,
         heightmap_omitted_chunks: s.heightmap_omitted_chunks,
@@ -5002,4 +5328,34 @@ pub fn cpu_search(input: &Path, opts: Options) -> io::Result<SearchReport> {
         config_chunk_tests: (ncfg * searched) as u64,
         baseline,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_ppmd_reduced_memory_matches_7zip() {
+        // 7zz -m0=PPMd:o32 on the r.0.0 palette stream reports mem26.
+        assert_eq!(palette_ppmd_mem(3_237_643), 1 << 26);
+        assert_eq!(palette_ppmd_mem(1_000_000), 1 << 24);
+    }
+
+    #[test]
+    fn palette_stream_coders_round_trip() {
+        let mut data = Vec::new();
+        for i in 0..600u32 {
+            data.extend_from_slice(b"\x0a\x00\x0dblock_states\x08\x00\x07palette");
+            data.extend_from_slice(&i.to_le_bytes());
+            data.extend_from_slice(b"minecraft:stone\x00");
+        }
+        let mem = palette_ppmd_mem(data.len());
+        let ppmd = encode_palette_ppmd(&data, PALETTE_PPMD_ORDER, mem).unwrap();
+        assert_eq!(
+            decode_palette_ppmd(&ppmd, PALETTE_PPMD_ORDER, mem, data.len()).unwrap(),
+            data
+        );
+        let xz = encode_palette_xz(&data).unwrap();
+        assert_eq!(decode_palette_xz(&xz, data.len()).unwrap(), data);
+    }
 }

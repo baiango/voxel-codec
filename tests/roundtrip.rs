@@ -696,3 +696,224 @@ fn nonstandard_light_arrays_are_preserved_byte_exactly() {
     let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
     assert_eq!(back.chunks[0].nbt, nbt);
 }
+
+// ---------------------------------------------------------------- palettes
+
+fn packed_long_array(indices: &[u8; 4096], bits: u32) -> Tag {
+    let per = 64 / bits as usize;
+    let mut words = vec![0u64; 4096usize.div_ceil(per)];
+    for (i, &v) in indices.iter().enumerate() {
+        words[i / per] |= (v as u64) << ((i % per) * bits as usize);
+    }
+    Tag::LongArray(words.into_iter().map(|w| w as i64).collect())
+}
+
+fn palette_indices(len: usize, seed: u32) -> [u8; 4096] {
+    let mut idx = [0u8; 4096];
+    for (i, slot) in idx.iter_mut().enumerate() {
+        *slot = ((i as u32 * 7 + seed) % len as u32) as u8;
+    }
+    idx
+}
+
+fn palette_section(y: i8, block_states: Tag, suffix: &[(&str, Tag)]) -> Tag {
+    let mut fields = vec![("Y".to_string(), Tag::Byte(y))];
+    fields.push(("block_states".to_string(), block_states));
+    for (key, value) in suffix {
+        fields.push(((*key).to_string(), value.clone()));
+    }
+    Tag::Compound(fields)
+}
+
+fn pack_unpack_roundtrip(name: &str, nbt: &[u8]) -> codec::Stats {
+    let dir = tmp(&format!("{name}-in"));
+    write_region(&dir.join("r.0.0.mca"), 1, nbt);
+    let archive = dir.join(format!("{name}.voxc"));
+    let out = tmp(&format!("{name}-out"));
+    let opts = heightmap_opts();
+    let stats = codec::pack(&dir, &archive, opts).unwrap();
+    codec::unpack(&archive, &out, opts).unwrap();
+    let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+    assert_eq!(back.chunks.len(), 1, "{name}");
+    assert_eq!(back.chunks[0].nbt, nbt, "{name}");
+    stats
+}
+
+#[test]
+fn repeated_palette_names_round_trip() {
+    // The same palette, including duplicate local entries, is repeated across
+    // many sections. The dedicated palette stream must preserve every copy.
+    let palette = [
+        "minecraft:stone",
+        "minecraft:stone",
+        "minecraft:dirt",
+        "minecraft:dirt",
+    ];
+    let mut sections = Vec::new();
+    for s in 0..24i8 {
+        let idx = palette_indices(palette.len(), s as u32);
+        sections.push(section(s - 12, &palette, Some(&idx)));
+    }
+    let nbt = chunk_with_sections(sections);
+    let stats = pack_unpack_roundtrip("palette-repeated", &nbt);
+    assert!(stats.palette_raw_bytes > 0);
+    assert!(stats.palette_stream_bytes > 0);
+    assert!(stats.palette_coder.is_some());
+}
+
+#[test]
+fn unusual_palette_shapes_round_trip() {
+    let old_shape = Tag::List {
+        elem_type: nbt::TAG_COMPOUND,
+        items: vec![
+            Tag::Compound(vec![("".to_string(), Tag::Str("minecraft:stone".into()))]),
+            Tag::Compound(vec![("".to_string(), Tag::Str("minecraft:dirt".into()))]),
+            Tag::Compound(vec![(
+                "".to_string(),
+                Tag::Str("minecraft:grass_block".into()),
+            )]),
+        ],
+    };
+    let modern_shape = Tag::List {
+        elem_type: nbt::TAG_COMPOUND,
+        items: vec![
+            Tag::Compound(vec![
+                ("id".to_string(), Tag::Str("minecraft:oak_stairs".into())),
+                (
+                    "properties".to_string(),
+                    Tag::Compound(vec![
+                        ("facing".to_string(), Tag::Str("north".into())),
+                        ("half".to_string(), Tag::Str("bottom".into())),
+                    ]),
+                ),
+            ]),
+            Tag::Compound(vec![("id".to_string(), Tag::Str("minecraft:dirt".into()))]),
+            Tag::Compound(vec![
+                ("Name".to_string(), Tag::Str("minecraft:sand".into())),
+                (
+                    "Properties".to_string(),
+                    Tag::Compound(vec![("waterlogged".to_string(), Tag::Str("false".into()))]),
+                ),
+            ]),
+        ],
+    };
+    let duplicate_strings = Tag::List {
+        elem_type: nbt::TAG_STRING,
+        items: vec![
+            Tag::Str("minecraft:stone".into()),
+            Tag::Str("minecraft:stone".into()),
+            Tag::Str("minecraft:dirt".into()),
+            Tag::Str("minecraft:dirt".into()),
+        ],
+    };
+    let single_string = Tag::List {
+        elem_type: nbt::TAG_STRING,
+        items: vec![Tag::Str("minecraft:air".into())],
+    };
+
+    let old_idx = palette_indices(3, 1);
+    let modern_idx = palette_indices(3, 2);
+    let dup_idx = palette_indices(4, 3);
+    let sections = vec![
+        palette_section(
+            -2,
+            Tag::Compound(vec![
+                ("palette".to_string(), old_shape),
+                ("data".to_string(), packed_long_array(&old_idx, 4)),
+            ]),
+            &[],
+        ),
+        palette_section(
+            0,
+            Tag::Compound(vec![
+                ("extra".to_string(), Tag::Int(99)),
+                ("palette".to_string(), modern_shape),
+                ("data".to_string(), packed_long_array(&modern_idx, 4)),
+            ]),
+            &[("AfterBlockStates", Tag::Str("kept".into()))],
+        ),
+        // One palette entry means the whole section is that state; no data
+        // array and no voxel stream, but the block_states bytes still move
+        // through the palette stream.
+        palette_section(
+            2,
+            Tag::Compound(vec![("palette".to_string(), single_string)]),
+            &[],
+        ),
+        palette_section(
+            4,
+            Tag::Compound(vec![
+                ("data".to_string(), packed_long_array(&dup_idx, 4)),
+                ("palette".to_string(), duplicate_strings),
+                ("custom_key".to_string(), Tag::Byte(7)),
+            ]),
+            &[],
+        ),
+    ];
+    let nbt = chunk_with_sections(sections);
+    let stats = pack_unpack_roundtrip("palette-unusual", &nbt);
+    assert!(stats.palette_raw_bytes > 0);
+}
+
+#[test]
+fn palette_split_preserves_exact_key_order() {
+    let idx = palette_indices(3, 4);
+    let palette = Tag::List {
+        elem_type: nbt::TAG_STRING,
+        items: vec![
+            Tag::Str("minecraft:stone".into()),
+            Tag::Str("minecraft:dirt".into()),
+            Tag::Str("minecraft:bedrock".into()),
+        ],
+    };
+    // Root keys, section keys and block_states keys are all deliberately out
+    // of canonical order. NBT is order-sensitive, so the round trip must keep
+    // these exact positions after the palette is restored.
+    let block_states = Tag::Compound(vec![
+        ("data".to_string(), packed_long_array(&idx, 4)),
+        ("zz_extra".to_string(), Tag::Int(11)),
+        ("palette".to_string(), palette),
+        ("aa_extra".to_string(), Tag::Str("tail".into())),
+    ]);
+    let section = Tag::Compound(vec![
+        ("z_field".to_string(), Tag::Str("after".into())),
+        ("block_states".to_string(), block_states),
+        ("Y".to_string(), Tag::Byte(3)),
+        ("a_field".to_string(), Tag::Int(5)),
+    ]);
+    let nbt = nbt::write(&Document {
+        root_name: String::new(),
+        root: Tag::Compound(vec![
+            ("z_root".to_string(), Tag::Int(1)),
+            (
+                "sections".to_string(),
+                Tag::List {
+                    elem_type: TAG_COMPOUND,
+                    items: vec![section],
+                },
+            ),
+            ("a_root".to_string(), Tag::Int(2)),
+        ]),
+    });
+    pack_unpack_roundtrip("palette-order", &nbt);
+}
+
+#[test]
+fn missing_block_states_round_trips_an_empty_palette_stream() {
+    let nbt = nbt::write(&Document {
+        root_name: String::new(),
+        root: Tag::Compound(vec![
+            ("DataVersion".to_string(), Tag::Int(5023)),
+            (
+                "sections".to_string(),
+                Tag::List {
+                    elem_type: TAG_COMPOUND,
+                    items: Vec::new(),
+                },
+            ),
+        ]),
+    });
+    let stats = pack_unpack_roundtrip("palette-empty", &nbt);
+    assert_eq!(stats.palette_raw_bytes, 0);
+    assert_eq!(stats.palette_stream_bytes, 0);
+}

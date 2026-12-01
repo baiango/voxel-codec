@@ -8,12 +8,14 @@ region file byte-for-byte at the uncompressed-NBT level.
 with contexts taken from the actual 3-D neighbours (left, below, back), so
 stone next to stone is predicted as stone instead of being rediscovered from a
 byte history. The default scope is one model per Minecraft chunk; the remaining
-NBT skeleton is xz -9e. With the GPU per-chunk config search on `New World`
-that is **13.61 MB** before heightmap omission (that configuration was not
-re-measured here); the fixed default model is **12.35 MB** on the CPU after
-heightmap residual coding, down from 13.55 MB, against 32.49 MB of Minecraft
-zlib payloads and 52.59 MB of `.mca` files. Standard heightmaps and section
-light arrays are recomputed from decoded blocks; only a coded residual is kept.
+NBT skeleton is xz -9e, while the block-state palettes move to a dedicated
+PPMd7 stream (order 32, 7-Zip reduced memory). With the GPU per-chunk config
+search on `New World` that is **13.61 MB** before heightmap omission (that
+configuration was not re-measured here); the fixed default model is **12.35 MB**
+on the CPU after heightmap residual coding, down from 13.55 MB, against
+32.49 MB of Minecraft zlib payloads and 52.59 MB of `.mca` files. Standard
+heightmaps and section light arrays are recomputed from decoded blocks; only a
+coded residual is kept.
 
 The archive path is voxel-PAQ only. Huffman/PAQ box code and the GPU byte/box
 PAQ search remain in the tree as explicit experiments (`dump`, `dump-nbt`,
@@ -308,6 +310,37 @@ GPU `verify` run reported 0. End-to-end time on this small region: CPU pack
 17.6 s vs GPU pack 32.7 s; CPU unpack 8.4 s vs GPU unpack 17.7 s (the GPU
 decode also runs the voxel streams on the device).
 
+#### Dedicated PPMd palette stream (archive v19)
+
+Every section's `block_states` compound is serialized byte-exactly, removed from
+the xz skeleton, and concatenated into one palette stream. The placeholder in
+the skeleton keeps the field's exact position, so section key order and NBT byte
+order are unchanged; the chunk table records how many palette tags belong to
+each chunk. Decode restores those tags before the voxel stream is read, then
+rewrites the section data arrays as before.
+
+The palette stream uses `ppmd-rust` 1.5.2 (`PPMd7`, no unsafe), order 32, with
+the same reduced-memory rule as 7-Zip's `CEncProps::Normalize`: the ultra
+level's 256 MiB default is cut to the smallest power of two covering 16x the
+input. For the 3,237,643-byte palette stream on `r.0.0.mca` this selects 64 MiB
+(`mem26`), exactly what `7zz -m0=PPMd:o32` chooses for that file. The Rust encoder
+produced the same 44,099-byte PPMd stream byte-for-byte (the 7z container adds a
+138-byte next header). If PPMd errors or does not beat xz, pack falls back to an
+xz palette stream and the decoder accepts either coder.
+
+Measurements on `r.0.0.mca` (794 chunks, CPU, 10 threads, byte-exact decode):
+
+| metric | v18 | v19 |
+|---|---:|---:|
+| archive | 1,184,069 B | **1,138,157 B** |
+| palette stream coded | 81,936 B (xz) | **44,099 B (PPMd7)** |
+| non-palette skeleton coded | 209.5 KB (whole skeleton) | **117.9 KB** |
+| palette table overhead | - | 1,588 B (794 x u16) |
+
+The palette stream is 37,837 B smaller than its xz-coded v18 form, and the whole
+archive is **45,912 B smaller (3.88%)**. `verify` reported **0 mismatches**.
+The full/large-world v19 benchmark is not claimed here.
+
 #### Skeleton coder benchmark (small regions)
 
 `skelbench` compares `xz -9e`, `zlib -9`, generic PAQ, PackBits RLE and
@@ -342,9 +375,10 @@ On the same three-region sample the field coder beats xz on `entities` only
 per-field selector enables it there. It loses to xz on palette/biomes/
 heightmaps/block-entities/other (palette is 19.5% larger in aggregate, but
 wins by 17.3% on `r.-1.0` alone), so those fields keep xz. All 68 measured rows
-decode byte-exactly. The archive still uses one xz skeleton stream; the field
-selector is measured by `skelbench` and is ready for a per-category archive
-layout when that is justified. See
+decode byte-exactly. The archive still uses one xz non-palette skeleton
+stream (the palette has its own PPMd stream in v19); the field selector is
+measured by `skelbench` and is ready for a per-category archive layout when
+that is justified. See
 [`results/FIELD_CODERS.md`](results/FIELD_CODERS.md) and
 [`results/FIELD_CODERS.csv`](results/FIELD_CODERS.csv).
 
@@ -602,7 +636,7 @@ rows from the actual CUDA search. The 32-candidate measurement on
 ## Archive format
 
 ```
-VOXC, version 18
+VOXC, version 19
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz
 vpaq params         count, then per model: table_bits, table_shift,
@@ -611,8 +645,10 @@ regions             x, z, 1024 timestamps, first chunk, chunk count
 chunks              local index, original compression, flags u8
                     (bit 0 raw, bits 1..6 removed heightmap types,
                     bit 7 light residual present),
-                    NBT length, skeleton length
-skeleton            raw length, coded length, bytes
+                    NBT length, skeleton length, palette entry count u16
+skeleton            non-palette skeleton: raw length, coded length, bytes
+palette             coder u8 (0 = PPMd7, 1 = xz), order u32, memory u32,
+                    raw length, coded length, bytes
 heightmaps          zlib-compressed table: key count, then per key
                     u16 length, bytes, u8 type mask
 heightmap residual  raw length, coded length, PAQ bytes; per chunk with a
@@ -623,6 +659,12 @@ light block         coded length, dedicated light-PAQ bytes
 light sky           coded length, dedicated light-PAQ bytes
 streams             count, lengths, bytes
 ```
+
+The chunk table's palette entry count splits the concatenated palette stream
+into per-chunk slices. Each slice is a sequence of complete named `block_states`
+tags, while the skeleton keeps only an empty placeholder at the original field
+position. Decode parses those tags back into the sections before any voxel
+decode. PPMd7 stores no end marker (as in 7-Zip); the raw length bounds decode.
 
 The heightmap record stores an order mode, optional insertion positions, a
 nonzero-type mask and one residual per type. The light manifest stores the
@@ -668,8 +710,8 @@ MIT-0 (MIT No Attribution). See [`LICENSE`](LICENSE).
 
 ## Limits
 
-* The archive is one stream; unpack loads the NBT skeleton into memory and
-  writes every region.
+* The archive is one file; unpack loads the non-palette NBT skeleton and the
+  palette stream into memory and writes every region.
 * CPU voxel-PAQ work is parallel across chunks (chunk scope) or regions
   (region scope); a single region-scope stream is sequential by definition.
   GPU encode and search use the queue across all usable devices.

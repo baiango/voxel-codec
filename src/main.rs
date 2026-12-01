@@ -83,6 +83,22 @@ fn report(stats: &Stats, opts: Options) {
     if stats.chunks > 0 {
         println!("skeleton (NBT)    {}", human(stats.skeleton_bytes));
         println!("skeleton (coded)  {}", human(stats.skeleton_zlib_bytes));
+        let palette_detail = if stats.palette_ppmd_order > 0 {
+            format!(
+                " order {}, mem {} MiB",
+                stats.palette_ppmd_order,
+                stats.palette_ppmd_mem / (1 << 20)
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "palette stream    {} raw -> {} coded ({}{})",
+            human(stats.palette_raw_bytes),
+            human(stats.palette_stream_bytes),
+            stats.palette_coder.map(|c| c.name()).unwrap_or("none"),
+            palette_detail
+        );
         for cat in 0..SKEL_CATEGORIES {
             println!(
                 "  {:<15} {:>10} raw  {:>10} coded",
@@ -542,6 +558,22 @@ fn main() -> ExitCode {
                 println!("archive           {}", human(r.archive_bytes));
                 println!("skeleton (NBT)    {}", human(r.skeleton_bytes));
                 println!("skeleton (coded)  {}", human(r.skeleton_zlib_bytes));
+                let palette_detail = if r.palette_ppmd_order > 0 {
+                    format!(
+                        " order {}, mem {} MiB",
+                        r.palette_ppmd_order,
+                        r.palette_ppmd_mem / (1 << 20)
+                    )
+                } else {
+                    String::new()
+                };
+                println!(
+                    "palette stream    {} raw -> {} coded ({}{})",
+                    human(r.palette_raw_bytes),
+                    human(r.palette_stream_bytes),
+                    r.palette_coder.map(|c| c.name()).unwrap_or("none"),
+                    palette_detail
+                );
                 for cat in 0..SKEL_CATEGORIES {
                     println!(
                         "  {:<15} {:>10} raw  {:>10} coded",

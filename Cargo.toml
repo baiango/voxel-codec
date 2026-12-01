@@ -8,6 +8,7 @@ license = "MIT-0"
 [dependencies]
 flate2 = "1.1"
 libloading = { version = "0.8", optional = true }
+ppmd-rust = "1.5.2"
 xz2 = "0.1"
 
 [features]
