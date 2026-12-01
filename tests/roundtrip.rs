@@ -1170,7 +1170,7 @@ fn corrupt_and_truncated_archives_are_rejected() {
     let bad_path = dir.join("bad.voxc");
 
     // Only the current archive version is accepted.
-    for version in [22u8, 23, 25] {
+    for version in [22u8, 23, 24] {
         let mut bad = bytes.clone();
         bad[4] = version;
         fs::write(&bad_path, &bad).unwrap();
