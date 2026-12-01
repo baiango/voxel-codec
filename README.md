@@ -135,6 +135,7 @@ The current default is the fixed v25 archive model with 10 CPU threads; GPU sear
 | Linear V1, zstd 6 (default) | 28.03 MB | Apple M4 | 1.31 s | 1.62 s | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | Apple M4 | 15.94 s | 1.79 s | 2.34x | 1.45x |
 | **default (v25, 2^13 tables), Apple M4 CPU** | **10.83 MB** | **Apple M4 (10 threads)** | **59.1 s** | **40.3 s** | **4.86x** | **3.00x** |
+| default (v25, 2^13 tables), same box, CPU only | 10.83 MB | Xeon, 12 threads | 91.3 s | 62.6 s | 4.86x | 3.00x |
 | **default (v25, 2^13 tables), RTX 3070** | **10.83 MB** | **RTX 3070 + 12 threads** | **69.2 s** | **36.1 s** | **4.86x** | **3.00x** |
 
 ### Previous model (v11, `flags=0`)
