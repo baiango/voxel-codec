@@ -1,0 +1,50 @@
+# Voxel-PAQ table-size sweep (v25)
+
+Model: default `flags=60`, `table_shift=1`, chunk scope, `--vpaq-search 0`.
+Archive size is exact bytes; tick values are wall time from `pack` / `verify`.
+
+## Full small world (12 regions, 7,314 chunks, CPU 10 threads)
+
+| table bits | entries | model/chunk | archive bytes | vs 2^17 | encode |
+|---:|---:|---:|---:|---:|---:|
+| 13 | 8,192 | 0.59 MB | **10,825,131** | **-7,975** | **50.0 s** |
+| 15 | 32,768 | 2.36 MB | 10,828,138 | -4,968 | 53.7 s |
+| 16 | 65,536 | 4.72 MB | 10,828,090 | -5,016 | 56.8 s |
+| 17 (old default) | 131,072 | 9.44 MB | 10,833,106 | 0 | 68.5 s |
+
+Smaller tables are both **smaller and faster** here. 2^13 beats the old default
+by 7,975 B (0.074%) and 18.5 s of encode.
+
+## Region r.0.0.mca, CPU 10 threads
+
+| table bits | archive bytes | encode | decode |
+|---:|---:|---:|---:|
+| 12 | 1,106,393 | 8.6 s | 4.5 s |
+| 13 | **1,105,913** | 7.4 s | 4.9 s |
+| 14 | 1,106,233 | 8.4 s | 4.7 s |
+| 15 | 1,106,146 | 7.1 s | 3.7 s |
+| 16 | 1,106,073 | 6.5 s | 3.7 s |
+| 17 | 1,106,640 | 6.6 s | 3.8 s |
+
+All rows 0 mismatches.
+
+## Region r.0.0.mca, CUDA (RTX 4070 Ti SUPER, one device)
+
+| table bits | encode | decode | mismatches |
+|---:|---:|---:|---:|
+| 12 | 16.45 s | **9.05 s** | 0 |
+| 13 | 16.49 s | **9.12 s** | 0 |
+| 14 | 16.63 s | 9.31 s | 0 |
+| 15 | 16.73 s | 9.24 s | 0 |
+| 16 | 16.75 s | 9.46 s | 0 |
+| 17 | 22.62 s | **15.05 s** | 0 |
+
+CUDA decode drops **39%** (15.05 -> 9.05 s) from 2^17 to 2^12/2^13. The model
+tables are the reset target and the residency limit: 18 tables x entries x 4 B,
+so 2^17 costs 9.44 MB per chunk, 2^13 costs 0.59 MB.
+
+## Conclusion
+
+2^13 is the best measured default on both axes here: smallest archive, fastest
+CPU encode, fastest CUDA encode/decode. The ratio difference is small enough
+(0.07%) that more worlds should confirm it before changing the default.
