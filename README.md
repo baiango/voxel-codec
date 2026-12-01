@@ -296,6 +296,18 @@ the archive is 49,481 B smaller (4.01%). Decode is slightly faster (about
 5--6% over three warm runs) because the 505 KB generic-PAQ residual stream is
 gone. The full/large-world v18 benchmark is not claimed here.
 
+The model is ported to CUDA in `gpu/paq_cuda.cu` and driven by `src/gpu.rs`.
+Block and sky light are still one serial range-coded stream each, so the format
+is unchanged; the two types run on separate GPU threads. GPU encode first runs a
+count-only device pass to get the exact stream sizes, then writes them. On
+`r.0.0.mca` with `--vpaq-search 0`, the CPU (10 threads) and RTX 3070 builds
+produced the same 1,184,069-byte archive,
+SHA-256 `352f3f9b6f1b9d8dc1746df76533a1e96c1a88dcfa152f62dd9609280bf0aa89`.
+CPU and GPU unpack both matched the input byte-for-byte (0 mismatches), and a
+GPU `verify` run reported 0. End-to-end time on this small region: CPU pack
+17.6 s vs GPU pack 32.7 s; CPU unpack 8.4 s vs GPU unpack 17.7 s (the GPU
+decode also runs the voxel streams on the device).
+
 #### Skeleton coder benchmark (small regions)
 
 `skelbench` compares `xz -9e`, `zlib -9`, generic PAQ, PackBits RLE and

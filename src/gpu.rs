@@ -991,6 +991,402 @@ pub fn vpaq_decode_chunks(
     Ok(out)
 }
 
+// ------------------------------------------------------- light residual model
+
+/// One light array plus the recomputed light field that gives it context.
+/// Mirrors `lres::ArrayCtx`; the slices borrow a chunk's recomputed grids.
+pub struct LightArrayCtx<'a> {
+    /// 0 = block light, 1 = sky light.
+    pub ty: u8,
+    pub values: &'a [u8],
+    pub emission: &'a [u8],
+    pub top: &'a [i32],
+    pub min_y: i32,
+    pub section_y: i32,
+    pub off: usize,
+}
+
+/// A light array and its residual diff, for GPU encoding.
+pub struct LightDiff<'a> {
+    pub ctx: LightArrayCtx<'a>,
+    pub diff: &'a [i8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LresArrayC {
+    ty: i32,
+    min_y: i32,
+    section_y: i32,
+    off: i32,
+    emission_len: i32,
+    values_off: i64,
+    emission_off: i64,
+    top_off: i64,
+    diff_off: i64,
+}
+
+const LRES_VOXELS: usize = 4096;
+
+/// Flattening builder shared by the encode and decode wrappers. Values,
+/// emission and top grids are deduplicated by their source address, so every
+/// array of a chunk points at one uploaded copy instead of a per-array copy.
+#[derive(Default)]
+struct LresBlobs {
+    arrays: Vec<LresArrayC>,
+    values: Vec<u8>,
+    emission: Vec<u8>,
+    top: Vec<i32>,
+    diffs: Vec<i8>,
+    seen_values: std::collections::HashMap<(usize, usize), i64>,
+    seen_emission: std::collections::HashMap<(usize, usize), i64>,
+    seen_top: std::collections::HashMap<(usize, usize), i64>,
+    n_block: usize,
+    n_sky: usize,
+}
+
+fn lres_intern_u8(
+    blob: &mut Vec<u8>,
+    seen: &mut std::collections::HashMap<(usize, usize), i64>,
+    data: &[u8],
+) -> i64 {
+    let key = (data.as_ptr() as usize, data.len());
+    if let Some(&off) = seen.get(&key) {
+        return off;
+    }
+    let off = blob.len() as i64;
+    blob.extend_from_slice(data);
+    seen.insert(key, off);
+    off
+}
+
+fn lres_intern_i32(
+    blob: &mut Vec<i32>,
+    seen: &mut std::collections::HashMap<(usize, usize), i64>,
+    data: &[i32],
+) -> i64 {
+    let key = (data.as_ptr() as usize, data.len());
+    if let Some(&off) = seen.get(&key) {
+        return off;
+    }
+    let off = blob.len() as i64;
+    blob.extend_from_slice(data);
+    seen.insert(key, off);
+    off
+}
+
+impl LresBlobs {
+    fn push(&mut self, ctx: &LightArrayCtx<'_>, diff: Option<&[i8]>) -> io::Result<()> {
+        let ty = ctx.ty as i32;
+        if ty != 0 && ty != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bad light residual type",
+            ));
+        }
+        if ctx.values.len() % LRES_VOXELS != 0
+            || ctx.emission.len() != ctx.values.len()
+            || ctx.top.len() != 256
+            || ctx.off % LRES_VOXELS != 0
+            || ctx.off + LRES_VOXELS > ctx.values.len()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "bad light residual array context",
+            ));
+        }
+        if ty == 0 {
+            if self.n_sky != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "light arrays must be grouped block then sky",
+                ));
+            }
+            self.n_block += 1;
+        } else {
+            self.n_sky += 1;
+        }
+        let values_off = lres_intern_u8(&mut self.values, &mut self.seen_values, ctx.values);
+        let emission_off =
+            lres_intern_u8(&mut self.emission, &mut self.seen_emission, ctx.emission);
+        let top_off = lres_intern_i32(&mut self.top, &mut self.seen_top, ctx.top);
+        let diff_off = if let Some(diff) = diff {
+            if diff.len() != LRES_VOXELS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "bad light residual diff length",
+                ));
+            }
+            let off = self.diffs.len() as i64;
+            self.diffs.extend_from_slice(diff);
+            off
+        } else {
+            (self.arrays.len() * LRES_VOXELS) as i64
+        };
+        self.arrays.push(LresArrayC {
+            ty,
+            min_y: ctx.min_y,
+            section_y: ctx.section_y,
+            off: ctx.off as i32,
+            emission_len: ctx.emission.len() as i32,
+            values_off,
+            emission_off,
+            top_off,
+            diff_off,
+        });
+        Ok(())
+    }
+}
+
+/// Builder for GPU light-residual encoding. Arrays must be pushed in archive
+/// order, block light before sky light.
+#[derive(Default)]
+pub struct LresEncoderInputs {
+    blobs: LresBlobs,
+}
+
+impl LresEncoderInputs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, ctx: &LightArrayCtx<'_>, diff: &[i8]) -> io::Result<()> {
+        self.blobs.push(ctx, Some(diff))
+    }
+
+    /// Encode both light types on the GPU. Returns `(block, sky)` streams.
+    pub fn encode(self, lib_path: &Path, device: i32) -> io::Result<(Vec<u8>, Vec<u8>)> {
+        lres_encode_blobs(lib_path, &self.blobs, device)
+    }
+}
+
+/// Builder for GPU light-residual decoding. Arrays must be pushed in the same
+/// order the CPU decoder visits them.
+#[derive(Default)]
+pub struct LresDecoderInputs {
+    blobs: LresBlobs,
+}
+
+impl LresDecoderInputs {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, ctx: &LightArrayCtx<'_>) -> io::Result<()> {
+        self.blobs.push(ctx, None)
+    }
+
+    /// Decode both streams on the GPU. Returns the flat per-array diffs in push
+    /// order; array `i` occupies `i * 4096 .. (i + 1) * 4096`.
+    pub fn decode(
+        self,
+        lib_path: &Path,
+        block_stream: &[u8],
+        sky_stream: &[u8],
+        device: i32,
+    ) -> io::Result<Vec<i8>> {
+        lres_decode_blobs(lib_path, &self.blobs, block_stream, sky_stream, device)
+    }
+}
+
+type LresPrepareFn = unsafe extern "C" fn(
+    *const LresArrayC,
+    i32,
+    i32,
+    *const u8,
+    u64,
+    *const u8,
+    u64,
+    *const i32,
+    u64,
+    *const i8,
+    u64,
+    i32,
+    *mut *mut std::ffi::c_void,
+    *mut u64,
+    *mut u64,
+    *mut c_char,
+    i32,
+) -> i32;
+
+type LresWriteFn = unsafe extern "C" fn(
+    *mut std::ffi::c_void,
+    *mut u8,
+    u64,
+    *mut u8,
+    u64,
+    *mut c_char,
+    i32,
+) -> i32;
+
+type LresFreeFn = unsafe extern "C" fn(*mut std::ffi::c_void);
+
+type LresDecodeFn = unsafe extern "C" fn(
+    *const LresArrayC,
+    i32,
+    i32,
+    *const u8,
+    u64,
+    *const u8,
+    u64,
+    *const i32,
+    u64,
+    *const u8,
+    u64,
+    *const u8,
+    u64,
+    *mut i8,
+    u64,
+    i32,
+    *mut c_char,
+    i32,
+) -> i32;
+
+fn lres_err(err: &[i8], rc: i32) -> io::Error {
+    let msg = unsafe { std::ffi::CStr::from_ptr(err.as_ptr()) }
+        .to_string_lossy()
+        .into_owned();
+    io::Error::new(
+        io::ErrorKind::Other,
+        format!("CUDA light residual failed ({rc}): {msg}"),
+    )
+}
+
+fn lres_encode_blobs(
+    lib_path: &Path,
+    blobs: &LresBlobs,
+    device: i32,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let lib = unsafe { Library::new(lib_path) }.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("cannot load {}: {e}", lib_path.display()),
+        )
+    })?;
+    let prepare: Symbol<LresPrepareFn> = unsafe { lib.get(b"lres_encode_prepare_cuda\0") }
+        .map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("lres_encode_prepare_cuda missing: {e}"),
+            )
+        })?;
+    let write: Symbol<LresWriteFn> =
+        unsafe { lib.get(b"lres_encode_write_cuda\0") }.map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("lres_encode_write_cuda missing: {e}"),
+            )
+        })?;
+    let free: Symbol<LresFreeFn> = unsafe { lib.get(b"lres_encode_free_cuda\0") }.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("lres_encode_free_cuda missing: {e}"),
+        )
+    })?;
+    let mut handle: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut block_len = 0u64;
+    let mut sky_len = 0u64;
+    let mut err = [0i8; 512];
+    let rc = unsafe {
+        prepare(
+            blobs.arrays.as_ptr(),
+            blobs.n_block as i32,
+            blobs.n_sky as i32,
+            blobs.values.as_ptr(),
+            blobs.values.len() as u64,
+            blobs.emission.as_ptr(),
+            blobs.emission.len() as u64,
+            blobs.top.as_ptr(),
+            blobs.top.len() as u64,
+            blobs.diffs.as_ptr(),
+            blobs.diffs.len() as u64,
+            device,
+            &mut handle,
+            &mut block_len,
+            &mut sky_len,
+            err.as_mut_ptr() as *mut c_char,
+            err.len() as i32,
+        )
+    };
+    if rc != 0 {
+        if !handle.is_null() {
+            unsafe { free(handle) };
+        }
+        return Err(lres_err(&err, rc));
+    }
+    let mut block = vec![0u8; block_len.max(1) as usize];
+    let mut sky = vec![0u8; sky_len.max(1) as usize];
+    let rc = unsafe {
+        write(
+            handle,
+            block.as_mut_ptr(),
+            block_len,
+            sky.as_mut_ptr(),
+            sky_len,
+            err.as_mut_ptr() as *mut c_char,
+            err.len() as i32,
+        )
+    };
+    unsafe { free(handle) };
+    if rc != 0 {
+        return Err(lres_err(&err, rc));
+    }
+    block.truncate(block_len as usize);
+    sky.truncate(sky_len as usize);
+    Ok((block, sky))
+}
+
+fn lres_decode_blobs(
+    lib_path: &Path,
+    blobs: &LresBlobs,
+    block_stream: &[u8],
+    sky_stream: &[u8],
+    device: i32,
+) -> io::Result<Vec<i8>> {
+    let lib = unsafe { Library::new(lib_path) }.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("cannot load {}: {e}", lib_path.display()),
+        )
+    })?;
+    let decode: Symbol<LresDecodeFn> = unsafe { lib.get(b"lres_decode_cuda\0") }.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("lres_decode_cuda missing: {e}"),
+        )
+    })?;
+    let diff_bytes = blobs.arrays.len() * LRES_VOXELS;
+    let mut diffs = vec![0i8; diff_bytes.max(1)];
+    let mut err = [0i8; 512];
+    let rc = unsafe {
+        decode(
+            blobs.arrays.as_ptr(),
+            blobs.n_block as i32,
+            blobs.n_sky as i32,
+            blobs.values.as_ptr(),
+            blobs.values.len() as u64,
+            blobs.emission.as_ptr(),
+            blobs.emission.len() as u64,
+            blobs.top.as_ptr(),
+            blobs.top.len() as u64,
+            block_stream.as_ptr(),
+            block_stream.len() as u64,
+            sky_stream.as_ptr(),
+            sky_stream.len() as u64,
+            diffs.as_mut_ptr(),
+            diff_bytes as u64,
+            device,
+            err.as_mut_ptr() as *mut c_char,
+            err.len() as i32,
+        )
+    };
+    if rc != 0 {
+        return Err(lres_err(&err, rc));
+    }
+    diffs.truncate(diff_bytes);
+    Ok(diffs)
+}
+
 /// Deterministic xorshift for configuration sampling; no external RNG.
 struct Rng(u64);
 

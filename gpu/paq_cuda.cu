@@ -77,6 +77,11 @@ struct RangeCounter {
     uint64_t bytes;
     uint8_t cache;
     uint8_t* out;
+    /// Hard output limit. Zero-length or oversized streams set `*overflow`
+    /// instead of writing past the buffer. The sentinel capacity means the
+    /// existing PAQ paths keep writing unchecked.
+    uint64_t cap;
+    int* overflow;
 
     __host__ __device__ void init(uint8_t* sink) {
         low = 0;
@@ -85,6 +90,14 @@ struct RangeCounter {
         bytes = 0;
         cache = 0;
         out = sink;
+        cap = ~0ULL;
+        overflow = nullptr;
+    }
+
+    __host__ __device__ void init_capped(uint8_t* sink, uint64_t limit, int* fail) {
+        init(sink);
+        cap = limit;
+        overflow = fail;
     }
 
     __host__ __device__ void shift_low() {
@@ -92,7 +105,13 @@ struct RangeCounter {
             uint8_t carry = (uint8_t)(low >> 32);
             uint8_t temp = cache;
             do {
-                if (out) out[bytes] = (uint8_t)(temp + carry);
+                if (out) {
+                    if (bytes < cap) {
+                        out[bytes] = (uint8_t)(temp + carry);
+                    } else if (overflow) {
+                        *overflow = 1;
+                    }
+                }
                 bytes++;
                 temp = 0xFF;
             } while (--cache_size != 0);
@@ -2106,6 +2125,705 @@ extern "C" int vpaq_device_sms_cuda(int device, int* sms, char* err, int err_len
     if ((e = cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, device)) != cudaSuccess)
         return fail("sm count", e);
     *sms = v;
+    return 0;
+}
+
+// ------------------------------------------------------- light residual model
+//
+// Dedicated block/sky light-residual PAQ model. This is the CUDA mirror of
+// src/lres.rs: the same context hash, mixer, adaptation and universal integer
+// code, so the GPU writes byte-identical streams. The range coder is serial
+// across the arrays of one light type, but block and sky light use independent
+// models and run in parallel (one thread each). Encoding runs twice on the
+// device: a count-only pass obtains the exact stream length, then a write pass
+// fills the caller's buffer.
+
+#define LR_NCTX 12
+#define LR_NIN (LR_NCTX + 1)
+#define LR_NFIELDS 48
+#define LR_MAX_FIELD_BITS 13
+#define LR_TABLE_BITS 16
+#define LR_TSIZE (1u << LR_TABLE_BITS)
+#define LR_TMASK (LR_TSIZE - 1u)
+#define LR_PROB_INIT 32768u
+#define LR_COUNT_MAX 15u
+#define LR_TAG_MASK 0x0FFFu
+#define LR_TAG_SHIFT 20u
+#define LR_GOLD 0x9E3779B97F4A7C15ULL
+#define LR_MIX_GOLD 0xC2B2AE3D27D4EB4FULL
+#define LR_VOXELS 4096
+
+#define LR_F_NRUNS_NBITS 0
+#define LR_F_NRUNS_MANT 1
+#define LR_F_GAP_NBITS 14
+#define LR_F_GAP_MANT 15
+#define LR_F_RUN_NBITS 28
+#define LR_F_RUN_MANT 29
+#define LR_F_DELTA 42
+#define LR_DELTA_BITS 5
+
+struct LresArrayC {
+    int32_t ty;
+    int32_t min_y;
+    int32_t section_y;
+    int32_t off;
+    int32_t emission_len;
+    int64_t values_off;
+    int64_t emission_off;
+    int64_t top_off;
+    int64_t diff_off;
+};
+
+__device__ __forceinline__ int lr_entry_prob(uint32_t e) {
+    return (int)(e & 0xFFFFu);
+}
+
+__device__ __forceinline__ uint32_t lr_entry_count(uint32_t e) {
+    return (e >> 16) & LR_COUNT_MAX;
+}
+
+__device__ __forceinline__ uint32_t lr_entry_tag(uint32_t e) {
+    return e >> LR_TAG_SHIFT;
+}
+
+__device__ __forceinline__ uint32_t lr_make_entry(int prob, uint32_t count, uint32_t tag) {
+    return ((uint32_t)prob & 0xFFFFu) | ((count & LR_COUNT_MAX) << 16)
+        | ((tag & LR_TAG_MASK) << LR_TAG_SHIFT);
+}
+
+__device__ __forceinline__ int lr_adapt_shift(uint32_t count) {
+    int delta = (count <= 5) ? -2 : (count <= 9 ? 1 : 2);
+    return dclamp(1 + delta, 1, 12);
+}
+
+__device__ __forceinline__ int lr_bucket(int v) {
+    v = v < 0 ? 0 : v;
+    if (v == 0) return 0;
+    if (v == 1) return 1;
+    if (v <= 3) return 2;
+    if (v <= 7) return 3;
+    if (v <= 15) return 4;
+    if (v <= 31) return 5;
+    if (v <= 63) return 6;
+    if (v <= 127) return 7;
+    if (v <= 255) return 8;
+    return 9;
+}
+
+__device__ __forceinline__ uint64_t lr_gold_mul(uint64_t a, uint64_t b) {
+    return a * b;
+}
+
+__device__ __forceinline__ void lr_tkey(uint64_t ctx, int slot, int field,
+                                       uint32_t prefix, uint32_t* idx,
+                                       uint32_t* tag) {
+    uint64_t key = ctx ^ ((uint64_t)(slot + 1) * LR_GOLD);
+    key ^= ((uint64_t)(field + 1) << 1) * LR_MIX_GOLD;
+    key ^= (uint64_t)prefix * 0xA24BAED4963EE407ULL;
+    key = lr_gold_mul(key, LR_GOLD);
+    *idx = (uint32_t)((key >> 24) & LR_TMASK);
+    *tag = (uint32_t)((key >> 44) & LR_TAG_MASK);
+}
+
+__device__ __forceinline__ int lr_predict(const uint64_t keys[LR_NCTX],
+                                          uint32_t* tables, int* w, int field,
+                                          int bitpos, uint32_t prefix,
+                                          const int16_t* stretch,
+                                          const int16_t* squash,
+                                          int st[LR_NIN]) {
+    long long dot = 0;
+    const int* wr = w + (field * LR_MAX_FIELD_BITS + bitpos) * LR_NIN;
+    for (int slot = 0; slot < LR_NCTX; slot++) {
+        uint32_t idx, tag;
+        lr_tkey(keys[slot], slot, field, prefix, &idx, &tag);
+        uint32_t e = tables[(uint64_t)slot * LR_TSIZE + idx];
+        int prob = (lr_entry_tag(e) == tag) ? lr_entry_prob(e) : (int)LR_PROB_INIT;
+        int p = dclamp(prob >> 4, 1, 4095);
+        int s = stretch[p];
+        st[slot] = s;
+        dot += (long long)wr[slot] * (long long)s;
+    }
+    st[LR_NCTX] = 256;
+    dot += (long long)wr[LR_NCTX] * 256LL;
+    int x = dclamp((int)(dot >> 16), -2047, 2047);
+    return squash[x + 2048];
+}
+
+__device__ __forceinline__ void lr_update(const uint64_t keys[LR_NCTX],
+                                          uint32_t* tables, int* w, int field,
+                                          int bitpos, uint32_t prefix, int bit,
+                                          int p_mix, const int st[LR_NIN]) {
+    int err = (bit << 12) - p_mix;
+    int* wr = w + (field * LR_MAX_FIELD_BITS + bitpos) * LR_NIN;
+    for (int i = 0; i < LR_NIN; i++) {
+        int nw = wr[i] + ((err * st[i]) >> 13);
+        wr[i] = dclamp(nw, -(1 << 22), (1 << 22));
+    }
+    for (int slot = 0; slot < LR_NCTX; slot++) {
+        uint32_t idx, tag;
+        lr_tkey(keys[slot], slot, field, prefix, &idx, &tag);
+        uint32_t base = (uint64_t)slot * LR_TSIZE + idx;
+        uint32_t e = tables[base];
+        bool collides = lr_entry_tag(e) != tag;
+        int cur = collides ? (int)LR_PROB_INIT : lr_entry_prob(e);
+        uint32_t count = collides ? 0 : lr_entry_count(e);
+        int shift = lr_adapt_shift(count);
+        int target = bit ? 65535 : 0;
+        int prob = cur + ((target - cur) >> shift);
+        count = count < LR_COUNT_MAX ? count + 1 : LR_COUNT_MAX;
+        tables[base] = lr_make_entry(prob, count, tag);
+    }
+}
+
+__device__ __forceinline__ void lr_code_bit(uint64_t* keys, uint32_t* tables,
+                                            int* w, int field, int bitpos,
+                                            uint32_t prefix, int bit,
+                                            RangeCounter& rc,
+                                            const int16_t* stretch,
+                                            const int16_t* squash) {
+    int st[LR_NIN];
+    int pred = lr_predict(keys, tables, w, field, bitpos, prefix, stretch, squash, st);
+    rc.encode(bit, 4096 - pred);
+    lr_update(keys, tables, w, field, bitpos, prefix, bit, pred, st);
+}
+
+__device__ __forceinline__ int lr_decode_bit(uint64_t* keys, uint32_t* tables,
+                                             int* w, int field, int bitpos,
+                                             uint32_t prefix,
+                                             RangeDecoderC& rd,
+                                             const int16_t* stretch,
+                                             const int16_t* squash) {
+    int st[LR_NIN];
+    int pred = lr_predict(keys, tables, w, field, bitpos, prefix, stretch, squash, st);
+    int bit = rd.decode(4096 - pred);
+    lr_update(keys, tables, w, field, bitpos, prefix, bit, pred, st);
+    return bit;
+}
+
+__device__ void lr_encode_uint(uint64_t* keys, uint32_t* tables, int* w,
+                               int nbits_field, int mant_field, uint32_t value,
+                               RangeCounter& rc, const int16_t* stretch,
+                               const int16_t* squash) {
+    uint32_t nbits = 0;
+    if (value != 0) {
+        uint32_t v = value;
+        while (v) { nbits++; v >>= 1; }
+    }
+    uint32_t prefix = 1;
+    for (int bitpos = 0; bitpos < 4; bitpos++) {
+        int bit = (int)((nbits >> (3 - bitpos)) & 1u);
+        lr_code_bit(keys, tables, w, nbits_field, bitpos, prefix, bit, rc, stretch, squash);
+        prefix = (prefix << 1) | (uint32_t)bit;
+    }
+    if (nbits > 0) {
+        int field = mant_field + (int)nbits - 1;
+        prefix = 1;
+        for (uint32_t i = 0; i < nbits; i++) {
+            int bit = (int)((value >> (nbits - 1 - i)) & 1u);
+            lr_code_bit(keys, tables, w, field, (int)i, prefix, bit, rc, stretch, squash);
+            prefix = (prefix << 1) | (uint32_t)bit;
+        }
+    }
+}
+
+__device__ uint32_t lr_decode_uint(uint64_t* keys, uint32_t* tables, int* w,
+                                   int nbits_field, int mant_field,
+                                   RangeDecoderC& rd, int* bad,
+                                   const int16_t* stretch,
+                                   const int16_t* squash) {
+    uint32_t nbits = 0;
+    uint32_t prefix = 1;
+    for (int bitpos = 0; bitpos < 4; bitpos++) {
+        int bit = lr_decode_bit(keys, tables, w, nbits_field, bitpos, prefix, rd,
+                                stretch, squash);
+        nbits = (nbits << 1) | (uint32_t)bit;
+        prefix = (prefix << 1) | (uint32_t)bit;
+    }
+    if (nbits > 13) {
+        *bad = 1;
+        return 0;
+    }
+    if (nbits == 0) return 0;
+    int field = mant_field + (int)nbits - 1;
+    uint32_t value = 1;
+    prefix = 1;
+    for (uint32_t i = 0; i < nbits; i++) {
+        int bit = lr_decode_bit(keys, tables, w, field, (int)i, prefix, rd,
+                                stretch, squash);
+        value = (value << 1) | (uint32_t)bit;
+        prefix = (prefix << 1) | (uint32_t)bit;
+    }
+    return value & ((1u << nbits) - 1u);
+}
+
+__device__ void lr_encode_delta(uint64_t* keys, uint32_t* tables, int* w,
+                                int d, RangeCounter& rc, const int16_t* stretch,
+                                const int16_t* squash) {
+    uint32_t code = (uint32_t)((d << 1) ^ (d >> 31));
+    uint32_t prefix = 1;
+    for (int bitpos = 0; bitpos < LR_DELTA_BITS; bitpos++) {
+        int bit = (int)((code >> (LR_DELTA_BITS - 1 - bitpos)) & 1u);
+        lr_code_bit(keys, tables, w, LR_F_DELTA, bitpos, prefix, bit, rc,
+                    stretch, squash);
+        prefix = (prefix << 1) | (uint32_t)bit;
+    }
+}
+
+__device__ int lr_decode_delta(uint64_t* keys, uint32_t* tables, int* w,
+                               RangeDecoderC& rd, int* bad,
+                               const int16_t* stretch, const int16_t* squash) {
+    uint32_t code = 0;
+    uint32_t prefix = 1;
+    for (int bitpos = 0; bitpos < LR_DELTA_BITS; bitpos++) {
+        int bit = lr_decode_bit(keys, tables, w, LR_F_DELTA, bitpos, prefix, rd,
+                                stretch, squash);
+        code = (code << 1) | (uint32_t)bit;
+        prefix = (prefix << 1) | (uint32_t)bit;
+    }
+    if (code == 0 || code > 30) {
+        *bad = 1;
+        return 0;
+    }
+    uint32_t mask = (uint32_t)(-((int)(code & 1u)));
+    return (int)((code >> 1) ^ mask);
+}
+
+__device__ void lr_context_keys(const LresArrayC& a, const uint8_t* values,
+                                const uint8_t* emission, const int32_t* top,
+                                int local, uint32_t zero_run, int last_delta,
+                                uint64_t keys[LR_NCTX]) {
+    int g = a.off + local;
+    int x = local & 15;
+    int z = (local >> 4) & 15;
+    int y_local = local >> 8;
+    int world_y = a.min_y * 16 + (g >> 8);
+    int col = g & 255;
+
+    uint64_t v = values[g];
+    uint64_t left = x > 0 ? values[g - 1] : 0;
+    uint64_t below = g >= 256 ? values[g - 256] : 0;
+    uint64_t back = z > 0 ? values[g - 16] : 0;
+
+    uint64_t edge_a, edge_b;
+    if (a.ty == 1) {
+        int topv = top[col];
+        int surf = world_y - topv;
+        int top_bucket = dclamp(topv - a.min_y * 16, 0, 511) / 16;
+        edge_a = (uint64_t)(dclamp(surf, -64, 64) + 64);
+        edge_b = (uint64_t)top_bucket;
+    } else {
+        uint64_t e0 = g < a.emission_len ? emission[g] : 0;
+        int cy = g >> 8;
+        int cx = g & 15;
+        int cz = (g >> 4) & 15;
+        uint64_t best = 0;
+        for (int dy = -1; dy <= 1; dy++) {
+            int yy = cy + dy;
+            if (yy < 0 || yy * 256 >= a.emission_len) continue;
+            for (int dz = -1; dz <= 1; dz++) {
+                int zz = cz + dz;
+                if (zz < 0 || zz >= 16) continue;
+                for (int dx = -1; dx <= 1; dx++) {
+                    int xx = cx + dx;
+                    if (xx < 0 || xx >= 16) continue;
+                    int idx = yy * 256 + zz * 16 + xx;
+                    if (idx < a.emission_len) {
+                        uint64_t e = emission[idx];
+                        if (e > best) best = e;
+                    }
+                }
+            }
+        }
+        edge_a = e0;
+        edge_b = best;
+    }
+
+    int y_bucket = (dclamp(a.section_y, -1024, 1024) + 1024) / 16;
+    int abs_delta = last_delta < 0 ? -last_delta : last_delta;
+    keys[0] = v;
+    keys[1] = left;
+    keys[2] = below;
+    keys[3] = back;
+    keys[4] = left | (below << 4) | (back << 8);
+    keys[5] = (uint64_t)y_local | ((uint64_t)y_bucket << 4);
+    keys[6] = (uint64_t)x | ((uint64_t)z << 4) | ((uint64_t)(local >> 4) << 8);
+    keys[7] = (uint64_t)lr_bucket((int)zero_run)
+        | ((uint64_t)lr_bucket(abs_delta) << 4);
+    keys[8] = edge_a;
+    keys[9] = edge_b;
+    keys[10] = (uint64_t)(last_delta + 15);
+    keys[11] = v | (left << 4) | (below << 8) | (back << 12);
+}
+
+__device__ __forceinline__ bool lr_next_run(const int8_t* diff, int& i,
+                                            int& last_end, uint32_t& gap,
+                                            uint32_t& run, int& d) {
+    while (i < LR_VOXELS && diff[i] == 0) i++;
+    if (i >= LR_VOXELS) return false;
+    gap = (uint32_t)(i - last_end);
+    d = (int)diff[i];
+    int start = i;
+    i++;
+    while (i < LR_VOXELS && (int)diff[i] == d) i++;
+    run = (uint32_t)(i - start);
+    last_end = i;
+    return true;
+}
+
+__device__ void lr_reset(uint32_t* tables, int* weights) {
+    for (int slot = 0; slot < LR_NCTX; slot++) {
+        uint32_t* t = tables + (uint64_t)slot * LR_TSIZE;
+        for (uint32_t j = 0; j < LR_TSIZE; j++) t[j] = LR_PROB_INIT;
+    }
+    for (int f = 0; f < LR_NFIELDS * LR_MAX_FIELD_BITS; f++) {
+        int* w = weights + f * LR_NIN;
+        for (int i = 0; i < LR_NCTX; i++) w[i] = 8192;
+        w[LR_NCTX] = 0;
+    }
+}
+
+__global__ void lres_encode_kernel(
+    const LresArrayC* arrays, int n_block, int n_sky,
+    const uint8_t* values, const uint8_t* emission, const int32_t* top,
+    const int8_t* diffs,
+    uint8_t* out_block, uint64_t cap_block,
+    uint8_t* out_sky, uint64_t cap_sky,
+    uint64_t* out_lens, uint32_t* tables, int* weights,
+    const int16_t* stretch, const int16_t* squash, int* overflow) {
+    int tid = threadIdx.x;
+    if (tid > 1) return;
+    int start = tid == 0 ? 0 : n_block;
+    int end = tid == 0 ? n_block : n_block + n_sky;
+    uint32_t* tbase = tables + (uint64_t)tid * LR_NCTX * LR_TSIZE;
+    int* wbase = weights + (uint64_t)tid * LR_NFIELDS * LR_MAX_FIELD_BITS * LR_NIN;
+    lr_reset(tbase, wbase);
+
+    uint8_t* out = tid == 0 ? out_block : out_sky;
+    uint64_t cap = tid == 0 ? cap_block : cap_sky;
+    RangeCounter rc;
+    rc.init_capped(out, out ? cap : 0, overflow);
+
+    for (int ai = start; ai < end; ai++) {
+        const LresArrayC& a = arrays[ai];
+        const uint8_t* val = values + a.values_off;
+        const uint8_t* emi = emission + a.emission_off;
+        const int32_t* tp = top + a.top_off;
+        const int8_t* diff = diffs + a.diff_off;
+
+        int i = 0, last_end = 0;
+        uint32_t gap = 0, run = 0;
+        int d = 0;
+        uint32_t nruns = 0;
+        while (lr_next_run(diff, i, last_end, gap, run, d)) nruns++;
+
+        uint64_t keys[LR_NCTX];
+        lr_context_keys(a, val, emi, tp, 0, 0, 0, keys);
+        lr_encode_uint(keys, tbase, wbase, LR_F_NRUNS_NBITS, LR_F_NRUNS_MANT,
+                       nruns, rc, stretch, squash);
+
+        int pos = 0;
+        uint32_t prev_gap = 0;
+        int last_delta = 0;
+        i = 0;
+        last_end = 0;
+        while (lr_next_run(diff, i, last_end, gap, run, d)) {
+            lr_context_keys(a, val, emi, tp, pos, prev_gap, last_delta, keys);
+            lr_encode_uint(keys, tbase, wbase, LR_F_GAP_NBITS, LR_F_GAP_MANT,
+                           gap, rc, stretch, squash);
+            int event = pos + (int)gap;
+            lr_context_keys(a, val, emi, tp, event, gap, last_delta, keys);
+            lr_encode_uint(keys, tbase, wbase, LR_F_RUN_NBITS, LR_F_RUN_MANT,
+                           run - 1, rc, stretch, squash);
+            lr_encode_delta(keys, tbase, wbase, d, rc, stretch, squash);
+            pos = event + (int)run;
+            prev_gap = gap;
+            last_delta = d;
+        }
+    }
+    rc.finish();
+    out_lens[tid] = rc.bytes;
+}
+
+__global__ void lres_decode_kernel(
+    const LresArrayC* arrays, int n_block, int n_sky,
+    const uint8_t* values, const uint8_t* emission, const int32_t* top,
+    const uint8_t* block_stream, uint64_t block_len,
+    const uint8_t* sky_stream, uint64_t sky_len,
+    int8_t* diffs, uint32_t* tables, int* weights,
+    const int16_t* stretch, const int16_t* squash, int* status) {
+    int tid = threadIdx.x;
+    if (tid > 1) return;
+    int start = tid == 0 ? 0 : n_block;
+    int end = tid == 0 ? n_block : n_block + n_sky;
+    uint32_t* tbase = tables + (uint64_t)tid * LR_NCTX * LR_TSIZE;
+    int* wbase = weights + (uint64_t)tid * LR_NFIELDS * LR_MAX_FIELD_BITS * LR_NIN;
+    lr_reset(tbase, wbase);
+
+    const uint8_t* stream = tid == 0 ? block_stream : sky_stream;
+    uint64_t slen = tid == 0 ? block_len : sky_len;
+    RangeDecoderC rd;
+    rd.init(stream, slen);
+
+    int bad = 0;
+    for (int ai = start; ai < end && !bad; ai++) {
+        const LresArrayC& a = arrays[ai];
+        const uint8_t* val = values + a.values_off;
+        const uint8_t* emi = emission + a.emission_off;
+        const int32_t* tp = top + a.top_off;
+        int8_t* diff = diffs + a.diff_off;
+        for (int i = 0; i < LR_VOXELS; i++) diff[i] = 0;
+
+        uint64_t keys[LR_NCTX];
+        lr_context_keys(a, val, emi, tp, 0, 0, 0, keys);
+        uint32_t nruns = lr_decode_uint(keys, tbase, wbase, LR_F_NRUNS_NBITS,
+                                        LR_F_NRUNS_MANT, rd, &bad, stretch, squash);
+        if (bad || nruns > LR_VOXELS) { bad = 1; break; }
+
+        int pos = 0;
+        uint32_t prev_gap = 0;
+        int last_delta = 0;
+        for (uint32_t r = 0; r < nruns; r++) {
+            int remaining = LR_VOXELS - pos;
+            if (remaining == 0) { bad = 1; break; }
+            lr_context_keys(a, val, emi, tp, pos, prev_gap, last_delta, keys);
+            uint32_t gap = lr_decode_uint(keys, tbase, wbase, LR_F_GAP_NBITS,
+                                          LR_F_GAP_MANT, rd, &bad, stretch, squash);
+            if (bad || gap >= (uint32_t)remaining) { bad = 1; break; }
+            int event = pos + (int)gap;
+            lr_context_keys(a, val, emi, tp, event, gap, last_delta, keys);
+            uint32_t run = lr_decode_uint(keys, tbase, wbase, LR_F_RUN_NBITS,
+                                          LR_F_RUN_MANT, rd, &bad, stretch, squash);
+            run += 1;
+            if (bad || event + (int)run > LR_VOXELS) { bad = 1; break; }
+            int d = lr_decode_delta(keys, tbase, wbase, rd, &bad, stretch, squash);
+            if (bad) break;
+            for (int j = event; j < event + (int)run; j++) diff[j] = (int8_t)d;
+            pos = event + (int)run;
+            prev_gap = gap;
+            last_delta = d;
+        }
+    }
+    status[tid] = bad ? 1 : 0;
+}
+
+struct LresEncHandle {
+    int device;
+    int n_block;
+    int n_sky;
+    LresArrayC* d_arrays = nullptr;
+    uint8_t* d_values = nullptr;
+    uint8_t* d_emission = nullptr;
+    int32_t* d_top = nullptr;
+    int8_t* d_diffs = nullptr;
+    uint32_t* d_tables = nullptr;
+    int* d_weights = nullptr;
+    int16_t* d_stretch = nullptr;
+    int16_t* d_squash = nullptr;
+    uint8_t* d_out_block = nullptr;
+    uint8_t* d_out_sky = nullptr;
+    uint64_t* d_lens = nullptr;
+    int* d_overflow = nullptr;
+    uint64_t block_len = 0;
+    uint64_t sky_len = 0;
+};
+
+static void lres_free_handle(LresEncHandle* h) {
+    if (!h) return;
+    cudaSetDevice(h->device);
+    cudaFree(h->d_arrays);
+    cudaFree(h->d_values);
+    cudaFree(h->d_emission);
+    cudaFree(h->d_top);
+    cudaFree(h->d_diffs);
+    cudaFree(h->d_tables);
+    cudaFree(h->d_weights);
+    cudaFree(h->d_stretch);
+    cudaFree(h->d_squash);
+    cudaFree(h->d_out_block);
+    cudaFree(h->d_out_sky);
+    cudaFree(h->d_lens);
+    cudaFree(h->d_overflow);
+    delete h;
+}
+
+extern "C" void lres_encode_free_cuda(void* handle) {
+    lres_free_handle((LresEncHandle*)handle);
+}
+
+extern "C" int lres_encode_prepare_cuda(
+    const LresArrayC* arrays, int n_block, int n_sky,
+    const uint8_t* values, uint64_t values_bytes,
+    const uint8_t* emission, uint64_t emission_bytes,
+    const int32_t* top, uint64_t top_entries,
+    const int8_t* diffs, uint64_t diff_bytes,
+    int device, void** handle_out, uint64_t* block_len, uint64_t* sky_len,
+    char* err, int err_len) {
+    auto fail = [&](const char* msg, cudaError_t e) {
+        if (err && err_len > 0) snprintf(err, err_len, "%s: %s", msg, cudaGetErrorString(e));
+        return 1;
+    };
+    if (!handle_out || !block_len || !sky_len || n_block < 0 || n_sky < 0) return 2;
+    int n_arrays = n_block + n_sky;
+    LresEncHandle* h = new LresEncHandle();
+    h->device = device;
+    h->n_block = n_block;
+    h->n_sky = n_sky;
+    cudaError_t e;
+    if ((e = cudaSetDevice(device)) != cudaSuccess) { lres_free_handle(h); return fail("lres set device", e); }
+    if ((e = cudaMalloc(&h->d_arrays, (size_t)(n_arrays ? n_arrays : 1) * sizeof(LresArrayC))) != cudaSuccess) { lres_free_handle(h); return fail("lres arrays", e); }
+    if (n_arrays && (e = cudaMemcpy(h->d_arrays, arrays, (size_t)n_arrays * sizeof(LresArrayC), cudaMemcpyHostToDevice)) != cudaSuccess) { lres_free_handle(h); return fail("lres copy arrays", e); }
+    if ((e = cudaMalloc(&h->d_values, values_bytes ? values_bytes : 1)) != cudaSuccess) { lres_free_handle(h); return fail("lres values", e); }
+    if (values_bytes && (e = cudaMemcpy(h->d_values, values, values_bytes, cudaMemcpyHostToDevice)) != cudaSuccess) { lres_free_handle(h); return fail("lres copy values", e); }
+    if ((e = cudaMalloc(&h->d_emission, emission_bytes ? emission_bytes : 1)) != cudaSuccess) { lres_free_handle(h); return fail("lres emission", e); }
+    if (emission_bytes && (e = cudaMemcpy(h->d_emission, emission, emission_bytes, cudaMemcpyHostToDevice)) != cudaSuccess) { lres_free_handle(h); return fail("lres copy emission", e); }
+    if ((e = cudaMalloc(&h->d_top, (top_entries ? top_entries : 1) * sizeof(int32_t))) != cudaSuccess) { lres_free_handle(h); return fail("lres top", e); }
+    if (top_entries && (e = cudaMemcpy(h->d_top, top, top_entries * sizeof(int32_t), cudaMemcpyHostToDevice)) != cudaSuccess) { lres_free_handle(h); return fail("lres copy top", e); }
+    if ((e = cudaMalloc(&h->d_diffs, diff_bytes ? diff_bytes : 1)) != cudaSuccess) { lres_free_handle(h); return fail("lres diffs", e); }
+    if (diff_bytes && (e = cudaMemcpy(h->d_diffs, diffs, diff_bytes, cudaMemcpyHostToDevice)) != cudaSuccess) { lres_free_handle(h); return fail("lres copy diffs", e); }
+    if ((e = cudaMalloc(&h->d_tables, (size_t)2 * LR_NCTX * LR_TSIZE * sizeof(uint32_t))) != cudaSuccess) { lres_free_handle(h); return fail("lres tables", e); }
+    if ((e = cudaMalloc(&h->d_weights, (size_t)2 * LR_NFIELDS * LR_MAX_FIELD_BITS * LR_NIN * sizeof(int))) != cudaSuccess) { lres_free_handle(h); return fail("lres weights", e); }
+    if ((e = cudaMalloc(&h->d_lens, sizeof(uint64_t) * 2)) != cudaSuccess) { lres_free_handle(h); return fail("lres lens", e); }
+    if ((e = cudaMalloc(&h->d_overflow, sizeof(int))) != cudaSuccess) { lres_free_handle(h); return fail("lres overflow", e); }
+    if ((e = cudaMalloc(&h->d_stretch, sizeof(int16_t) * 4096)) != cudaSuccess) { lres_free_handle(h); return fail("lres stretch", e); }
+    if ((e = cudaMalloc(&h->d_squash, sizeof(int16_t) * 4096)) != cudaSuccess) { lres_free_handle(h); return fail("lres squash", e); }
+    auto stretch = make_stretch();
+    auto squash = make_squash();
+    if ((e = cudaMemcpy(h->d_stretch, stretch.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) { lres_free_handle(h); return fail("lres copy stretch", e); }
+    if ((e = cudaMemcpy(h->d_squash, squash.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) { lres_free_handle(h); return fail("lres copy squash", e); }
+    if ((e = cudaMemset(h->d_overflow, 0, sizeof(int))) != cudaSuccess) { lres_free_handle(h); return fail("lres reset overflow", e); }
+
+    lres_encode_kernel<<<1, 2>>>(h->d_arrays, n_block, n_sky, h->d_values,
+                                 h->d_emission, h->d_top, h->d_diffs,
+                                 nullptr, 0, nullptr, 0, h->d_lens, h->d_tables,
+                                 h->d_weights, h->d_stretch, h->d_squash,
+                                 h->d_overflow);
+    if ((e = cudaGetLastError()) != cudaSuccess) { lres_free_handle(h); return fail("lres count launch", e); }
+    if ((e = cudaDeviceSynchronize()) != cudaSuccess) { lres_free_handle(h); return fail("lres count sync", e); }
+    uint64_t lens[2] = {0, 0};
+    if ((e = cudaMemcpy(lens, h->d_lens, sizeof(lens), cudaMemcpyDeviceToHost)) != cudaSuccess) { lres_free_handle(h); return fail("lres copy lens", e); }
+    int overflow = 0;
+    if ((e = cudaMemcpy(&overflow, h->d_overflow, sizeof(int), cudaMemcpyDeviceToHost)) != cudaSuccess) { lres_free_handle(h); return fail("lres copy overflow", e); }
+    if (overflow) { lres_free_handle(h); if (err && err_len) snprintf(err, err_len, "lres count overflow"); return 1; }
+    h->block_len = lens[0];
+    h->sky_len = lens[1];
+    h->d_out_block = nullptr;
+    h->d_out_sky = nullptr;
+    if ((e = cudaMalloc(&h->d_out_block, h->block_len ? h->block_len : 1)) != cudaSuccess) { lres_free_handle(h); return fail("lres block out", e); }
+    if ((e = cudaMalloc(&h->d_out_sky, h->sky_len ? h->sky_len : 1)) != cudaSuccess) { lres_free_handle(h); return fail("lres sky out", e); }
+    *handle_out = h;
+    *block_len = h->block_len;
+    *sky_len = h->sky_len;
+    return 0;
+}
+
+extern "C" int lres_encode_write_cuda(
+    void* handle, uint8_t* out_block, uint64_t cap_block,
+    uint8_t* out_sky, uint64_t cap_sky, char* err, int err_len) {
+    auto fail = [&](const char* msg, cudaError_t e) {
+        if (err && err_len > 0) snprintf(err, err_len, "%s: %s", msg, cudaGetErrorString(e));
+        return 1;
+    };
+    LresEncHandle* h = (LresEncHandle*)handle;
+    if (!h) return 2;
+    if (cap_block < h->block_len || cap_sky < h->sky_len) {
+        if (err && err_len) snprintf(err, err_len, "lres output buffer too small");
+        return 2;
+    }
+    cudaError_t e;
+    if ((e = cudaSetDevice(h->device)) != cudaSuccess) return fail("lres set device", e);
+    if ((e = cudaMemset(h->d_overflow, 0, sizeof(int))) != cudaSuccess) return fail("lres reset overflow", e);
+    lres_encode_kernel<<<1, 2>>>(h->d_arrays, h->n_block, h->n_sky, h->d_values,
+                                 h->d_emission, h->d_top, h->d_diffs,
+                                 h->d_out_block, h->block_len,
+                                 h->d_out_sky, h->sky_len, h->d_lens,
+                                 h->d_tables, h->d_weights, h->d_stretch,
+                                 h->d_squash, h->d_overflow);
+    if ((e = cudaGetLastError()) != cudaSuccess) return fail("lres write launch", e);
+    if ((e = cudaDeviceSynchronize()) != cudaSuccess) return fail("lres write sync", e);
+    int overflow = 0;
+    if ((e = cudaMemcpy(&overflow, h->d_overflow, sizeof(int), cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("lres copy overflow", e);
+    if (overflow) {
+        if (err && err_len) snprintf(err, err_len, "lres write overflow");
+        return 1;
+    }
+    if (h->block_len && (e = cudaMemcpy(out_block, h->d_out_block, h->block_len, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("lres copy block", e);
+    if (h->sky_len && (e = cudaMemcpy(out_sky, h->d_out_sky, h->sky_len, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("lres copy sky", e);
+    return 0;
+}
+
+extern "C" int lres_decode_cuda(
+    const LresArrayC* arrays, int n_block, int n_sky,
+    const uint8_t* values, uint64_t values_bytes,
+    const uint8_t* emission, uint64_t emission_bytes,
+    const int32_t* top, uint64_t top_entries,
+    const uint8_t* block_stream, uint64_t block_len,
+    const uint8_t* sky_stream, uint64_t sky_len,
+    int8_t* diffs, uint64_t diff_bytes,
+    int device, char* err, int err_len) {
+    auto fail = [&](const char* msg, cudaError_t e) {
+        if (err && err_len > 0) snprintf(err, err_len, "%s: %s", msg, cudaGetErrorString(e));
+        return 1;
+    };
+    if (n_block < 0 || n_sky < 0) return 2;
+    int n_arrays = n_block + n_sky;
+    cudaError_t e;
+    if ((e = cudaSetDevice(device)) != cudaSuccess) return fail("lres set device", e);
+    LresArrayC* d_arrays = nullptr;
+    uint8_t* d_values = nullptr;
+    uint8_t* d_emission = nullptr;
+    int32_t* d_top = nullptr;
+    uint8_t* d_block = nullptr;
+    uint8_t* d_sky = nullptr;
+    int8_t* d_diffs = nullptr;
+    uint32_t* d_tables = nullptr;
+    int* d_weights = nullptr;
+    int16_t* d_stretch = nullptr;
+    int16_t* d_squash = nullptr;
+    int* d_status = nullptr;
+    auto cleanup = [&]() {
+        cudaFree(d_arrays); cudaFree(d_values); cudaFree(d_emission);
+        cudaFree(d_top); cudaFree(d_block); cudaFree(d_sky); cudaFree(d_diffs);
+        cudaFree(d_tables); cudaFree(d_weights); cudaFree(d_stretch);
+        cudaFree(d_squash); cudaFree(d_status);
+    };
+    if ((e = cudaMalloc(&d_arrays, (size_t)(n_arrays ? n_arrays : 1) * sizeof(LresArrayC))) != cudaSuccess) { cleanup(); return fail("lres arrays", e); }
+    if (n_arrays && (e = cudaMemcpy(d_arrays, arrays, (size_t)n_arrays * sizeof(LresArrayC), cudaMemcpyHostToDevice)) != cudaSuccess) { cleanup(); return fail("lres copy arrays", e); }
+    if ((e = cudaMalloc(&d_values, values_bytes ? values_bytes : 1)) != cudaSuccess) { cleanup(); return fail("lres values", e); }
+    if (values_bytes && (e = cudaMemcpy(d_values, values, values_bytes, cudaMemcpyHostToDevice)) != cudaSuccess) { cleanup(); return fail("lres copy values", e); }
+    if ((e = cudaMalloc(&d_emission, emission_bytes ? emission_bytes : 1)) != cudaSuccess) { cleanup(); return fail("lres emission", e); }
+    if (emission_bytes && (e = cudaMemcpy(d_emission, emission, emission_bytes, cudaMemcpyHostToDevice)) != cudaSuccess) { cleanup(); return fail("lres copy emission", e); }
+    if ((e = cudaMalloc(&d_top, (top_entries ? top_entries : 1) * sizeof(int32_t))) != cudaSuccess) { cleanup(); return fail("lres top", e); }
+    if (top_entries && (e = cudaMemcpy(d_top, top, top_entries * sizeof(int32_t), cudaMemcpyHostToDevice)) != cudaSuccess) { cleanup(); return fail("lres copy top", e); }
+    if ((e = cudaMalloc(&d_block, block_len ? block_len : 1)) != cudaSuccess) { cleanup(); return fail("lres block stream", e); }
+    if (block_len && (e = cudaMemcpy(d_block, block_stream, block_len, cudaMemcpyHostToDevice)) != cudaSuccess) { cleanup(); return fail("lres copy block", e); }
+    if ((e = cudaMalloc(&d_sky, sky_len ? sky_len : 1)) != cudaSuccess) { cleanup(); return fail("lres sky stream", e); }
+    if (sky_len && (e = cudaMemcpy(d_sky, sky_stream, sky_len, cudaMemcpyHostToDevice)) != cudaSuccess) { cleanup(); return fail("lres copy sky", e); }
+    if ((e = cudaMalloc(&d_diffs, diff_bytes ? diff_bytes : 1)) != cudaSuccess) { cleanup(); return fail("lres diffs", e); }
+    if ((e = cudaMalloc(&d_tables, (size_t)2 * LR_NCTX * LR_TSIZE * sizeof(uint32_t))) != cudaSuccess) { cleanup(); return fail("lres tables", e); }
+    if ((e = cudaMalloc(&d_weights, (size_t)2 * LR_NFIELDS * LR_MAX_FIELD_BITS * LR_NIN * sizeof(int))) != cudaSuccess) { cleanup(); return fail("lres weights", e); }
+    if ((e = cudaMalloc(&d_stretch, sizeof(int16_t) * 4096)) != cudaSuccess) { cleanup(); return fail("lres stretch", e); }
+    if ((e = cudaMalloc(&d_squash, sizeof(int16_t) * 4096)) != cudaSuccess) { cleanup(); return fail("lres squash", e); }
+    if ((e = cudaMalloc(&d_status, sizeof(int) * 2)) != cudaSuccess) { cleanup(); return fail("lres status", e); }
+    auto stretch = make_stretch();
+    auto squash = make_squash();
+    if ((e = cudaMemcpy(d_stretch, stretch.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) { cleanup(); return fail("lres copy stretch", e); }
+    if ((e = cudaMemcpy(d_squash, squash.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) { cleanup(); return fail("lres copy squash", e); }
+    if ((e = cudaMemset(d_status, 0, sizeof(int) * 2)) != cudaSuccess) { cleanup(); return fail("lres reset status", e); }
+    lres_decode_kernel<<<1, 2>>>(d_arrays, n_block, n_sky, d_values, d_emission,
+                                 d_top, d_block, block_len, d_sky, sky_len,
+                                 d_diffs, d_tables, d_weights, d_stretch,
+                                 d_squash, d_status);
+    if ((e = cudaGetLastError()) != cudaSuccess) { cleanup(); return fail("lres decode launch", e); }
+    if ((e = cudaDeviceSynchronize()) != cudaSuccess) { cleanup(); return fail("lres decode sync", e); }
+    int status[2] = {0, 0};
+    if ((e = cudaMemcpy(status, d_status, sizeof(status), cudaMemcpyDeviceToHost)) != cudaSuccess) { cleanup(); return fail("lres copy status", e); }
+    if (status[0] || status[1]) {
+        cleanup();
+        if (err && err_len) snprintf(err, err_len, "lres decode rejected the stream");
+        return 1;
+    }
+    if (diff_bytes && (e = cudaMemcpy(diffs, d_diffs, diff_bytes, cudaMemcpyDeviceToHost)) != cudaSuccess) { cleanup(); return fail("lres copy diffs", e); }
+    cleanup();
     return 0;
 }
 
