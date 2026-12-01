@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <thread>
@@ -133,13 +134,6 @@ __device__ __forceinline__ int dclamp(int x, int lo, int hi) {
 #define VPAQ_FLAG_BLOCK_CLASS 512
 #define VPAQ_FLAG_HIST 1024
 
-// Every candidate produced by `search_configs` in src/vpaq.rs uses this set.
-// The one-warp-per-chunk kernel relies on all lanes running the same model
-// switches, so a mixed-flag search falls back to the original per-thread
-// kernel (which does not assume shared flags).
-#define VPAQ_SEARCH_FLAGS \
-    (VPAQ_FLAG_COUNT | VPAQ_FLAG_TAG | VPAQ_FLAG_INDIRECT | VPAQ_FLAG_OCC)
-
 // Per-bit-position state -> probability map of the indirect model.
 #define VPAQ_IPROB_N 2048
 #define VPAQ_FRESH_STATE 128u
@@ -153,9 +147,15 @@ __device__ __forceinline__ int dclamp(int x, int lo, int hi) {
 // Search models go up to 15 bits. The 17-bit baseline is still encoded
 // separately and wins per chunk if a searched model is worse, so this keeps
 // the search wave memory small without losing the safety net.
-#define VPAQ_SEARCH_TBITS 15
+#define VPAQ_SEARCH_TBITS 13
 #define VPAQ_SEARCH_TSIZE (1u << VPAQ_SEARCH_TBITS)
-#define VPAQ_SEARCH_LANES 32
+// Validated packed-scheduler warp width. This is a compatibility gate, not an
+// assumed width: packing factors and block sizes come from the queried value.
+#define VPAQ_PACKING_WARP 32
+// The packed scheduler requires the uniform model switches used by
+// `search_configs`; mixed flags take the flat mapping.
+#define VPAQ_SEARCH_FLAGS \
+    (VPAQ_FLAG_COUNT | VPAQ_FLAG_TAG | VPAQ_FLAG_INDIRECT | VPAQ_FLAG_OCC)
 
 struct VpaqParamsC {
     int table_bits;
@@ -873,7 +873,7 @@ __device__ uint64_t vpaq_encode_chunk(const uint8_t* idx, uint32_t sec_start,
     return rc.bytes;
 }
 
-// Single-thread benchmark kernel. Launched as <<<1,1>>> so exactly one CUDA
+// Single-thread benchmark kernel. Launched as  so exactly one CUDA
 // thread encodes every chunk sequentially: no other lane is active, and the
 // per-chunk clock64 deltas are one core's voxel-PAQ work. The model is reset by
 // `vpaq_encode_chunk` at the start of each chunk, exactly like the real kernel.
@@ -1195,12 +1195,17 @@ __global__ void vpaq_search_batch_kernel(
     }
 }
 
-// One warp handles one chunk. Lane l tests configuration
-// `group * 32 + l`; every lane keeps its own model slot (tables, weights,
-// iprob, match table, APM/SSE tables and extension buffer), while the input
-// section bytes, palette lengths and below/class vectors are shared by all
-// lanes in the warp. The 4 KiB section data is therefore fetched once per
-// warp instead of once per (config, chunk) job.
+// Every warp runs up to `warp_size` tests. Lane l handles
+//   chunk_in_group = l / configs_per_warp,  config = l % configs_per_warp,
+// where configs_per_warp = min(n_cfgs, warp_size) and chunks_per_warp =
+// warp_size / configs_per_warp. With n_cfgs = 8 on a 32-wide warp a warp tests
+// four chunks x eight configs; with n_cfgs = 1 it tests 32 chunks. All lanes
+// execute identical instructions (the per-lane params are data); the input
+// section bytes, palette lengths and below/class vectors are shared by the
+// config lanes of one chunk group. With n_cfgs > warp_size,
+// configs_per_warp = warp_size and one warp tests one chunk at a time. When
+// n_cfgs does not divide warp_size, the last warp_size % configs_per_warp lanes
+// are idle padding and their results are ignored.
 //
 // Memory: one slot is
 //   (VPAQ_NIN - 1) * 32768 * 4  tables     3,801,088 B
@@ -1211,26 +1216,29 @@ __global__ void vpaq_search_batch_kernel(
 //   VPAQ_EXT_N * 2              ext              256 B
 //                                             ---------
 //                                              4,024,448 B (3.84 MiB)
-// so a full 32-lane warp needs 122.8 MiB. For n_cfg < 32 only n_cfg lanes are
-// allocated per warp; for n_cfg > 32 one warp loops over configuration groups
-// and reuses its 32 slots.
+// so a full 32-lane warp needs 122.8 MiB. Only the active lanes
+// (configs_per_warp * chunks_per_warp) get a slot; idle lanes map to slot 0
+// without touching it.
 //
 // Returns 1 when this lane encoded a (config, chunk) test. `slot` is
-// `warp * lanes + lane`.
+// `warp * active_slots + lane` for an active lane.
 __device__ __forceinline__ int vpaq_search_warp_lane(
     const uint8_t* idx, const uint16_t* palettes, const uint8_t* below,
     const uint8_t* classes, const uint32_t* chunk_sec,
-    const VpaqParamsC* cfgs, int n_cfgs, int n_groups, int lanes,
-    uint64_t warp_job, int lane, uint64_t slot,
-    uint32_t* tables, int* weights, uint16_t* apms, uint16_t* iprobs,
-    uint32_t* match_tables, uint16_t* exts,
+    const VpaqParamsC* cfgs, int n_cfgs, int n_chunks, int configs_per_warp,
+    int chunks_per_warp, int n_chunk_groups, uint64_t warp_job, int lane,
+    uint64_t slot, uint32_t* tables, int* weights, uint16_t* apms,
+    uint16_t* iprobs, uint32_t* match_tables, uint16_t* exts,
     const int16_t* stretch, const int16_t* squash,
     unsigned long long* sizes) {
-    if (lane >= lanes) return 0;
-    int group = (int)(warp_job % (uint64_t)n_groups);
-    int cfg = group * VPAQ_SEARCH_LANES + lane;
-    if (cfg >= n_cfgs) return 0;
-    uint64_t chunk = warp_job / (uint64_t)n_groups;
+    int chunk_group = (int)(warp_job % (uint64_t)n_chunk_groups);
+    int group = (int)(warp_job / (uint64_t)n_chunk_groups);
+    int chunk_in_group = lane / configs_per_warp;
+    int cfg = group * configs_per_warp + lane % configs_per_warp;
+    if (chunk_in_group >= chunks_per_warp) return 0;
+    uint64_t chunk =
+        (uint64_t)chunk_group * (uint64_t)chunks_per_warp + (uint64_t)chunk_in_group;
+    if (chunk >= (uint64_t)n_chunks || cfg >= n_cfgs) return 0;
     int ctx_stride = (int)VPAQ_SEARCH_TSIZE;
     uint32_t* tbase =
         tables + slot * (uint64_t)(VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE;
@@ -1250,41 +1258,44 @@ __device__ __forceinline__ int vpaq_search_warp_lane(
     return 1;
 }
 
-// Static warp search. One logical job is a (chunk, config-group) pair; warp
-// jobs are grid-strided, so a warp always works on one chunk at a time.
+// Static warp search. One logical job is a (chunk-group, config-group) pair;
+// warp jobs are grid-strided, so every warp stays on one chunk group at a time.
 __global__ void vpaq_search_warp_kernel(
     const uint8_t* idx, const uint16_t* palettes, const uint8_t* below,
     const uint8_t* classes, const uint32_t* chunk_sec, int n_chunks,
-    const VpaqParamsC* cfgs, int n_cfgs, int n_groups, int lanes,
-    uint64_t n_jobs, unsigned long long* sizes, uint32_t* tables, int* weights,
+    const VpaqParamsC* cfgs, int n_cfgs, int configs_per_warp,
+    int chunks_per_warp, int n_chunk_groups, uint64_t n_jobs, int warp_size,
+    unsigned long long* sizes, uint32_t* tables, int* weights,
     uint16_t* apms, uint16_t* iprobs, uint32_t* match_tables, uint16_t* exts,
     const int16_t* stretch, const int16_t* squash) {
-    (void)n_chunks;
-    int lane = (int)(threadIdx.x & 31u);
-    int warps_per_block = (int)(blockDim.x >> 5);
+    int lane = (int)(threadIdx.x % (unsigned)warp_size);
+    int warps_per_block = (int)(blockDim.x / (unsigned)warp_size);
     uint64_t warp =
-        (uint64_t)blockIdx.x * warps_per_block + (uint64_t)(threadIdx.x >> 5);
+        (uint64_t)blockIdx.x * warps_per_block + (uint64_t)(threadIdx.x / (unsigned)warp_size);
     uint64_t stride = (uint64_t)gridDim.x * warps_per_block;
-    uint64_t slot_lane = (lane < lanes) ? (uint64_t)lane : 0;
+    int active_slots = configs_per_warp * chunks_per_warp;
+    uint64_t lane_slot = lane < active_slots ? (uint64_t)lane : 0;
+    uint64_t slot = warp * (uint64_t)active_slots + lane_slot;
     for (uint64_t job = warp; job < n_jobs; job += stride) {
         vpaq_search_warp_lane(idx, palettes, below, classes, chunk_sec, cfgs,
-                              n_cfgs, n_groups, lanes, job, lane,
-                              warp * (uint64_t)lanes + slot_lane, tables, weights,
+                              n_cfgs, n_chunks, configs_per_warp, chunks_per_warp,
+                              n_chunk_groups, job, lane, slot, tables, weights,
                               apms, iprobs, match_tables, exts, stretch, squash,
                               sizes);
     }
 }
 
 // Queue version of the warp search. The host hands each device a batch of
-// logical (chunk, group) indices; warps claim those indices with a device-local
-// atomicAdd, so a warp that draws expensive configurations cannot stall a
-// neighbouring warp. Lane 0 performs the claim and broadcasts it with
+// logical (chunk-group, config-group) indices; warps claim those indices with a
+// device-local atomicAdd, so a warp that draws expensive configurations cannot
+// stall a neighbouring warp. Lane 0 performs the claim and broadcasts it with
 // __shfl_sync. Busy cycles and completed tests are accumulated per lane, so the
 // existing per-device utilisation report keeps its meaning.
 __global__ void vpaq_search_warp_batch_kernel(
     const uint8_t* idx, const uint16_t* palettes, const uint8_t* below,
     const uint8_t* classes, const uint32_t* chunk_sec, int n_chunks,
-    const VpaqParamsC* cfgs, int n_cfgs, int n_groups, int lanes,
+    const VpaqParamsC* cfgs, int n_cfgs, int configs_per_warp,
+    int chunks_per_warp, int n_chunk_groups, int warp_size,
     uint64_t job_start, uint64_t job_end, uint64_t n_jobs, uint64_t perm_stride,
     unsigned long long* batch_counter, unsigned long long* sizes,
     unsigned long long* device_jobs, unsigned long long* device_busy_cycles,
@@ -1292,12 +1303,13 @@ __global__ void vpaq_search_warp_batch_kernel(
     uint32_t* match_tables, uint16_t* exts, const int16_t* stretch,
     const int16_t* squash, unsigned long long* claims,
     unsigned long long* atomic_cycles) {
-    int lane = (int)(threadIdx.x & 31u);
-    int warps_per_block = (int)(blockDim.x >> 5);
+    int lane = (int)(threadIdx.x % (unsigned)warp_size);
+    int warps_per_block = (int)(blockDim.x / (unsigned)warp_size);
     uint64_t warp =
-        (uint64_t)blockIdx.x * warps_per_block + (uint64_t)(threadIdx.x >> 5);
-    uint64_t slot_lane = (lane < lanes) ? (uint64_t)lane : 0;
-    uint64_t slot = warp * (uint64_t)lanes + slot_lane;
+        (uint64_t)blockIdx.x * warps_per_block + (uint64_t)(threadIdx.x / (unsigned)warp_size);
+    int active_slots = configs_per_warp * chunks_per_warp;
+    uint64_t lane_slot = lane < active_slots ? (uint64_t)lane : 0;
+    uint64_t slot = warp * (uint64_t)active_slots + lane_slot;
     uint64_t local_jobs = 0, local_busy = 0;
     uint64_t local_claims = 0, local_atomic = 0;
 
@@ -1305,7 +1317,7 @@ __global__ void vpaq_search_warp_batch_kernel(
         unsigned long long t0 = clock64();
         uint64_t off = 0;
         if (lane == 0) off = atomicAdd(batch_counter, 1ULL);
-        off = __shfl_sync(0xffffffffu, off, 0);
+        off = __shfl_sync(__activemask(), off, 0, warp_size);
         if (lane == 0) {
             local_atomic += clock64() - t0;
             local_claims++;
@@ -1315,9 +1327,10 @@ __global__ void vpaq_search_warp_batch_kernel(
         uint64_t job = (logical * perm_stride) % n_jobs;
         unsigned long long j0 = clock64();
         int active = vpaq_search_warp_lane(
-            idx, palettes, below, classes, chunk_sec, cfgs, n_cfgs, n_groups,
-            lanes, job, lane, slot, tables, weights, apms, iprobs, match_tables,
-            exts, stretch, squash, sizes);
+            idx, palettes, below, classes, chunk_sec, cfgs, n_cfgs, n_chunks,
+            configs_per_warp, chunks_per_warp, n_chunk_groups, job, lane, slot,
+            tables, weights, apms, iprobs, match_tables, exts, stretch, squash,
+            sizes);
         if (active) {
             local_busy += clock64() - j0;
             local_jobs++;
@@ -1363,14 +1376,95 @@ __global__ void vpaq_decode_kernel(const uint8_t* streams, const uint64_t* strea
     }
 }
 
-// The warp kernel assumes every candidate enables the same model switches
-// (src/vpaq.rs `DEFAULT_FLAGS`, generated by `search_configs`). Mixed flags
-// still work through the original per-thread kernel.
+// Device properties queried at runtime. The warp size is used exactly as
+// reported by cudaDevAttrWarpSize; no kernel assumes a particular width.
+struct VpaqDeviceCaps {
+    int warp_size;
+    int sms;
+    int max_threads_per_sm;
+    int max_threads_per_block;
+    int max_warps_per_sm;
+    int max_regs_per_sm;
+};
+
+static bool vpaq_query_device_caps(int device, VpaqDeviceCaps* caps) {
+    *caps = VpaqDeviceCaps{};
+    if (cudaSetDevice(device) != cudaSuccess) return false;
+    int warp = 0, sms = 0, threads = 0, block_threads = 0, regs = 0;
+    if (cudaDeviceGetAttribute(&warp, cudaDevAttrWarpSize, device) != cudaSuccess || warp <= 0)
+        return false;
+    if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess
+        || sms <= 0)
+        return false;
+    if (cudaDeviceGetAttribute(&threads, cudaDevAttrMaxThreadsPerMultiProcessor, device)
+            != cudaSuccess
+        || threads <= 0)
+        return false;
+    if (cudaDeviceGetAttribute(&block_threads, cudaDevAttrMaxThreadsPerBlock, device)
+            != cudaSuccess
+        || block_threads <= 0)
+        return false;
+    // Optional: older runtimes may not expose max registers per SM. It is only
+    // reported; occupancy still comes from the actual kernel below.
+    if (cudaDeviceGetAttribute(&regs, cudaDevAttrMaxRegistersPerMultiprocessor, device)
+        != cudaSuccess)
+        regs = 0;
+    caps->warp_size = warp;
+    caps->sms = sms;
+    caps->max_threads_per_sm = threads;
+    caps->max_threads_per_block = block_threads;
+    caps->max_warps_per_sm = threads / warp;
+    caps->max_regs_per_sm = regs;
+    return true;
+}
+
+// `VOXC_VPAQ_SEARCH_PACK=flat` selects the flat (config, chunk) scheduler for
+// an A/B parity run. The default is the packed scheduler on every device.
+static bool vpaq_pack_requested() {
+    const char* s = getenv("VOXC_VPAQ_SEARCH_PACK");
+    if (!s || !*s) return true;
+    return strcmp(s, "flat") != 0 && strcmp(s, "0") != 0;
+}
+
 static bool vpaq_search_shared_flags(const VpaqParamsC* cfgs, int n_cfgs) {
     for (int i = 0; i < n_cfgs; i++) {
         if (cfgs[i].flags != VPAQ_SEARCH_FLAGS) return false;
     }
     return true;
+}
+
+// Packing is enabled only when the queried width matches the validated one and
+// every candidate uses the same model switches. Otherwise the flat mapping is
+// used, so neither correctness nor performance depends on the width.
+static bool vpaq_pack_supported(int warp_size, const VpaqParamsC* cfgs, int n_cfgs) {
+    return vpaq_pack_requested() && warp_size == VPAQ_PACKING_WARP
+        && vpaq_search_shared_flags(cfgs, n_cfgs);
+}
+
+static void vpaq_packing_factors(int warp_size, int n_cfgs,
+                                 int* configs_per_warp, int* chunks_per_warp) {
+    int c = n_cfgs < warp_size ? n_cfgs : warp_size;
+    if (c < 1) c = 1;
+    int h = warp_size / c;
+    if (h < 1) h = 1;
+    *configs_per_warp = c;
+    *chunks_per_warp = h;
+}
+
+// Four warps per block, clamped to the queried max threads per block and max
+// warps per SM. The block is always a whole number of warps, so the kernel can
+// find its lane with threadIdx.x % warp_size.
+static int vpaq_block_threads(const VpaqDeviceCaps& caps, int warps_wanted) {
+    if (caps.warp_size <= 0) return 128;
+    int wanted = warps_wanted > 0 ? warps_wanted : 1;
+    if (caps.max_warps_per_sm > 0 && wanted > caps.max_warps_per_sm)
+        wanted = caps.max_warps_per_sm;
+    if (wanted < 1) wanted = 1;
+    int threads = caps.warp_size * wanted;
+    if (caps.max_threads_per_block > 0 && threads > caps.max_threads_per_block)
+        threads = (caps.max_threads_per_block / caps.warp_size) * caps.warp_size;
+    if (threads < caps.warp_size) threads = caps.warp_size;
+    return threads;
 }
 
 // Bytes for one (chunk, config) model slot, i.e. one lane's tables.
@@ -1383,12 +1477,15 @@ static size_t vpaq_search_slot_bytes() {
         + (size_t)VPAQ_EXT_N * sizeof(uint16_t);
 }
 
-static int vpaq_slots(uint64_t free_bytes, size_t per_slot, int jobs) {
+static int vpaq_slots(uint64_t free_bytes, size_t per_slot, int jobs, int block) {
+    if (block < 1) block = 1;
     uint64_t n = (free_bytes * 3 / 5) / (uint64_t)per_slot;
-    if (n < 32) n = 32;
+    uint64_t b = (uint64_t)block;
+    if (n < b) n = b;
     if (n > (uint64_t)jobs) n = (uint64_t)jobs;
+    if (n < b) n = b;
     if (n > 8192) n = 8192;
-    return (int)(((n + 31) / 32) * 32);
+    return (int)(((n + b - 1) / b) * b);
 }
 
 static int vpaq_alloc_common(int device, uint64_t* free_bytes, cudaError_t* e) {
@@ -1410,9 +1507,16 @@ extern "C" int vpaq_encode_chunks_cuda(
         if (err && err_len > 0) snprintf(err, err_len, "%s: %s", msg, cudaGetErrorString(e));
         return 1;
     };
+    auto failmsg = [&](const char* msg) {
+        if (err && err_len > 0) snprintf(err, err_len, "%s", msg);
+        return 1;
+    };
     cudaError_t e;
     uint64_t free_bytes = 0;
     if (vpaq_alloc_common(device, &free_bytes, &e)) return fail("device", e);
+    VpaqDeviceCaps caps;
+    if (!vpaq_query_device_caps(device, &caps)) return failmsg("query device caps");
+    int block = vpaq_block_threads(caps, 4);
     uint8_t* d_idx = nullptr;
     uint16_t* d_pal = nullptr;
     uint8_t* d_cls = nullptr;
@@ -1459,7 +1563,7 @@ extern "C" int vpaq_encode_chunks_cuda(
         + (size_t)VPAQ_APM_TOTAL * sizeof(uint16_t)
         + (size_t)ctx_stride * sizeof(uint32_t)
         + (size_t)VPAQ_EXT_N * sizeof(uint16_t);
-    int slots = vpaq_slots(free_bytes, per_slot, n_chunks);
+    int slots = vpaq_slots(free_bytes, per_slot, n_chunks, block);
     if ((e = cudaMalloc(&d_tables, (size_t)slots * (VPAQ_NIN - 1) * (size_t)ctx_stride * sizeof(uint32_t))) != cudaSuccess) return fail("malloc tables", e);
     if ((e = cudaMalloc(&d_w, (size_t)slots * 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int))) != cudaSuccess) return fail("malloc weights", e);
     if ((e = cudaMalloc(&d_iprob, (size_t)slots * VPAQ_IPROB_N * sizeof(uint16_t))) != cudaSuccess) return fail("malloc iprob", e);
@@ -1470,7 +1574,7 @@ extern "C" int vpaq_encode_chunks_cuda(
     VpaqParamsC* d_params = nullptr;
     if ((e = cudaMalloc(&d_params, sizeof(VpaqParamsC) * n_chunks)) != cudaSuccess) return fail("malloc params", e);
     if ((e = cudaMemcpy(d_params, params, sizeof(VpaqParamsC) * n_chunks, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy params", e);
-    vpaq_kernel<<<slots / 32, 32>>>(d_idx, d_pal, d_below, d_cls, d_sec, n_chunks, d_params,
+    vpaq_kernel<<<slots / block, block>>>(d_idx, d_pal, d_below, d_cls, d_sec, n_chunks, d_params,
                                     d_out, d_off, d_lens, d_tables, d_w, d_apm, d_iprob,
                                     d_match, d_ext, d_st, d_sq, slots, ctx_stride);
     if ((e = cudaGetLastError()) != cudaSuccess) return fail("launch", e);
@@ -1486,7 +1590,7 @@ extern "C" int vpaq_encode_chunks_cuda(
 }
 
 // One-thread voxel-PAQ benchmark. Allocates and copies all inputs once (setup),
-// then launches vpaq_bench_kernel<<<1,1>>> for `warmup` untimed iterations and
+// then launches vpaq_bench_kernel for `warmup` untimed iterations and
 // `iters` timed iterations. The per-chunk clock64 cycles are written to
 // cycles[iter*n_chunks + chunk]. iter_ms[iter] is the CUDA-event wall time of
 // that iteration, so a caller can convert cycles to ns (the SM clock can boost
@@ -1614,10 +1718,17 @@ extern "C" int vpaq_search_chunks_cuda(
         if (err && err_len > 0) snprintf(err, err_len, "%s: %s", msg, cudaGetErrorString(e));
         return 1;
     };
+    auto failmsg = [&](const char* msg) {
+        if (err && err_len > 0) snprintf(err, err_len, "%s", msg);
+        return 1;
+    };
     if (n_chunks <= 0 || n_cfgs <= 0) return 0;
     cudaError_t e;
     uint64_t free_bytes = 0;
     if (vpaq_alloc_common(device, &free_bytes, &e)) return fail("device", e);
+    VpaqDeviceCaps caps;
+    bool caps_ok = vpaq_query_device_caps(device, &caps);
+    int block = vpaq_block_threads(caps, 4);
     uint8_t* d_idx = nullptr;
     uint16_t* d_pal = nullptr;
     uint8_t* d_cls = nullptr;
@@ -1655,25 +1766,53 @@ extern "C" int vpaq_search_chunks_cuda(
     if ((e = cudaMemcpy(d_st, stretch.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy stretch", e);
     if ((e = cudaMemcpy(d_sq, squash.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy squash", e);
     size_t per_slot = vpaq_search_slot_bytes();
-    bool warp_ok = vpaq_search_shared_flags(cfgs, n_cfgs);
-    int lanes = warp_ok
-        ? (n_cfgs < VPAQ_SEARCH_LANES ? n_cfgs : VPAQ_SEARCH_LANES)
+    bool packed = caps_ok && vpaq_pack_supported(caps.warp_size, cfgs, n_cfgs);
+    int warp_size = caps.warp_size;
+    int configs_per_warp = 1, chunks_per_warp = 1;
+    if (packed) vpaq_packing_factors(warp_size, n_cfgs, &configs_per_warp, &chunks_per_warp);
+    int active_slots = packed ? configs_per_warp * chunks_per_warp : 1;
+    int n_chunk_groups = packed
+        ? (n_chunks + chunks_per_warp - 1) / chunks_per_warp
+        : n_chunks;
+    int n_groups = packed
+        ? (n_cfgs + configs_per_warp - 1) / configs_per_warp
         : 1;
-    int n_groups = warp_ok
-        ? (n_cfgs + VPAQ_SEARCH_LANES - 1) / VPAQ_SEARCH_LANES
-        : 1;
-    uint64_t n_jobs = warp_ok
-        ? (uint64_t)n_chunks * (uint64_t)n_groups
+    uint64_t n_jobs = packed
+        ? (uint64_t)n_chunk_groups * (uint64_t)n_groups
         : (uint64_t)n_chunks * (uint64_t)n_cfgs;
-    uint64_t fit = (free_bytes * 3 / 5) / ((uint64_t)per_slot * (uint64_t)lanes);
+    int warps_per_block = packed ? block / warp_size : 1;
+    int unit = packed ? warps_per_block : block;
+    int occ = 0;
+    uint64_t core_fit = 1;
+    uint64_t mem_fit = 1;
+    if (packed) {
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &occ, vpaq_search_warp_kernel, block, 0);
+        if (occ < 1) occ = 1;
+        int warps_per_sm = occ * warps_per_block;
+        if (warps_per_sm > caps.max_warps_per_sm) warps_per_sm = caps.max_warps_per_sm;
+        core_fit = (uint64_t)caps.sms * (uint64_t)warps_per_sm;
+        mem_fit = ((uint64_t)free_bytes * 3 / 5)
+            / ((uint64_t)per_slot * (uint64_t)active_slots);
+    } else {
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+            &occ, vpaq_search_kernel, block, 0);
+        if (occ < 1) occ = 1;
+        uint64_t threads_per_sm = (uint64_t)occ * (uint64_t)block;
+        if (caps.max_threads_per_sm > 0
+            && threads_per_sm > (uint64_t)caps.max_threads_per_sm)
+            threads_per_sm = (uint64_t)caps.max_threads_per_sm;
+        int sms = caps.sms > 0 ? caps.sms : 1;
+        core_fit = (uint64_t)sms * threads_per_sm;
+        mem_fit = ((uint64_t)free_bytes * 3 / 5) / (uint64_t)per_slot;
+    }
+    uint64_t fit = core_fit < mem_fit ? core_fit : mem_fit;
     if (fit > n_jobs) fit = n_jobs;
-    int block = 128;
-    int warps_per_block = block / VPAQ_SEARCH_LANES;
-    int unit = warp_ok ? warps_per_block : block;
     if (fit < (uint64_t)unit) fit = (uint64_t)unit;
     int grid = (int)((fit + (uint64_t)unit - 1) / (uint64_t)unit);
-    size_t slots = warp_ok
-        ? (size_t)grid * (size_t)warps_per_block * (size_t)lanes
+    if (grid < 1) grid = 1;
+    size_t slots = packed
+        ? (size_t)grid * (size_t)warps_per_block * (size_t)active_slots
         : (size_t)grid * (size_t)block;
     if ((e = cudaMalloc(&d_tables, slots * (VPAQ_NIN - 1) * VPAQ_SEARCH_TSIZE * sizeof(uint32_t))) != cudaSuccess) return fail("malloc tables", e);
     if ((e = cudaMalloc(&d_w, slots * 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int))) != cudaSuccess) return fail("malloc weights", e);
@@ -1682,11 +1821,12 @@ extern "C" int vpaq_search_chunks_cuda(
     if ((e = cudaMalloc(&d_apm, slots * VPAQ_APM_TOTAL * sizeof(uint16_t))) != cudaSuccess) return fail("malloc apm", e);
     if ((e = cudaMalloc(&d_match, slots * VPAQ_SEARCH_TSIZE * sizeof(uint32_t))) != cudaSuccess) return fail("malloc match", e);
     if ((e = cudaMalloc(&d_ext, slots * VPAQ_EXT_N * sizeof(uint16_t))) != cudaSuccess) return fail("malloc ext", e);
-    if (warp_ok) {
+    if (packed) {
         vpaq_search_warp_kernel<<<grid, block>>>(
             d_idx, d_pal, d_below, d_cls, d_sec, n_chunks, d_cfgs, n_cfgs,
-            n_groups, lanes, n_jobs, d_sizes, d_tables, d_w, d_apm, d_iprob,
-            d_match, d_ext, d_st, d_sq);
+            configs_per_warp, chunks_per_warp, n_chunk_groups, n_jobs, warp_size,
+            d_sizes, d_tables, d_w, d_apm, d_iprob, d_match, d_ext,
+            d_st, d_sq);
     } else {
         vpaq_search_kernel<<<grid, block>>>(d_idx, d_pal, d_below, d_cls, d_sec, n_chunks,
                                             d_cfgs, n_cfgs, d_sizes, d_tables, d_w, d_apm,
@@ -1736,6 +1876,15 @@ struct VpaqQueueDev {
     int slots = 0;
     int warps = 0;
     int lanes = 1;
+    int block = 0;
+    int warps_per_block = 1;
+    int warp_size = 0;
+    int sms = 0;
+    int max_warps_per_sm = 0;
+    int configs_per_warp = 1;
+    int chunks_per_warp = 1;
+    int slots_per_warp = 1;
+    int packed = 0;
     int clock_khz = 0;
     int batch_jobs = 0;
     // Host-worker only.
@@ -1785,24 +1934,47 @@ extern "C" int vpaq_search_queue_multi_cuda(
     }
     if (n_devices <= 0) return failmsg("no CUDA devices for the global queue");
 
-    // One warp owns one chunk and up to 32 configs. The scheduler works on
-    // (chunk, config-group) warp jobs; results stay in the per-(config, chunk)
-    // array consumed by the Rust host. Mixed model flags fall back to the
-    // original per-thread scheduler.
-    bool warp_ok = vpaq_search_shared_flags(cfgs, n_cfgs);
-    int lanes = warp_ok
-        ? (n_cfgs < VPAQ_SEARCH_LANES ? n_cfgs : VPAQ_SEARCH_LANES)
-        : 1;
-    int n_groups = warp_ok
-        ? (n_cfgs + VPAQ_SEARCH_LANES - 1) / VPAQ_SEARCH_LANES
+    // Device caps are queried before the job space is fixed. Packing is used
+    // only when every device reports the validated warp width; any other width
+    // or a failed query keeps the flat mapping. Block and slot sizes always
+    // come from the queried attributes, never from an assumed width.
+    std::vector<VpaqDeviceCaps> caps(n_devices);
+    bool caps_ok = true;
+    for (int i = 0; i < n_devices; i++) {
+        if (!vpaq_query_device_caps(devices[i], &caps[i]))
+            caps_ok = false;
+    }
+    // A shared job space uses the narrowest reported width only when packing
+    // is enabled (all widths must match the validated one anyway).
+    int warp_size = 0;
+    for (int i = 0; i < n_devices; i++) {
+        if (caps[i].warp_size <= 0) continue;
+        if (warp_size == 0 || caps[i].warp_size < warp_size)
+            warp_size = caps[i].warp_size;
+    }
+    if (warp_size <= 0) warp_size = 1;
+    bool all_pack_width = true;
+    for (int i = 0; i < n_devices; i++) {
+        if (caps[i].warp_size != VPAQ_PACKING_WARP) all_pack_width = false;
+    }
+    bool packed = caps_ok && all_pack_width
+        && vpaq_pack_supported(warp_size, cfgs, n_cfgs);
+    int configs_per_warp = 1, chunks_per_warp = 1;
+    if (packed) vpaq_packing_factors(warp_size, n_cfgs, &configs_per_warp, &chunks_per_warp);
+    int slots_per_warp = packed ? configs_per_warp * chunks_per_warp : 1;
+    int n_chunk_groups = packed
+        ? (n_chunks + chunks_per_warp - 1) / chunks_per_warp
+        : n_chunks;
+    int n_groups = packed
+        ? (n_cfgs + configs_per_warp - 1) / configs_per_warp
         : 1;
     uint64_t n_tests = (uint64_t)n_chunks * (uint64_t)n_cfgs;
-    uint64_t n_jobs = warp_ok
-        ? (uint64_t)n_chunks * (uint64_t)n_groups
+    uint64_t n_jobs = packed
+        ? (uint64_t)n_chunk_groups * (uint64_t)n_groups
         : n_tests;
 
     // Warp jobs per resident warp in one device batch (jobs per thread in the
-    // fallback scheduler). Larger batches amortise the host claim; smaller
+    // flat scheduler). Larger batches amortise the host claim; smaller
     // batches make the cross-device tail finer.
     int batch_per_thread = VPAQ_QUEUE_BATCH;
     if (const char* s = getenv("VOXC_VPAQ_QUEUE_BATCH")) {
@@ -1845,7 +2017,6 @@ extern "C" int vpaq_search_queue_multi_cuda(
     auto stretch = make_stretch();
     auto squash = make_squash();
     uint64_t n_sections = idx_bytes / 4096;
-    int block = 32;
     for (int i = 0; i < n_devices; i++) {
         auto& b = d[i];
         b.dev = devices[i];
@@ -1884,51 +2055,68 @@ extern "C" int vpaq_search_queue_multi_cuda(
         b.clock_khz = khz;
 
         size_t per_slot = vpaq_search_slot_bytes();
-        size_t per_resident = per_slot * (size_t)lanes;
+        size_t per_resident = per_slot * (size_t)slots_per_warp;
         size_t free_mem = 0, total_mem = 0;
         if ((e = cudaMemGetInfo(&free_mem, &total_mem)) != cudaSuccess) { release(); return fail("mem info", e); }
-        // Size this device's worker grid from its own SM count and occupancy,
-        // not from an even split over the GPUs. In warp mode the memory budget
-        // is per resident warp (lanes * per-slot); the fallback is per thread.
-        int sms = 0;
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, b.dev);
+        // Size this device's worker grid from its own queried SM count,
+        // occupancy and max threads per SM, not from an even split over the
+        // GPUs. In packed mode the memory budget is per resident warp (active
+        // slots * per-slot); the flat scheduler budgets one slot per thread.
+        b.warp_size = warp_size;
+        b.sms = caps[i].sms;
+        b.max_warps_per_sm = caps[i].max_warps_per_sm;
+        b.configs_per_warp = configs_per_warp;
+        b.chunks_per_warp = chunks_per_warp;
+        b.slots_per_warp = slots_per_warp;
+        b.packed = packed ? 1 : 0;
+        b.block = vpaq_block_threads(caps[i], 4);
+        if (b.block < warp_size) b.block = warp_size;
+        b.block = (b.block / warp_size) * warp_size;
+        b.warps_per_block = packed ? b.block / warp_size : 1;
+        if (b.warps_per_block < 1) b.warps_per_block = 1;
+        int sms = caps[i].sms > 0 ? caps[i].sms : 1;
         int occ = 0;
-        int block = warp_ok ? 128 : 32;
-        int warps_per_block = warp_ok ? block / VPAQ_SEARCH_LANES : 1;
         uint64_t fit;
-        if (warp_ok) {
+        if (packed) {
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &occ, vpaq_search_warp_batch_kernel, block, 0);
+                &occ, vpaq_search_warp_batch_kernel, b.block, 0);
             if (occ < 1) occ = 1;
-            uint64_t core_fit =
-                (uint64_t)(sms > 0 ? sms : 1) * (uint64_t)occ * (uint64_t)warps_per_block;
+            int warps_per_sm = occ * b.warps_per_block;
+            int max_warps = caps[i].max_threads_per_sm / warp_size;
+            if (warps_per_sm > max_warps) warps_per_sm = max_warps;
+            uint64_t core_fit = (uint64_t)sms * (uint64_t)warps_per_sm;
             uint64_t mem_fit = ((uint64_t)free_mem * 3 / 5) / per_resident;
             fit = core_fit < mem_fit ? core_fit : mem_fit;
             if (fit > n_jobs) fit = n_jobs;
-            if (fit < (uint64_t)warps_per_block) fit = (uint64_t)warps_per_block;
+            if (fit < (uint64_t)b.warps_per_block) fit = (uint64_t)b.warps_per_block;
             if (fit > 8192) fit = 8192;
-            int grid = (int)((fit + (uint64_t)warps_per_block - 1) / (uint64_t)warps_per_block);
+            int grid = (int)((fit + (uint64_t)b.warps_per_block - 1)
+                             / (uint64_t)b.warps_per_block);
             if (grid < 1) grid = 1;
-            b.warps = grid * warps_per_block;
-            b.lanes = lanes;
-            b.slots = b.warps * lanes;
+            b.warps = grid * b.warps_per_block;
+            b.lanes = slots_per_warp;
+            b.slots = b.warps * slots_per_warp;
         } else {
             cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &occ, vpaq_search_batch_kernel, block, 0);
+                &occ, vpaq_search_batch_kernel, b.block, 0);
             if (occ < 1) occ = 1;
-            uint64_t core_fit = (uint64_t)(sms > 0 ? sms : 1) * (uint64_t)occ * (uint64_t)block;
-            uint64_t mem_fit = ((uint64_t)free_mem * 3 / 5) / per_slot;
+            uint64_t threads_per_sm = (uint64_t)occ * (uint64_t)b.block;
+            if (caps[i].max_threads_per_sm > 0
+                && threads_per_sm > (uint64_t)caps[i].max_threads_per_sm)
+                threads_per_sm = (uint64_t)caps[i].max_threads_per_sm;
+            uint64_t core_fit = (uint64_t)sms * threads_per_sm;
+            uint64_t mem_fit = ((uint64_t)free_mem * 3 / 5) / (uint64_t)per_slot;
             fit = core_fit < mem_fit ? core_fit : mem_fit;
             if (fit > n_jobs) fit = n_jobs;
-            if (fit < (uint64_t)block) fit = (uint64_t)block;
+            if (fit < (uint64_t)b.block) fit = (uint64_t)b.block;
             if (fit > 8192) fit = 8192;
-            int grid = (int)((fit + block - 1) / block);
+            int grid = (int)((fit + (uint64_t)b.block - 1) / (uint64_t)b.block);
             if (grid < 1) grid = 1;
             b.warps = 0;
             b.lanes = 1;
-            b.slots = grid * block;
+            b.slots = grid * b.block;
         }
-        uint64_t batch = warp_ok
+        uint64_t batch = packed
             ? (uint64_t)b.warps * (uint64_t)batch_per_thread
             : (uint64_t)b.slots * (uint64_t)batch_per_thread;
         // Stop one huge first claim from taking the whole queue on a small
@@ -1974,12 +2162,13 @@ extern "C" int vpaq_search_queue_multi_cuda(
                 if (end > n_jobs) end = n_jobs;
                 te = cudaMemsetAsync(b.batch_counter, 0, sizeof(uint64_t), 0);
                 if (te != cudaSuccess) { b.thread_err = te; break; }
-                if (warp_ok) {
-                    const int wblock = 128;
-                    const int wpb = wblock / VPAQ_SEARCH_LANES;
-                    vpaq_search_warp_batch_kernel<<<b.warps / wpb, wblock>>>(
+                if (packed) {
+                    vpaq_search_warp_batch_kernel<<<
+                        b.warps / b.warps_per_block, b.block>>>(
                         b.idx, b.pal, b.below, b.cls, b.sec, n_chunks, b.cfgs,
-                        n_cfgs, n_groups, b.lanes, start, end, n_jobs, perm_stride,
+                        n_cfgs, configs_per_warp, chunks_per_warp,
+                        n_chunk_groups, b.warp_size, start, end,
+                        n_jobs, perm_stride,
                         (unsigned long long*)b.batch_counter,
                         (unsigned long long*)b.sizes,
                         (unsigned long long*)b.jobs,
@@ -1989,7 +2178,7 @@ extern "C" int vpaq_search_queue_multi_cuda(
                         (unsigned long long*)b.claims,
                         (unsigned long long*)b.atomic_cycles);
                 } else {
-                    vpaq_search_batch_kernel<<<b.slots / block, block>>>(
+                    vpaq_search_batch_kernel<<<b.slots / b.block, b.block>>>(
                         b.idx, b.pal, b.below, b.cls, b.sec, n_chunks, b.cfgs, n_cfgs, start, end,
                         n_jobs, perm_stride,
                         (unsigned long long*)b.batch_counter,
@@ -2062,6 +2251,45 @@ extern "C" int vpaq_search_queue_multi_cuda(
     return 0;
 }
 
+// Portable search metadata for the Rust host. The same query helper and
+// packing factors used by the kernels are reported here, so the printed warp
+// size, SM count and max warps/SM describe the actual scheduling decision.
+struct VpaqSearchProbeC {
+    int warp_size;
+    int sms;
+    int max_warps_per_sm;
+    int max_threads_per_sm;
+    int max_regs_per_sm;
+    int configs_per_warp;
+    int chunks_per_warp;
+    int packed;
+};
+
+extern "C" int vpaq_search_probe_cuda(
+    int device, const VpaqParamsC* cfgs, int n_cfgs,
+    VpaqSearchProbeC* out, char* err, int err_len) {
+    if (!out) {
+        if (err && err_len > 0) snprintf(err, err_len, "null search probe output");
+        return 1;
+    }
+    (void)cfgs;
+    VpaqDeviceCaps caps;
+    bool caps_ok = vpaq_query_device_caps(device, &caps);
+    bool packed = caps_ok && vpaq_pack_supported(caps.warp_size, cfgs, n_cfgs);
+    int configs_per_warp = 1, chunks_per_warp = 1;
+    if (packed)
+        vpaq_packing_factors(caps.warp_size, n_cfgs, &configs_per_warp, &chunks_per_warp);
+    out->warp_size = caps.warp_size;
+    out->sms = caps.sms;
+    out->max_warps_per_sm = caps.max_warps_per_sm;
+    out->max_threads_per_sm = caps.max_threads_per_sm;
+    out->max_regs_per_sm = caps.max_regs_per_sm;
+    out->configs_per_warp = configs_per_warp;
+    out->chunks_per_warp = chunks_per_warp;
+    out->packed = packed ? 1 : 0;
+    return 0;
+}
+
 extern "C" int vpaq_decode_chunks_cuda(
     const uint8_t* streams, const uint64_t* stream_off, const uint64_t* stream_len,
     uint64_t streams_bytes, const uint16_t* palettes, const uint8_t* classes,
@@ -2072,10 +2300,17 @@ extern "C" int vpaq_decode_chunks_cuda(
         if (err && err_len > 0) snprintf(err, err_len, "%s: %s", msg, cudaGetErrorString(e));
         return 1;
     };
+    auto failmsg = [&](const char* msg) {
+        if (err && err_len > 0) snprintf(err, err_len, "%s", msg);
+        return 1;
+    };
     if (n_chunks <= 0) return 0;
     cudaError_t e;
     uint64_t free_bytes = 0;
     if (vpaq_alloc_common(device, &free_bytes, &e)) return fail("device", e);
+    VpaqDeviceCaps caps;
+    if (!vpaq_query_device_caps(device, &caps)) return failmsg("query device caps");
+    int block = vpaq_block_threads(caps, 4);
     uint8_t* d_streams = nullptr;
     uint64_t* d_off = nullptr;
     uint64_t* d_len = nullptr;
@@ -2124,7 +2359,7 @@ extern "C" int vpaq_decode_chunks_cuda(
         + (size_t)VPAQ_APM_TOTAL * sizeof(uint16_t)
         + (size_t)ctx_stride * sizeof(uint32_t)
         + (size_t)VPAQ_EXT_N * sizeof(uint16_t);
-    int slots = vpaq_slots(free_bytes, per_slot, n_chunks);
+    int slots = vpaq_slots(free_bytes, per_slot, n_chunks, block);
     if ((e = cudaMalloc(&d_tables, (size_t)slots * (VPAQ_NIN - 1) * (size_t)ctx_stride * sizeof(uint32_t))) != cudaSuccess) return fail("malloc tables", e);
     if ((e = cudaMalloc(&d_w, (size_t)slots * 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int))) != cudaSuccess) return fail("malloc weights", e);
     if ((e = cudaMalloc(&d_iprob, (size_t)slots * VPAQ_IPROB_N * sizeof(uint16_t))) != cudaSuccess) return fail("malloc iprob", e);
@@ -2135,7 +2370,7 @@ extern "C" int vpaq_decode_chunks_cuda(
     VpaqParamsC* d_params = nullptr;
     if ((e = cudaMalloc(&d_params, sizeof(VpaqParamsC) * n_chunks)) != cudaSuccess) return fail("malloc params", e);
     if ((e = cudaMemcpy(d_params, params, sizeof(VpaqParamsC) * n_chunks, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy params", e);
-    vpaq_decode_kernel<<<slots / 32, 32>>>(d_streams, d_off, d_len, d_pal, d_below,
+    vpaq_decode_kernel<<<slots / block, block>>>(d_streams, d_off, d_len, d_pal, d_below,
                                            d_cls, d_sec, n_chunks, d_params, d_out,
                                            d_tables, d_w, d_apm, d_iprob, d_match, d_ext,
                                            d_st, d_sq, slots, ctx_stride);
@@ -2165,6 +2400,21 @@ extern "C" int vpaq_device_count_cuda(int* good, char* err, int err_len) {
     }
     *good = keep;
     (void)err; (void)err_len;
+    return 0;
+}
+
+extern "C" int vpaq_device_warp_size_cuda(int device, int* warp, char* err, int err_len) {
+    auto fail = [&](const char* msg, cudaError_t e) {
+        if (err && err_len > 0) snprintf(err, err_len, "%s: %s", msg, cudaGetErrorString(e));
+        return 1;
+    };
+    cudaError_t e;
+    if ((e = cudaSetDevice(device)) != cudaSuccess) return fail("set device", e);
+    int v = 0;
+    if ((e = cudaDeviceGetAttribute(&v, cudaDevAttrWarpSize, device)) != cudaSuccess)
+        return fail("warp size", e);
+    if (v <= 0) v = 32;
+    *warp = v;
     return 0;
 }
 

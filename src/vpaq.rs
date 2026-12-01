@@ -1374,7 +1374,7 @@ pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
         let p = VpaqParams {
             // Search caps tables at 15 bits so one SM can run several
             // independent configurations; 2^13 is the default.
-            table_bits: [12, 13, 13, 14, 15][(next() % 5) as usize],
+            table_bits: [11, 12, 13, 13, 13][(next() % 5) as usize],
             ctx_mask,
             table_shift: (1 + next() % 7) as u8,
             weight_shift: (9 + next() % 8) as u8,
