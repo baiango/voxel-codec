@@ -5,6 +5,7 @@ pub mod csv;
 pub mod gpu;
 pub mod greedy;
 pub mod hres;
+pub mod layout;
 pub mod lres;
 pub mod nbt;
 pub mod ntok;

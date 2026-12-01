@@ -717,13 +717,25 @@ range.
 * Logical job indices are multiplied by a stride coprime with the job count
   before they are used, so a batch is spread over the whole world instead of
   being a contiguous run of chunks with similar cost.
-* Each device's worker grid is sized from its own SM count and occupancy, not
-  from an even split over devices. A larger or faster GPU has more resident
-  warps and claims proportionally more work.
+* The warp width is read from the device (`cudaDevAttrWarpSize`) and used for
+  every block, lane and slot size; no width is hardcoded. When the device
+  reports the validated packing width and all candidates share the encode
+  flags, a warp packs `configs_per_warp = min(n_cfgs, warp_size)` configs and
+  `chunks_per_warp = warp_size / configs_per_warp` chunks. If `n_cfgs` does
+  not divide the warp width, the trailing lanes are idle padding and their
+  results are ignored. Any other warp width, a failed device query or mixed
+  flags falls back to the flat (config, chunk) scheduler.
+  `VOXC_VPAQ_SEARCH_PACK=flat` forces that fallback for an A/B parity run.
+* Each device's worker grid is sized from its own queried SM count, max
+  threads per block, max threads per SM, actual kernel occupancy, max warps/SM
+  and memory, not from an even split over devices. A larger or faster GPU has
+  more resident warps and claims proportionally more work.
 * The queue reports per-GPU jobs, worker busy seconds, wall time, worker idle
   (tail), the cross-GPU last-wave idle, and the measured cost of the host
-  `fetch_add` and device `atomicAdd` claims. `nvidia-smi` is sampled during the
-  search window to report both GPUs' utilisation.
+  `fetch_add` and device `atomicAdd` claims. It also prints each device's
+  queried warp size, SM count, max warps/SM, and the packing that was used.
+  `nvidia-smi` is sampled during the search window to report both GPUs'
+  utilisation.
 * Results are still stored per (config, chunk), so every chunk keeps its own
   winning configuration.
 
@@ -732,6 +744,9 @@ the old range split for A/B comparison on the same region.
 `scripts/ab_search.sh` packs, unpacks and compares both modes on the same
 region (override `ROOT`, `OUT`, `GPUS`, `SEARCH`). Compare the two archives
 with `sha256sum`: both schedulers must choose the same per-chunk winners.
+`scripts/ab_packing.sh` does the same for `VOXC_VPAQ_SEARCH_PACK=packed` versus
+`flat`; the archives must match byte-for-byte and the logs show the search
+times.
 
 `--vpaq-search-units` selects how many chunks are searched; `--vpaq-search`
 selects how many configurations each of those chunks sees. Reducing either

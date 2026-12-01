@@ -89,6 +89,26 @@ fn vpaq_check(
 
 type DevCountFn = unsafe extern "C" fn(*mut i32, *mut c_char, i32) -> i32;
 
+type WarpSizeFn = unsafe extern "C" fn(i32, *mut i32, *mut c_char, i32) -> i32;
+
+/// Reported warp/SIMD width for one device.
+pub fn vpaq_device_warp_size(lib_path: &Path, device: i32) -> io::Result<usize> {
+    let lib = vpaq_lib(lib_path)?;
+    let func: Symbol<WarpSizeFn> = unsafe { lib.get(b"vpaq_device_warp_size_cuda\0") }.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("vpaq_device_warp_size_cuda missing: {e}"),
+        )
+    })?;
+    let mut w = 0i32;
+    let mut err = [0i8; 512];
+    let rc = unsafe { func(device, &mut w, err.as_mut_ptr() as *mut c_char, err.len() as i32) };
+    if rc != 0 {
+        return Err(vpaq_err(&err, rc));
+    }
+    Ok(w.max(1) as usize)
+}
+
 pub fn vpaq_device_count(lib_path: &Path) -> io::Result<usize> {
     let lib = vpaq_lib(lib_path)?;
     let func: Symbol<DevCountFn> =
@@ -163,6 +183,8 @@ type VpaqSearchFn = unsafe extern "C" fn(
     *const VpaqParamsC,
     i32,
     i32,
+    i32,
+    i32,
     *mut u64,
     *mut c_char,
     i32,
@@ -197,6 +219,23 @@ fn vpaq_err(err: &[i8], rc: i32) -> io::Error {
 
 /// The CUDA kernels implement every voxel-PAQ model switch. Only structural
 /// parameter validation remains here.
+/// Table stride every search slot is allocated with: the largest `table_bits`
+/// among the candidates, so a 2^13 search never pays for 2^15 tables.
+const SEARCH_MAX_TBITS: u8 = 15;
+
+fn search_slot_bits(configs: &[crate::vpaq::VpaqParams]) -> io::Result<i32> {
+    let bits = configs.iter().map(|c| c.table_bits).max().unwrap_or(8);
+    if bits > SEARCH_MAX_TBITS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "search configs use table_bits={bits}, above the CUDA limit of {SEARCH_MAX_TBITS}"
+            ),
+        ));
+    }
+    Ok(bits.max(8) as i32)
+}
+
 fn validate_vpaq_gpu(p: &crate::vpaq::VpaqParams) -> io::Result<()> {
     if !p.validate() {
         return Err(io::Error::new(
@@ -481,8 +520,25 @@ pub struct VpaqSearch {
     /// Sampled units where each candidate had the smallest stream (ties keep
     /// the earlier candidate, matching the per-unit winner selection).
     pub candidate_wins: Vec<usize>,
+    /// Runtime device properties and the packing the search actually used.
+    /// Empty when the loaded library does not expose the probe entry point.
+    pub devices: Vec<DeviceSearchInfo>,
     /// Populated by the global queue scheduler; `None` for the static split.
     pub queue: Option<QueueMetrics>,
+}
+
+/// Device properties queried from CUDA by the search. `warp_size`, `sms` and
+/// `max_warps_per_sm` come from `cudaDevAttr*`; the packing factors are what
+/// the kernel used (`packed == false` means the flat (config, chunk) mapping).
+#[derive(Clone, Debug, Default)]
+pub struct DeviceSearchInfo {
+    pub device: i32,
+    pub warp_size: u32,
+    pub sms: u32,
+    pub max_warps_per_sm: u32,
+    pub configs_per_warp: u32,
+    pub chunks_per_warp: u32,
+    pub packed: bool,
 }
 
 /// Measurements from the global atomic (chunk, config-group) queue.
@@ -547,6 +603,7 @@ pub fn vpaq_search(
             global_bytes: 0,
             candidate_bytes: vec![0; configs.len()],
             candidate_wins: vec![0; configs.len()],
+            devices: Vec::new(),
             queue: None,
         });
     }
@@ -593,6 +650,8 @@ pub fn vpaq_search(
             units as i32,
             cfgs.as_ptr(),
             cfgs.len() as i32,
+            search_slot_bits(configs)?,
+            SEARCH_MAX_TBITS as i32,
             device,
             sizes.as_mut_ptr(),
             err.as_mut_ptr() as *mut c_char,
@@ -625,6 +684,7 @@ pub fn vpaq_search(
             gi = i;
         }
     }
+    let devices = vpaq_search_probe(&lib, device, &cfgs).into_iter().collect();
     Ok(VpaqSearch {
         units,
         ids,
@@ -633,6 +693,7 @@ pub fn vpaq_search(
         global_bytes: global_totals[gi],
         candidate_bytes: global_totals.clone(),
         candidate_wins,
+        devices,
         queue: None,
     })
 }
@@ -646,6 +707,8 @@ type VpaqSearchQueueFn = unsafe extern "C" fn(
     *const u32,
     i32,
     *const VpaqParamsC,
+    i32,
+    i32,
     i32,
     *const i32,
     i32,
@@ -664,6 +727,64 @@ type VpaqSearchQueueFn = unsafe extern "C" fn(
     *mut c_char,
     i32,
 ) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct VpaqSearchProbeC {
+    warp_size: i32,
+    sms: i32,
+    max_warps_per_sm: i32,
+    max_threads_per_sm: i32,
+    max_regs_per_sm: i32,
+    configs_per_warp: i32,
+    chunks_per_warp: i32,
+    packed: i32,
+}
+
+type VpaqSearchProbeFn = unsafe extern "C" fn(
+    i32,
+    *const VpaqParamsC,
+    i32,
+    *mut VpaqSearchProbeC,
+    *mut c_char,
+    i32,
+) -> i32;
+
+/// Query the runtime device properties and the packing the CUDA search used.
+/// A missing probe symbol is not fatal: `None` leaves the caller's device list
+/// empty so older libraries keep working unchanged.
+fn vpaq_search_probe(
+    lib: &Library,
+    device: i32,
+    cfgs: &[VpaqParamsC],
+) -> Option<DeviceSearchInfo> {
+    let func: Symbol<VpaqSearchProbeFn> =
+        unsafe { lib.get(b"vpaq_search_probe_cuda\0") }.ok()?;
+    let mut probe = VpaqSearchProbeC::default();
+    let mut err = [0i8; 512];
+    let rc = unsafe {
+        func(
+            device,
+            cfgs.as_ptr(),
+            cfgs.len() as i32,
+            &mut probe,
+            err.as_mut_ptr() as *mut c_char,
+            err.len() as i32,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    Some(DeviceSearchInfo {
+        device,
+        warp_size: probe.warp_size.max(0) as u32,
+        sms: probe.sms.max(0) as u32,
+        max_warps_per_sm: probe.max_warps_per_sm.max(0) as u32,
+        configs_per_warp: probe.configs_per_warp.max(0) as u32,
+        chunks_per_warp: probe.chunks_per_warp.max(0) as u32,
+        packed: probe.packed != 0,
+    })
+}
 
 /// Run the whole config x unit search through one global atomic job queue
 /// shared by every device. Each warp claims the next (chunk, config-group) job
@@ -703,6 +824,7 @@ pub fn vpaq_search_queue(
             global_bytes: 0,
             candidate_bytes: vec![0; configs.len()],
             candidate_wins: vec![0; configs.len()],
+            devices: Vec::new(),
             queue: Some(QueueMetrics {
                 device_jobs: vec![0; devices.len()],
                 ..QueueMetrics::default()
@@ -764,6 +886,8 @@ pub fn vpaq_search_queue(
             units as i32,
             cfgs.as_ptr(),
             cfgs.len() as i32,
+            search_slot_bits(configs)?,
+            SEARCH_MAX_TBITS as i32,
             devices.as_ptr(),
             devices.len() as i32,
             sizes.as_mut_ptr(),
@@ -808,6 +932,35 @@ pub fn vpaq_search_queue(
             gi = i;
         }
     }
+    let mut device_info: Vec<DeviceSearchInfo> = devices
+        .iter()
+        .filter_map(|&dev| vpaq_search_probe(&lib, dev, &cfgs))
+        .collect();
+    // Packing is enabled only when every device reports the validated warp
+    // width; otherwise the C scheduler uses the flat mapping. Recompute the
+    // effective factors from the probes so the report matches it.
+    let all_packed = device_info.len() == devices.len()
+        && device_info.iter().all(|d| d.packed);
+    if all_packed {
+        let min_warp = device_info
+            .iter()
+            .map(|d| d.warp_size)
+            .min()
+            .unwrap_or(1)
+            .max(1);
+        let configs_per_warp = (configs.len() as u32).min(min_warp).max(1);
+        let chunks_per_warp = (min_warp / configs_per_warp).max(1);
+        for d in &mut device_info {
+            d.configs_per_warp = configs_per_warp;
+            d.chunks_per_warp = chunks_per_warp;
+        }
+    } else {
+        for d in &mut device_info {
+            d.packed = false;
+            d.configs_per_warp = 1;
+            d.chunks_per_warp = 1;
+        }
+    }
     Ok(VpaqSearch {
         units,
         ids,
@@ -816,6 +969,7 @@ pub fn vpaq_search_queue(
         global_bytes: global_totals[gi],
         candidate_bytes: global_totals.clone(),
         candidate_wins,
+        devices: device_info,
         queue: Some(QueueMetrics {
             device_jobs,
             device_busy_cycles: device_busy,

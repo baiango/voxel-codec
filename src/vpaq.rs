@@ -18,64 +18,37 @@ use crate::range::{squash, stretch, RangeEncoder};
 /// indirect bit-history model, four 3-D gradient/edge contexts, the match
 /// model's prediction, four block-class contexts, two section-histogram
 /// contexts, and the bias.
-pub const NIN: usize = 30;
-/// Number of ordinary voxel contexts; `ctx_mask` only selects these.
-pub const NCTX: usize = 16;
-/// Input and table index of the 2x2x2 occupancy model (flag bit 5).
-const OCC_IN: usize = NCTX;
-/// Input and table index of the indirect bit-history model (flag bit 4).
-const IND_IN: usize = NCTX + 1;
-/// First of four gradient/edge model inputs (flag bit 8).
-const GRAD_IN: usize = NCTX + 2;
-const GRAD_N: usize = 4;
-/// Match-model mixer input (flag bit 6). Its prediction has no ordinary table.
-const MATCH_IN: usize = GRAD_IN + GRAD_N;
-/// First of four block-class inputs (flag bit 9): left, below, back, combined.
-const BC_IN: usize = MATCH_IN + 1;
-const BC_N: usize = 4;
-/// Section-histogram inputs (flag bit 10): rank bucket alone, and rank bucket
-/// combined with the neighbour class.
-const HIST_IN: usize = BC_IN + BC_N;
-const HIST_CLS_IN: usize = HIST_IN + 1;
+pub use crate::layout::{
+    APM_CTX, APM_NODES, APM_TOTAL, BC_IN, BC_N, CLASS_AIR, CLASS_FOLIAGE, CLASS_LIQUID,
+    CLASS_ORE, CLASS_OTHER, CLASS_SOLID, CLASS_TRANSPARENT, COUNT_MAX, EXT_N, FLAG_APM,
+    FLAG_BLOCK_CLASS, FLAG_CLASS_MIX, FLAG_COUNT, FLAG_GRAD, FLAG_HIST, FLAG_INDIRECT,
+    FLAG_MATCH, FLAG_OCC, FLAG_SSE2, FLAG_TAG, FRESH_STATE, GRAD_IN, GRAD_N, HIST_CLS_IN,
+    HIST_IN, HIST_META_N, HIST_TOP, IND_IN, IND_SHIFT, IPROB_N, MATCH_BUCKETS, MATCH_COUNT_MAX,
+    MATCH_IN, MATCH_PROB_N, MIX_SETS, NCTX, NIN, OCC_IN, PROB_INIT, SECTION_CLASSES, SSE1_CTX,
+    SSE1_OFF, SSE2_CTX, SSE2_OFF, TAG_MASK, TAG_SHIFT,
+};
 pub const MAX_TBITS: u8 = 18;
 pub const LAYER: usize = SEC * SEC;
 pub type Section = [u8; VOL];
 pub type Layer = [u8; LAYER];
 const CTX_BITS: u16 = 0xFFFF;
-const MIX_SETS: usize = 8;
-const APM_CTX: usize = 8;
-const APM_NODES: usize = 33;
 /// Palette bucket (4) x run bucket (4) for the first SSE stage.
-const SSE1_CTX: usize = 4 * 4;
 /// Height bucket (4) x neighbour class (32) for the second SSE stage.
-const SSE2_CTX: usize = 4 * 32;
-const MATCH_BUCKETS: usize = 4;
 
 /// `flags` bits. Bits 0..5 are the original APM, class-mixer, adaptive-rate,
 /// hash-tag, indirect and occupancy switches. Bits 6..8 add the match model,
 /// the two-stage SSE and the 3-D gradient contexts. The flags field is 16-bit so
 /// the original values keep their meaning.
-pub const FLAG_APM: u16 = 1;
-pub const FLAG_CLASS_MIX: u16 = 2;
-pub const FLAG_COUNT: u16 = 4;
-pub const FLAG_TAG: u16 = 8;
-pub const FLAG_INDIRECT: u16 = 16;
-pub const FLAG_OCC: u16 = 32;
 /// Match model: remember the symbol after the last identical
 /// (left, below, back, run) neighbour pattern.
-pub const FLAG_MATCH: u16 = 64;
 /// Two-stage SSE/APM refinement of the mixer probability.
-pub const FLAG_SSE2: u16 = 128;
 /// 3-D gradient and edge contexts as extra mixer inputs.
-pub const FLAG_GRAD: u16 = 256;
 /// Block-class contexts: the classes of the left, below and back voxels and
 /// their combination, derived from the section palette's block-state names.
-pub const FLAG_BLOCK_CLASS: u16 = 512;
 /// Section-histogram contexts: local palette ids are ranked top-1/top-2/
 /// top-4/top-8/other by their frequency in the whole section, and the decoded
 /// neighbours' rank buckets become mixer inputs. The rank map is transmitted
 /// with the section because the decoder cannot see the frequencies first.
-pub const FLAG_HIST: u16 = 1024;
 /// Every model switch the CPU implementation understands.
 pub const ALL_FLAGS: u16 = FLAG_APM
     | FLAG_CLASS_MIX
@@ -92,24 +65,13 @@ pub const ALL_FLAGS: u16 = FLAG_APM
 /// constant remains for report compatibility; no flag is CPU-only.
 pub const CPU_ONLY_FLAGS: u16 = 0;
 
-/// Block classes used by `FLAG_BLOCK_CLASS`.
-pub const CLASS_AIR: u8 = 0;
-pub const CLASS_SOLID: u8 = 1;
-pub const CLASS_LIQUID: u8 = 2;
-pub const CLASS_TRANSPARENT: u8 = 3;
-pub const CLASS_FOLIAGE: u8 = 4;
-pub const CLASS_ORE: u8 = 5;
-pub const CLASS_OTHER: u8 = 6;
-
 /// Number of section-histogram rank buckets: top-1, top-2, top-4, top-8, other.
 const HIST_BUCKETS: u8 = 5;
 /// Longest prefix of the section frequency ranking that the histogram context
 /// needs. The rank buckets only distinguish ranks 0, 1, 2--3, 4--7 and the
 /// rest, so the eight most frequent local indices are enough.
-const HIST_TOP: usize = 8;
 /// Flattened block-class stride of one section. The GPU path passes one of
 /// these per section, matching the 256-entry local palette limit.
-pub const SECTION_CLASSES: usize = 256;
 /// Model switches used by the default archive and as the search baseline. The
 /// APM stage, class-mixer weights, gradient contexts, block-class contexts and
 /// section-histogram contexts measured worse or never won a search chunk, so
@@ -126,17 +88,11 @@ pub const ENCODE_FLAGS: u16 = DEFAULT_FLAGS;
 /// bits. The count lets a rarely seen context adapt faster and a well-observed
 /// one move more slowly; the tag detects two different contexts that hash to
 /// the same table index, so they reset the slot instead of sharing statistics.
-const PROB_INIT: u32 = 32768;
-const COUNT_MAX: u8 = 15;
-const TAG_MASK: u32 = 0x0FFF;
-const TAG_SHIFT: u32 = 20;
 /// Indirect model: the per-context table stores a (level, count) bit-history
 /// state in the low byte; the state indexes a shared, per-bit learned
 /// probability map. One level is 128 units of the 12-bit probability scale.
-const FRESH_STATE: u8 = 16 << 3; // level 16, count 0
 const IND_LEVELS: usize = 32;
 /// Rate of the shared state -> probability map.
-const IND_SHIFT: i32 = 4;
 
 #[inline]
 fn entry_prob(e: u32) -> i32 {
@@ -196,7 +152,6 @@ fn state_entry(state: u8, tag: u32) -> u32 {
 
 /// Match-table entry: predicted symbol in the low byte, a 4-bit hit count, and
 /// the same 12-bit hash tag used by the probability tables.
-const MATCH_COUNT_MAX: u8 = 15;
 
 #[inline]
 fn match_entry_sym(e: u32) -> u8 {

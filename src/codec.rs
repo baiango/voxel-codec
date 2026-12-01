@@ -999,9 +999,11 @@ fn search_multi(
     let mut global_bytes = u64::MAX;
     let mut candidate_bytes = vec![0u64; configs.len()];
     let mut candidate_wins = vec![0usize; configs.len()];
+    let mut devices = Vec::new();
     for (p, &(a, _)) in parts.into_iter().zip(ranges.iter()) {
         let p = p?;
         ids.extend(p.ids.iter().map(|&i| i + a));
+        devices.extend(p.devices);
         best.extend(p.best);
         for (total, add) in candidate_bytes.iter_mut().zip(&p.candidate_bytes) {
             *total += *add;
@@ -1022,6 +1024,7 @@ fn search_multi(
         global_bytes,
         candidate_bytes,
         candidate_wins,
+        devices,
         queue: None,
     })
 }
@@ -3039,6 +3042,22 @@ fn start_gpu_util() -> Option<(
 }
 
 #[cfg(feature = "cuda")]
+fn report_search_devices(devices: &[crate::gpu::DeviceSearchInfo]) {
+    for (i, d) in devices.iter().enumerate() {
+        eprintln!(
+            "vpaq device {}     warp={} sms={} max_warps/sm={} sched={} configs/warp={} chunks/warp={}",
+            i,
+            d.warp_size,
+            d.sms,
+            d.max_warps_per_sm,
+            if d.packed { "packed" } else { "flat" },
+            d.configs_per_warp,
+            d.chunks_per_warp
+        );
+    }
+}
+
+#[cfg(feature = "cuda")]
 fn report_queue_metrics(q: &crate::gpu::QueueMetrics, search_s: f64) {
     if q.device_jobs.is_empty() {
         return;
@@ -3461,6 +3480,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                     None
                 };
                 let search = search_res?;
+                report_search_devices(&search.devices);
                 stats.search_configs = configs.len() as u32;
                 stats.search_units = search.units;
                 stats.search_ms = search_ms;
@@ -4685,16 +4705,92 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                     .and_then(|v| v.parse().ok())
                     .unwrap_or_else(|| crate::gpu::vpaq_device_count(&lib).unwrap_or(1));
                 stats.gpu_devices = gpus;
-                let decoded = decode_multi(
-                    &lib,
-                    &stream_slices,
-                    &palettes,
-                    &classes,
-                    &below_flags,
-                    &units,
-                    &decode_params,
-                    gpus,
-                )?;
+                // Chunks are decoded one per lane, so a warp must not mix model
+                // configurations. Group equal configurations and pad each group
+                // to a whole warp; padding entries are decoded and discarded.
+                let group = scope == PaqScope::Chunk
+                    && n_chunks > 1
+                    && std::env::var("VOXC_GPU_GROUP").as_deref() != Ok("0")
+                    && decode_params.windows(2).any(|w| w[0] != w[1]);
+                let decoded = if !group {
+                    decode_multi(
+                        &lib,
+                        &stream_slices,
+                        &palettes,
+                        &classes,
+                        &below_flags,
+                        &units,
+                        &decode_params,
+                        gpus,
+                    )?
+                } else {
+                    let warp = crate::gpu::vpaq_device_warp_size(&lib, 0)
+                        .unwrap_or(32)
+                        .max(1);
+                    let mut order: Vec<usize> = (0..n_chunks).collect();
+                    order.sort_by(|&a, &b| {
+                        let (x, y) = (&decode_params[a], &decode_params[b]);
+                        let kx = (x.flags, x.table_bits, x.ctx_mask, x.table_shift, x.weight_shift, x.weight_init);
+                        let ky = (y.flags, y.table_bits, y.ctx_mask, y.table_shift, y.weight_shift, y.weight_init);
+                        kx.cmp(&ky)
+                    });
+                    let mut padded: Vec<usize> = Vec::with_capacity(n_chunks + warp);
+                    let mut start = 0usize;
+                    while start < order.len() {
+                        let mut end = start + 1;
+                        while end < order.len()
+                            && decode_params[order[end]] == decode_params[order[start]]
+                        {
+                            end += 1;
+                        }
+                        padded.extend_from_slice(&order[start..end]);
+                        let pad = (warp - (end - start) % warp) % warp;
+                        if pad > 0 {
+                            padded.extend(std::iter::repeat(order[end - 1]).take(pad));
+                        }
+                        start = end;
+                    }
+                    let stride = crate::vpaq::SECTION_CLASSES;
+                    let mut pal2 = Vec::with_capacity(palettes.len());
+                    let mut cls2 = Vec::with_capacity(classes.len());
+                    let mut bel2 = Vec::with_capacity(below_flags.len());
+                    let mut units2 = vec![0u32];
+                    for &c in &padded {
+                        let a = units[c] as usize;
+                        let b = units[c + 1] as usize;
+                        pal2.extend_from_slice(&palettes[a..b]);
+                        cls2.extend_from_slice(&classes[a * stride..b * stride]);
+                        bel2.extend_from_slice(&below_flags[a..b]);
+                        units2.push(pal2.len() as u32);
+                    }
+                    let streams2: Vec<&[u8]> = padded.iter().map(|&c| stream_slices[c]).collect();
+                    let params2: Vec<VpaqParams> = padded.iter().map(|&c| decode_params[c]).collect();
+                    let reordered = decode_multi(
+                        &lib,
+                        &streams2,
+                        &pal2,
+                        &cls2,
+                        &bel2,
+                        &units2,
+                        &params2,
+                        gpus,
+                    )?;
+                    let mut out = vec![0u8; units[n_chunks] as usize * 4096];
+                    let mut seen = vec![false; n_chunks];
+                    for (p, &c) in padded.iter().enumerate() {
+                        if seen[c] {
+                            continue;
+                        }
+                        seen[c] = true;
+                        let a = units[c] as usize * 4096;
+                        let b = units[c + 1] as usize * 4096;
+                        let na = units2[p] as usize * 4096;
+                        let nb = units2[p + 1] as usize * 4096;
+                        debug_assert_eq!(b - a, nb - na);
+                        out[a..b].copy_from_slice(&reordered[na..nb]);
+                    }
+                    out
+                };
                 gpu_vpaq = Some((decoded, sec_off));
             }
         }
