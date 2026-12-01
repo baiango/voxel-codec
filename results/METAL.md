@@ -32,14 +32,24 @@ Table size sweep, 448-chunk batch, same-run CPU baseline:
 | 16 | 18.9 MB | 857,448 | 187.5 / 675.1 | 3.60x | 191.7 / 663.8 | 3.46x |
 | 17 | 37.7 MB | 857,987 | 202.7 / 741.0 | 3.66x | 197.8 / 722.3 | 3.65x |
 
-Batch sweep at 2^17:
+Batch sweep: the first table used batch 448, which split 454 chunks into
+448 + a 6-chunk tail. The tail runs serially and dominated the result, so the
+same work was re-measured with a single dispatch (`--batch 900`, all 454 chunks
+resident):
 
-| batch | encode ratio | decode ratio |
-|---:|---:|---:|
-| 32 | 19.93x | 17.54x |
-| 256 | 4.23x | 4.11x |
-| 384 | 4.68x | 4.45x |
-| 448 | 4.17x | 4.06x |
+| table bits | batch | encode ratio | decode ratio |
+|---:|---:|---:|---:|
+| 12 | 454 | 2.85x | 2.77x |
+| 12 | 900 (one dispatch) | 2.72x | 2.62x |
+| 17 | 454 | 3.06x | 2.94x |
+| 17 | 900 (one dispatch) | 3.09x | 2.96x |
+| 17 | 448 (448 + 6 tail) | 4.17x | 4.06x |
+| 17 | 32 | 19.93x | 17.54x |
+
+With a single dispatch Metal is **2.6-3.1x** slower, not 4x. The remaining gap
+is occupancy and memory latency: 454 resident chunk models on a 10-core GPU is
+about 1.4 warps per core, and the CPU's out-of-order cores can overlap the 16
+independent context loads that a GPU thread issues in order.
 
 Smaller tables shrink the Metal gap (3.0x at 2^12 vs 3.7x at 2^17) because the
 model no longer exceeds cache, but Metal never reaches CPU speed. Ratio spread
