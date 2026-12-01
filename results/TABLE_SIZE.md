@@ -61,8 +61,26 @@ the GPU sweep only contributes timing.
 Decode is flat below 2^12: 8.83 s at 2^10 vs 9.08 s at 2^12, while the archive
 costs 11.6 KB more. The knee is 2^12-2^13.
 
+## Full small world on CUDA (RTX 3070, --threads 12, 0 mismatches)
+
+All 7,314 codable chunks fit in one wave at every size below 2^13, so this
+sweep isolates reset traffic and per-access cost rather than residency.
+
+| table | archive bytes | vs 2^13 | GPU encode | GPU decode |
+|---:|---:|---:|---:|---:|
+| 2^10 | 10,950,000 (approx) | +125 KB | 61.5 s | 32.7 s |
+| 2^11 | 10,881,226 | +56,095 | 61.7 s | 32.8 s |
+| 2^12 | 10,831,374 | +6,243 | 61.8 s | 33.0 s |
+| 2^13 | 10,825,131 | 0 | 61.9 s | 36.1 s |
+
+Decode difference 2^13 -> 2^12 is 3.1 s and scales with the reset traffic:
+7,314 chunks x 18 x entries x 4 B is 4.3 GB at 2^13 versus 2.2 GB at 2^12.
+Below 2^12 it is flat (33.0 -> 32.8 -> 32.7 s) while the archive grows.
+
 ## Conclusion
 
-2^13 is the best measured default on both axes here: smallest archive, fastest
-CPU encode, fastest CUDA encode/decode. The ratio difference is small enough
-(0.07%) that more worlds should confirm it before changing the default.
+2^13 is the best default for archive size (10,825,131 B, the smallest measured)
+and it is the fastest CPU encode. On the full world it is 3.1 s slower to decode
+on CUDA than 2^12, which costs 6,243 B (0.06%). Below 2^12 costs 50-125 KB for
+under 0.3 s, so it is not worth it. Default stays 2^13; 2^12 is the speed/
+size trade to use when decode time matters more than 6 KB.
