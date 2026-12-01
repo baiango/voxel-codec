@@ -105,6 +105,28 @@ fn report(stats: &Stats, opts: Options) {
             stats.palette_coder.map(|c| c.name()).unwrap_or("none"),
             palette_detail
         );
+        let biome_detail = if stats.biome_ppmd_order > 0 {
+            let token = if stats.biome_token_bytes > 0 {
+                format!(", token {}", human(stats.biome_token_bytes))
+            } else {
+                String::new()
+            };
+            format!(
+                " order {}, mem {} MiB{}",
+                stats.biome_ppmd_order,
+                stats.biome_ppmd_mem / (1 << 20),
+                token
+            )
+        } else {
+            String::new()
+        };
+        println!(
+            "biome stream      {} raw -> {} coded ({}{})",
+            human(stats.biome_raw_bytes),
+            human(stats.biome_stream_bytes),
+            stats.biome_coder.map(|c| c.name()).unwrap_or("none"),
+            biome_detail
+        );
         for cat in 0..SKEL_CATEGORIES {
             println!(
                 "  {:<15} {:>10} raw  {:>10} coded",
@@ -673,6 +695,28 @@ fn main() -> ExitCode {
                     human(r.palette_stream_bytes),
                     r.palette_coder.map(|c| c.name()).unwrap_or("none"),
                     palette_detail
+                );
+                let biome_detail = if r.biome_ppmd_order > 0 {
+                    let token = if r.biome_token_bytes > 0 {
+                        format!(", token {}", human(r.biome_token_bytes))
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        " order {}, mem {} MiB{}",
+                        r.biome_ppmd_order,
+                        r.biome_ppmd_mem / (1 << 20),
+                        token
+                    )
+                } else {
+                    String::new()
+                };
+                println!(
+                    "biome stream      {} raw -> {} coded ({}{})",
+                    human(r.biome_raw_bytes),
+                    human(r.biome_stream_bytes),
+                    r.biome_coder.map(|c| c.name()).unwrap_or("none"),
+                    biome_detail
                 );
                 for cat in 0..SKEL_CATEGORIES {
                     println!(

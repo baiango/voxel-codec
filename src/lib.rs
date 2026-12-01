@@ -1,3 +1,4 @@
+pub mod biomes;
 pub mod codec;
 pub mod csv;
 pub mod fieldpaq;

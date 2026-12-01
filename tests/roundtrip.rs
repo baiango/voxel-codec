@@ -1007,3 +1007,92 @@ fn missing_block_states_round_trips_an_empty_palette_stream() {
     assert_eq!(stats.palette_raw_bytes, 0);
     assert_eq!(stats.palette_stream_bytes, 0);
 }
+
+// ----------------------------------------------------------------- biomes
+
+fn biome_bits(n: usize) -> u32 {
+    if n <= 1 {
+        1
+    } else {
+        (usize::BITS - (n - 1).leading_zeros()).max(1)
+    }
+}
+
+fn biome_long_array(vals: &[u32], palette_len: usize) -> Tag {
+    let bits = biome_bits(palette_len);
+    let per = 64 / bits as usize;
+    let mut words = vec![0u64; vals.len().div_ceil(per)];
+    for (i, &v) in vals.iter().enumerate() {
+        words[i / per] |= (v as u64) << ((i % per) * bits as usize);
+    }
+    Tag::LongArray(words.into_iter().map(|w| w as i64).collect())
+}
+
+fn biome_palette(names: &[&str]) -> Tag {
+    Tag::List {
+        elem_type: nbt::TAG_STRING,
+        items: names.iter().map(|s| Tag::Str((*s).to_string())).collect(),
+    }
+}
+
+/// A section with a `biomes` compound in a deliberately non-canonical field
+/// order (`data` first, extra keys around the palette) plus out-of-order
+/// section keys, so the split and restore has to preserve exact positions.
+fn biome_section(y: i8, names: &[&str], vals: &[u32], data_first: bool) -> Tag {
+    let data = ("data".to_string(), biome_long_array(vals, names.len()));
+    let palette = ("palette".to_string(), biome_palette(names));
+    let extra = ("biome_extra".to_string(), Tag::Str("kept".into()));
+    let biomes = if data_first {
+        Tag::Compound(vec![data, extra, palette])
+    } else {
+        Tag::Compound(vec![palette, data, extra])
+    };
+    Tag::Compound(vec![
+        ("z_before".to_string(), Tag::Byte(1)),
+        ("biomes".to_string(), biomes),
+        ("Y".to_string(), Tag::Byte(y)),
+        ("a_after".to_string(), Tag::Int(y as i32)),
+    ])
+}
+
+#[test]
+fn biome_runs_checkerboards_and_repeated_palettes_round_trip() {
+    // Long runs, horizontal and vertical checkerboards, and four palettes
+    // (including duplicates and modded names) cycled across sections. Exact
+    // section/compound key order is covered by the byte comparison.
+    let palettes: [&[&str]; 4] = [
+        &["minecraft:plains", "minecraft:forest"],
+        &[
+            "minecraft:deep_dark",
+            "minecraft:deep_dark",
+            "somemod:weird_biome[custom=true]",
+        ],
+        &["minecraft:the_void"],
+        &[
+            "mymod:a", "mymod:b", "mymod:c", "mymod:d", "mymod:e", "mymod:f",
+            "mymod:g", "mymod:h", "mymod:i", "mymod:j", "mymod:k", "mymod:l",
+            "mymod:m", "mymod:n", "mymod:o", "mymod:p", "mymod:q",
+        ],
+    ];
+    let mut sections = Vec::new();
+    for s in 0..24usize {
+        let names = palettes[s % palettes.len()];
+        let vals: Vec<u32> = match s % 4 {
+            // Long vertical runs.
+            0 => (0..64).map(|i| ((i / 16) % names.len()) as u32).collect(),
+            // Checkerboard in x.
+            1 => (0..64).map(|i| (i % 2) as u32 % names.len() as u32).collect(),
+            // Repeated whole pattern (same as the previous section of this
+            // shape) to exercise the pattern dictionary.
+            2 => (0..64).map(|i| ((i / 4) % names.len()) as u32).collect(),
+            // A nonstandard palette with 17 entries needs 5-bit cells.
+            _ => (0..64).map(|i| (i % names.len()) as u32).collect(),
+        };
+        sections.push(biome_section(s as i8 - 4, names, &vals, s % 2 == 0));
+    }
+    let nbt = chunk_with_sections(sections);
+    let stats = pack_unpack_roundtrip("biome-runs", &nbt);
+    assert!(stats.biome_raw_bytes > 0);
+    assert!(stats.biome_stream_bytes > 0);
+    assert!(stats.biome_coder.is_some());
+}

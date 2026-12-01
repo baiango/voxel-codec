@@ -8,8 +8,9 @@ region file byte-for-byte at the uncompressed-NBT level.
 with contexts taken from the actual 3-D neighbours (left, below, back), so
 stone next to stone is predicted as stone instead of being rediscovered from a
 byte history. The default scope is one model per Minecraft chunk; the remaining
-NBT skeleton is xz -9e, while the block-state palettes move to a dedicated
-PPMd7 stream (order 32, 7-Zip reduced memory) over a block-aware token transform.
+NBT skeleton is xz -9e, while the block-state palettes and section biomes move
+to dedicated PPMd7 streams (order 32, 7-Zip reduced memory) over field-aware
+token transforms.
 With the GPU per-chunk config
 search on `New World` that is **13.61 MB** before heightmap omission (that
 configuration was not re-measured here); the fixed default model is **12.35 MB**
@@ -454,6 +455,68 @@ noncanonical heightmap residual, plus a sparse/non-contiguous light manifest
 round-trip. Full numbers and commands are in
 [`results/RESIDUAL_MODELS.md`](results/RESIDUAL_MODELS.md).
 
+#### Dedicated biome-aware PPMd stream (archive v22)
+
+v21 left every section's `biomes` compound in the xz skeleton. v22 moves each
+exact named `biomes` tag to a dedicated stream, leaving the same empty-compound
+placeholder at the original field position, and codes that stream with
+`ppmd-rust` PPMd7 order 32 and 7-Zip's reduced memory. The transform
+(`src/biomes.rs`) first rewrites the stream into tokens:
+
+* every biome name in a `palette` list becomes an id in a global name
+  dictionary, and each complete palette becomes an id in a palette dictionary;
+* a packed `data` long array is unpacked to one id per 4x4x4 cell when the
+  original packing re-packs to the exact same longs and every id is inside the
+  palette;
+* the id array is run-length coded with left (x) and up (z) neighbour
+  prediction inside the section and a prediction from the previous array at the
+  same cell (the section below); a hit stores a one-byte prediction code plus
+  the run length, a miss adds the literal id;
+* complete arrays already seen become ids in a pattern dictionary. This is the
+  common case because the 24 sections of a chunk usually share one 4x4x4 biome
+  pattern.
+
+A `biomes` compound is tokenized only when every field can be rebuilt
+byte-exactly. Modded biome names, duplicate palette entries, a `data` field
+before `palette`, extra fields and noncanonical packing stay as literal fields
+or literal tags, and encode re-parses the whole stream and verifies that
+re-serialising every tag reproduces the input byte for byte. Decode rebuilds the
+exact tag tree in field order, so palettes, data and NBT key order are
+unchanged. The archive stores no per-chunk biome count: every non-raw skeleton
+still has one placeholder per moved tag, so decode counts them during its
+existing skeleton scan.
+
+Pack tries the biome-aware token stream, generic PPMd7 and xz and writes the
+smallest; decode supports all three coders, so xz and generic PPMd remain the
+fallbacks. The standalone stream result on the three-region set is
+**2,288,990 B raw -> 14,668 B** (token 279,610 B) versus **16,776 B** for xz
+-9e, **17,491 B** for generic PPMd7 and **25,864 B** for the field-aware PAQ
+coder, a **2,108 B (12.57%)** margin over xz. On `r.0.0.mca` alone it is
+974,541 B -> 9,258 B versus xz 10,508 B and generic PPMd7 10,043 B.
+
+End-to-end archives (CPU, `--vpaq-search 0 --threads 10`, v22 against a v21
+build of the same commit):
+
+| input | v21 archive | v22 archive | margin |
+|---|---:|---:|---:|
+| `r.0.0.mca` | 1,137,740 B | **1,134,011 B** | **3,729 B (0.33%)** |
+| `r.0.0` + `r.-1.0` + `r.-1.-1` | 2,082,200 B | **2,073,445 B** | **8,755 B (0.42%)** |
+
+The whole skeleton shrinks because the biome bytes leave the xz stream
+(117.9 KB to 104.9 KB on `r.0.0`) and the dedicated stream adds 9.3 KB, so the
+archive win is larger than the standalone biome margin. Both archives were
+unpacked and compared against the source with **0 mismatches**; repeated packs
+are byte-identical. A delta-from-previous-array token was also measured and
+lost to the run/prediction stream (r.0.0 10,312 B vs 9,258 B), so it is not
+used.
+
+```sh
+cargo run --release --bin biomebench -- --field \
+  "worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca" ...
+```
+
+Full numbers are in [`results/BIOME_TRANSFORM.md`](results/BIOME_TRANSFORM.md).
+
 #### One CPU thread vs one CUDA thread (voxel-PAQ)
 
 `thrbench` encodes the same chunks with one pinned CPU thread and one CUDA thread
@@ -764,7 +827,7 @@ rows from the actual CUDA search. The 32-candidate measurement on
 ## Archive format
 
 ```
-VOXC, version 21
+VOXC, version 22
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz
 vpaq params         count, then per model: table_bits, table_shift,
@@ -774,9 +837,14 @@ chunks              local index, original compression, flags u8
                     (bit 0 raw, bits 1..6 removed heightmap types,
                     bit 7 light residual present),
                     NBT length, skeleton length, palette entry count u16
-skeleton            non-palette skeleton: raw length, coded length, bytes
+skeleton            non-palette, non-biome skeleton: raw length, coded
+                    length, bytes
 palette             coder u8 (0 = PPMd7, 1 = xz, 2 = PPMd7 over the
                     block-aware token stream), order u32, memory u32,
+                    raw length, token length (0 for coders 0/1),
+                    coded length, bytes
+biomes              coder u8 (0 = PPMd7, 1 = xz, 2 = PPMd7 over the
+                    biome-aware token stream), order u32, memory u32,
                     raw length, token length (0 for coders 0/1),
                     coded length, bytes
 heightmaps          zlib-compressed table: key count, then per key
@@ -794,7 +862,9 @@ The chunk table's palette entry count splits the concatenated palette stream
 into per-chunk slices. Each slice is a sequence of complete named `block_states`
 tags, while the skeleton keeps only an empty placeholder at the original field
 position. Decode parses those tags back into the sections before any voxel
-decode. PPMd7 stores no end marker (as in 7-Zip); the raw length bounds decode.
+decode. The biome stream is split the same way, but its per-chunk counts are
+read from the empty `biomes` placeholders in each skeleton instead of adding a
+table. PPMd7 stores no end marker (as in 7-Zip); the raw length bounds decode.
 
 The heightmap residual is one adaptive stream in archive order. It codes a
 consecutive-zero run for canonical exact chunks, and for every other masked
@@ -827,6 +897,8 @@ set. The reported `mismatches` must be 0.
 |---|---|
 | `src/main.rs` | CLI |
 | `src/codec.rs` | voxel-PAQ archive format, pack/unpack/verify |
+| `src/palette.rs` | block-aware palette token transform |
+| `src/biomes.rs` | biome-aware palette/data/pattern token transform |
 | `src/fieldpaq.rs` | field-aware palette/biome/NBT token coders |
 | `src/lres.rs` | dedicated block/sky light-residual PAQ model |
 | `src/hres.rs` | dedicated heightmap-residual PAQ model |

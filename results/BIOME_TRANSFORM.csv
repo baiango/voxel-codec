@@ -1,0 +1,5 @@
+stream,raw_bytes,xz_bytes,generic_ppmd_bytes,biome_ppmd_bytes,token_bytes,field_paq_bytes,xz_margin_bytes,xz_margin_pct,roundtrip
+r.0.0,974541,10508,10043,9258,120191,14736,1250,11.90,ok
+r.-1.0,491759,1328,1363,1029,46417,1662,299,22.52,ok
+r.-1.-1,822690,5928,6134,5085,87732,8712,843,14.22,ok
+all,2288990,16776,17491,14668,279610,25202,2108,12.57,ok

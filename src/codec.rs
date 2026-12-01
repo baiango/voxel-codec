@@ -50,7 +50,7 @@ use crate::region::{self, Header, OutChunk};
 use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS, FLAG_BLOCK_CLASS};
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 21;
+const VERSION: u8 = 22;
 const VPAQ: &str = "__data_vpaq";
 
 /// 7-Zip's PPMd ultra preset uses order 32. Its `CEncProps::Normalize`
@@ -157,6 +157,29 @@ impl PaletteCoder {
     }
 }
 
+/// Coder used for the dedicated `biomes` stream. PPMd7 over the biome-aware
+/// token stream is the primary choice; generic PPMd7 and xz remain fallbacks
+/// when they produce a smaller stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BiomeCoder {
+    /// Generic PPMd7 over the raw concatenated `biomes` tags.
+    Ppmd7,
+    /// xz over the raw stream.
+    Xz,
+    /// PPMd7 over the biome-aware token stream (see `biomes.rs`).
+    Ppmd7Biome,
+}
+
+impl BiomeCoder {
+    pub fn name(self) -> &'static str {
+        match self {
+            BiomeCoder::Ppmd7 => "ppmd7",
+            BiomeCoder::Xz => "xz",
+            BiomeCoder::Ppmd7Biome => "ppmd7+biome",
+        }
+    }
+}
+
 /// How the (config, chunk) search jobs are distributed over the usable GPUs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SearchSched {
@@ -237,6 +260,17 @@ pub struct Stats {
     /// PPMd7 order and reduced memory actually used (zero for xz fallback).
     pub palette_ppmd_order: u32,
     pub palette_ppmd_mem: u32,
+    /// Raw dedicated `biomes` stream: concatenated named `biomes` tags.
+    pub biome_raw_bytes: usize,
+    /// Coded dedicated `biomes` stream.
+    pub biome_stream_bytes: usize,
+    /// Size of the biome-aware token stream fed to PPMd7 (zero when unused).
+    pub biome_token_bytes: usize,
+    /// Coder chosen for the biome stream.
+    pub biome_coder: Option<BiomeCoder>,
+    /// PPMd7 order and reduced memory actually used for the biome stream.
+    pub biome_ppmd_order: u32,
+    pub biome_ppmd_mem: u32,
     /// Raw skeleton bytes per field category, in `SKEL_CATEGORY_NAMES` order.
     pub skeleton_cat_raw: [usize; SKEL_CATEGORIES],
     /// Independently coded bytes per category (same coder as the skeleton),
@@ -1147,12 +1181,17 @@ fn empty_cat_ranges() -> CatRanges {
 /// Serialize a parsed chunk exactly like `nbt::write`, while recording which
 /// byte ranges belong to each skeleton category. Every `block_states` compound
 /// is replaced by an empty compound placeholder and its exact payload bytes are
-/// returned separately for the dedicated palette stream. Summing the recorded
-/// ranges still reproduces the whole (placeholder) skeleton byte for byte.
-fn write_skeleton_categorized(doc: &nbt::Document) -> (Vec<u8>, CatRanges, Vec<Vec<u8>>) {
+/// returned separately for the dedicated palette stream. Every section `biomes`
+/// tag is moved the same way to the dedicated biome stream. Summing the
+/// recorded ranges still reproduces the whole (placeholder) skeleton byte for
+/// byte.
+fn write_skeleton_categorized(
+    doc: &nbt::Document,
+) -> (Vec<u8>, CatRanges, Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let mut out = Vec::new();
     let mut ranges = empty_cat_ranges();
     let mut palettes = Vec::new();
+    let mut biomes = Vec::new();
 
     out.push(doc.root.type_id());
     nbt::write_string(&mut out, &doc.root_name);
@@ -1161,7 +1200,7 @@ fn write_skeleton_categorized(doc: &nbt::Document) -> (Vec<u8>, CatRanges, Vec<V
         // `parse` only produces compound roots; keep a safe fallback.
         nbt::write_payload(&mut out, &doc.root);
         ranges[CAT_OTHER].push((0, out.len() as u32));
-        return (out, ranges, palettes);
+        return (out, ranges, palettes, biomes);
     };
 
     for (key, value) in items {
@@ -1196,6 +1235,14 @@ fn write_skeleton_categorized(doc: &nbt::Document) -> (Vec<u8>, CatRanges, Vec<V
                                 let mut named = Vec::new();
                                 nbt::write_named(&mut named, field, value);
                                 palettes.push(named);
+                                nbt::write_named(&mut out, field, &Tag::Compound(Vec::new()));
+                            } else if field == "biomes" {
+                                // Same split as the palette: the exact named
+                                // tag moves to its own stream and the field
+                                // position keeps an empty compound placeholder.
+                                let mut named = Vec::new();
+                                nbt::write_named(&mut named, field, value);
+                                biomes.push(named);
                                 nbt::write_named(&mut out, field, &Tag::Compound(Vec::new()));
                             } else {
                                 nbt::write_named(&mut out, field, value);
@@ -1234,12 +1281,12 @@ fn write_skeleton_categorized(doc: &nbt::Document) -> (Vec<u8>, CatRanges, Vec<V
         out.push(nbt::TAG_END);
         ranges[CAT_OTHER].push((start as u32, 1));
     }
-    (out, ranges, palettes)
+    (out, ranges, palettes, biomes)
 }
 
 /// 7-Zip `CEncProps::Normalize` for PPMd, with the ultra level's 256 MiB
 /// default. `raw_len` is the size of the single stream being compressed.
-fn palette_ppmd_mem(raw_len: usize) -> u32 {
+pub fn palette_ppmd_mem(raw_len: usize) -> u32 {
     let reduce = raw_len as u64;
     let mut mem = PALETTE_PPMD_DEFAULT_MEM;
     if mem / 16 > reduce {
@@ -1319,13 +1366,131 @@ pub fn palette_stream(input: &Path) -> io::Result<Vec<u8>> {
                     }
                 }
             }
-            let (_, _, palettes) = write_skeleton_categorized(&doc);
+            let (_, _, palettes, _) = write_skeleton_categorized(&doc);
             for palette in palettes {
                 out.extend_from_slice(&palette);
             }
         }
     }
     Ok(out)
+}
+
+/// Rebuild the exact `biomes` named-tag stream that the skeleton reports as
+/// the `biomes` category: every section's `biomes` tag, in chunk and field
+/// order, with the stored data arrays untouched. Used by `biomebench` and the
+/// biome tests.
+pub fn biome_stream(input: &Path) -> io::Result<Vec<u8>> {
+    let paths = if input.is_file() {
+        vec![input.to_path_buf()]
+    } else {
+        region_paths(&region_dir(input)?)?
+    };
+    let mut out = Vec::new();
+    for path in &paths {
+        let raw = region::read_region(path)?;
+        for chunk in raw.chunks {
+            let Ok(doc) = nbt::parse(&chunk.nbt) else {
+                continue;
+            };
+            if nbt::write(&doc) != chunk.nbt {
+                continue;
+            }
+            if let Some(sections) = doc.root.get("sections").and_then(Tag::as_list) {
+                for section in sections {
+                    if let Tag::Compound(items) = section {
+                        for (key, value) in items {
+                            if key == "biomes" {
+                                nbt::write_named(&mut out, key, value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Result of the biome transform benchmark on one input.
+#[derive(Default, Clone, Debug)]
+pub struct BiomeBench {
+    pub raw_bytes: usize,
+    pub order: u32,
+    pub mem: u32,
+    /// Generic PPMd7 over the raw `biomes` stream.
+    pub generic_bytes: usize,
+    pub generic_encode_ms: f64,
+    pub generic_decode_ms: f64,
+    pub generic_ok: bool,
+    /// Biome-aware transform size before and after PPMd7.
+    pub biome_raw_bytes: usize,
+    pub biome_bytes: usize,
+    pub biome_encode_ms: f64,
+    pub biome_decode_ms: f64,
+    pub biome_ok: bool,
+    /// xz over the raw stream, the current fallback.
+    pub xz_bytes: usize,
+    /// Field-aware PAQ (`fieldpaq::Kind::Biomes`) when measured.
+    pub field_bytes: usize,
+    pub field_ms: f64,
+    pub field_ok: bool,
+    pub field_measured: bool,
+}
+
+/// Time generic PPMd7, the biome-aware transform plus PPMd7, xz and (when
+/// `field` is set) the field-aware PAQ coder on one input. Every stream is
+/// decoded again to confirm a byte-exact round trip.
+pub fn bench_biomes(input: &Path, field: bool) -> io::Result<BiomeBench> {
+    let raw = biome_stream(input)?;
+    let order = PALETTE_PPMD_ORDER;
+    let mem = palette_ppmd_mem(raw.len());
+    let mut bench = BiomeBench {
+        raw_bytes: raw.len(),
+        order,
+        mem,
+        field_measured: field,
+        ..BiomeBench::default()
+    };
+    if raw.is_empty() {
+        return Ok(bench);
+    }
+
+    let t = Instant::now();
+    let generic = encode_palette_ppmd(&raw, order, mem)?;
+    bench.generic_encode_ms = t.elapsed().as_secs_f64() * 1000.0;
+    bench.generic_bytes = generic.len();
+    let t = Instant::now();
+    let back = decode_palette_ppmd(&generic, order, mem, raw.len())?;
+    bench.generic_decode_ms = t.elapsed().as_secs_f64() * 1000.0;
+    bench.generic_ok = back == raw;
+
+    if let Some(token) = crate::biomes::encode(&raw) {
+        bench.biome_raw_bytes = token.len();
+        let t = Instant::now();
+        let coded = encode_palette_ppmd(&token, order, mem)?;
+        bench.biome_encode_ms = t.elapsed().as_secs_f64() * 1000.0;
+        bench.biome_bytes = coded.len();
+        let t = Instant::now();
+        let token_back = decode_palette_ppmd(&coded, order, mem, token.len())?;
+        bench.biome_decode_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let raw_back = crate::biomes::decode(&token_back)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        bench.biome_ok = raw_back == raw;
+    }
+
+    bench.xz_bytes = encode_palette_xz(&raw)?.len();
+
+    if field {
+        let t = Instant::now();
+        let coded = crate::fieldpaq::encode(crate::fieldpaq::Kind::Biomes, &raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        bench.field_ms = t.elapsed().as_secs_f64() * 1000.0;
+        bench.field_bytes = coded.len();
+        let decoded = crate::fieldpaq::decode(&coded, raw.len())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        bench.field_ok = decoded == raw;
+    }
+    Ok(bench)
 }
 
 /// Result of the palette transform benchmark on one input.
@@ -2800,6 +2965,8 @@ struct ChunkOut {
     cat_ranges: CatRanges,
     /// Exact `block_states` compound payloads, in section order.
     palettes: Vec<Vec<u8>>,
+    /// Exact `biomes` named tags, in section order.
+    biomes: Vec<Vec<u8>>,
     heightmap: HeightmapOut,
     light: LightOut,
     /// Range-coded stream for the CPU chunk scope. A region-scope stream is
@@ -2822,6 +2989,7 @@ fn rewrite_chunk<F>(
     ChunkRec,
     Vec<u8>,
     CatRanges,
+    Vec<Vec<u8>>,
     Vec<Vec<u8>>,
     HeightmapOut,
     LightOut,
@@ -2903,12 +3071,12 @@ where
                 }
             }
         }
-        let (skel, cat_ranges, palettes) = write_skeleton_categorized(&doc);
+        let (skel, cat_ranges, palettes, biomes) = write_skeleton_categorized(&doc);
         rec.raw = false;
         rec.skel_len = skel.len() as u32;
         debug_assert!(palettes.len() <= u16::MAX as usize);
         rec.palette_entries = palettes.len() as u16;
-        (rec, skel, cat_ranges, palettes, heightmap, light)
+        (rec, skel, cat_ranges, palettes, biomes, heightmap, light)
     } else {
         rec.skel_len = chunk.nbt.len() as u32;
         let mut cat_ranges = empty_cat_ranges();
@@ -2917,6 +3085,7 @@ where
             rec,
             chunk.nbt.clone(),
             cat_ranges,
+            Vec::new(),
             Vec::new(),
             HeightmapOut::default(),
             LightOut::default(),
@@ -2932,7 +3101,7 @@ fn encode_chunk_cpu(
 ) -> ChunkOut {
     let mut vpaq_model = crate::vpaq::VoxelModel::with_params(params);
     let mut enc = RangeEncoder::new();
-    let (rec, skel, cat_ranges, palettes, heightmap, light) =
+    let (rec, skel, cat_ranges, palettes, biomes, heightmap, light) =
         rewrite_chunk(chunk, model, |sections| {
             let mut below = BelowTracker::default();
             for section in sections {
@@ -2947,6 +3116,7 @@ fn encode_chunk_cpu(
         skel,
         cat_ranges,
         palettes,
+        biomes,
         heightmap,
         light,
         stream: Some(enc.finish()),
@@ -2970,7 +3140,7 @@ fn encode_region_cpu(
     let out = chunks
         .iter()
         .map(|chunk| {
-            let (rec, skel, cat_ranges, palettes, heightmap, light) =
+            let (rec, skel, cat_ranges, palettes, biomes, heightmap, light) =
                 rewrite_chunk(chunk, model, |sections| {
                     let mut below = BelowTracker::default();
                     for section in sections {
@@ -2985,6 +3155,7 @@ fn encode_region_cpu(
                 skel,
                 cat_ranges,
                 palettes,
+                biomes,
                 heightmap,
                 light,
                 stream: None,
@@ -3093,7 +3264,7 @@ fn collect_chunk_gpu(chunk: &region::RawChunk, model: &HeightmapModel) -> ChunkO
     let mut palettes = Vec::new();
     let mut classes = Vec::new();
     let mut below_flags = Vec::new();
-    let (rec, skel, cat_ranges, palette_entries, heightmap, light) =
+    let (rec, skel, cat_ranges, palette_entries, biome_entries, heightmap, light) =
         rewrite_chunk(chunk, model, |sections| {
             let mut prev_y = None;
             let mut prev_coded = false;
@@ -3117,6 +3288,7 @@ fn collect_chunk_gpu(chunk: &region::RawChunk, model: &HeightmapModel) -> ChunkO
         skel,
         cat_ranges,
         palettes: palette_entries,
+        biomes: biome_entries,
         heightmap,
         light,
         stream: None,
@@ -3458,6 +3630,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let mut skeleton_blob: Vec<u8> = Vec::new();
     let mut skel_cat_ranges: CatRanges = empty_cat_ranges();
     let mut palette_blob: Vec<u8> = Vec::new();
+    let mut biome_blob: Vec<u8> = Vec::new();
     let mut vpaq_streams: Vec<Vec<u8>> = Vec::new();
     let mut vpaq_indices: Vec<u8> = Vec::new();
     let mut vpaq_palettes: Vec<u16> = Vec::new();
@@ -3528,6 +3701,9 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
             stats.skeleton_bytes += out.rec.skel_len as usize;
             for entry in &out.palettes {
                 palette_blob.extend_from_slice(entry);
+            }
+            for entry in &out.biomes {
+                biome_blob.extend_from_slice(entry);
             }
             chunks.push(out.rec);
             vpaq_indices.extend_from_slice(&out.vpaq_indices);
@@ -3846,6 +4022,42 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     stats.skeleton_cat_raw[CAT_PALETTE] = palette_blob.len();
     stats.skeleton_cat_coded[CAT_PALETTE] = palette_z.len();
 
+    // The `biomes` stream follows the same policy: biome-aware PPMd7 first,
+    // generic PPMd7 and xz as fallbacks, smallest coded stream wins.
+    stats.biome_raw_bytes = biome_blob.len();
+    let (biome_coder, biome_z, biome_order, biome_mem, biome_token_len) =
+        if biome_blob.is_empty() {
+            (BiomeCoder::Xz, Vec::new(), 0, 0, 0)
+        } else {
+            let mem = palette_ppmd_mem(biome_blob.len());
+            let ppmd = encode_palette_ppmd(&biome_blob, PALETTE_PPMD_ORDER, mem);
+            let biome = crate::biomes::encode(&biome_blob).and_then(|token| {
+                let coded = encode_palette_ppmd(&token, PALETTE_PPMD_ORDER, mem).ok()?;
+                Some((coded, token.len()))
+            });
+            let xz = encode_palette_xz(&biome_blob)?;
+
+            let mut best = (BiomeCoder::Xz, xz, 0u32, 0u32, 0usize);
+            if let Ok(ppmd) = ppmd {
+                if ppmd.len() < best.1.len() {
+                    best = (BiomeCoder::Ppmd7, ppmd, PALETTE_PPMD_ORDER, mem, 0);
+                }
+            }
+            if let Some((coded, token_len)) = biome {
+                if coded.len() < best.1.len() {
+                    best = (BiomeCoder::Ppmd7Biome, coded, PALETTE_PPMD_ORDER, mem, token_len);
+                }
+            }
+            best
+        };
+    stats.biome_stream_bytes = biome_z.len();
+    stats.biome_token_bytes = biome_token_len;
+    stats.biome_coder = Some(biome_coder);
+    stats.biome_ppmd_order = biome_order;
+    stats.biome_ppmd_mem = biome_mem;
+    stats.skeleton_cat_raw[CAT_BIOMES] = biome_blob.len();
+    stats.skeleton_cat_coded[CAT_BIOMES] = biome_z.len();
+
     let heightmap_entries = model.sorted_entries();
     let heightmap_table = {
         let mut raw = Vec::new();
@@ -3989,6 +4201,18 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     put_u64(&mut w, palette_token_len as u64)?;
     put_u64(&mut w, palette_z.len() as u64)?;
     w.write_all(&palette_z)?;
+
+    w.write_all(&[match biome_coder {
+        BiomeCoder::Ppmd7 => 0,
+        BiomeCoder::Xz => 1,
+        BiomeCoder::Ppmd7Biome => 2,
+    }])?;
+    put_u32(&mut w, biome_order)?;
+    put_u32(&mut w, biome_mem)?;
+    put_u64(&mut w, biome_blob.len() as u64)?;
+    put_u64(&mut w, biome_token_len as u64)?;
+    put_u64(&mut w, biome_z.len() as u64)?;
+    w.write_all(&biome_z)?;
 
     put_u32(&mut w, heightmap_table.len() as u32)?;
     w.write_all(&heightmap_table)?;
@@ -4290,10 +4514,39 @@ fn restore_palettes(doc: &mut nbt::Document, stream: &[u8]) -> Result<(), String
     Ok(())
 }
 
+/// Put every moved `biomes` tag back at its exact section position. The
+/// skeleton only holds empty compound placeholders there, so the restore is a
+/// positional walk in stream order.
+fn restore_biomes(doc: &mut nbt::Document, stream: &[u8]) -> Result<(), String> {
+    let mut pos = 0usize;
+    if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
+        for section in sections {
+            let Tag::Compound(fields) = section else {
+                continue;
+            };
+            for (key, value) in fields.iter_mut() {
+                if key == "biomes" && matches!(value, Tag::Compound(v) if v.is_empty()) {
+                    let (name, tag) =
+                        nbt::parse_named(stream, &mut pos).map_err(|e| e.to_string())?;
+                    if name != "biomes" {
+                        return Err("biome stream has an unexpected field".into());
+                    }
+                    *value = tag;
+                }
+            }
+        }
+    }
+    if pos != stream.len() {
+        return Err("unused biome stream bytes".into());
+    }
+    Ok(())
+}
+
 fn prepare_chunk(
     rec: &ArchiveChunk,
     skel: &[u8],
     palette_record: Option<&[u8]>,
+    biome_record: Option<&[u8]>,
     source: Option<&mut VoxelSource<'_>>,
     model: &HeightmapModel,
 ) -> Result<PreparedChunk, String> {
@@ -4302,6 +4555,7 @@ fn prepare_chunk(
     }
     let mut doc = nbt::parse(skel).map_err(|e| e.to_string())?;
     restore_palettes(&mut doc, palette_record.ok_or("missing palette record")?)?;
+    restore_biomes(&mut doc, biome_record.ok_or("missing biome record")?)?;
     {
         let source = source.ok_or("missing voxel stream")?;
         if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
@@ -4505,6 +4759,38 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         return Err(bad());
     }
 
+    let biome_coder = match r.u8()? {
+        0 => BiomeCoder::Ppmd7,
+        1 => BiomeCoder::Xz,
+        2 => BiomeCoder::Ppmd7Biome,
+        _ => return Err(bad()),
+    };
+    let biome_order = r.u32()?;
+    let biome_mem = r.u32()?;
+    let biome_raw_len = r.u64()? as usize;
+    let biome_token_len = r.u64()? as usize;
+    let biome_z_len = r.u64()? as usize;
+    let biome_z = r.take(biome_z_len)?;
+    let biome_raw = if biome_raw_len == 0 {
+        Vec::new()
+    } else {
+        match biome_coder {
+            BiomeCoder::Ppmd7 => {
+                decode_palette_ppmd(biome_z, biome_order, biome_mem, biome_raw_len)?
+            }
+            BiomeCoder::Xz => decode_palette_xz(biome_z, biome_raw_len)?,
+            BiomeCoder::Ppmd7Biome => {
+                let token =
+                    decode_palette_ppmd(biome_z, biome_order, biome_mem, biome_token_len)?;
+                crate::biomes::decode(&token)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            }
+        }
+    };
+    if biome_raw.len() != biome_raw_len {
+        return Err(bad());
+    }
+
     let heightmap_table_len = r.u32()? as usize;
     let heightmap_table_z = r.take(heightmap_table_len)?;
     let mut heightmap_table_raw = Vec::new();
@@ -4687,6 +4973,12 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         palette_coder: Some(palette_coder),
         palette_ppmd_order: palette_order,
         palette_ppmd_mem: palette_mem,
+        biome_raw_bytes: biome_raw_len,
+        biome_stream_bytes: biome_z_len,
+        biome_token_bytes: biome_token_len,
+        biome_coder: Some(biome_coder),
+        biome_ppmd_order: biome_order,
+        biome_ppmd_mem: biome_mem,
         vpaq_params: vpaq_params.first().copied(),
         search_seed: env_seed("VOXC_VPAQ_SEED", DEFAULT_VPAQ_SEED),
         ..Stats::default()
@@ -4821,6 +5113,41 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     }
     stats.skeleton_bytes = skel_offsets[n_chunks];
 
+    // The biome stream has no per-chunk count table: every non-raw skeleton
+    // carries one placeholder per moved `biomes` field, so a cheap scan finds
+    // each chunk's slice without adding bytes to the archive.
+    let mut biome_records: Vec<Option<(usize, usize)>> = Vec::with_capacity(n_chunks);
+    let mut biome_pos = 0usize;
+    for (i, c) in chunks.iter().enumerate() {
+        if c.raw {
+            biome_records.push(None);
+            continue;
+        }
+        let skel = &skeleton[skel_offsets[i]..skel_offsets[i + 1]];
+        let doc = nbt::parse(skel)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let mut count = 0usize;
+        if let Some(sections) = doc.root.get("sections").and_then(Tag::as_list) {
+            for section in sections {
+                if let Tag::Compound(fields) = section {
+                    count += fields.iter().filter(|(k, _)| k == "biomes").count();
+                }
+            }
+        }
+        let start = biome_pos;
+        for _ in 0..count {
+            let (name, _) = nbt::parse_named(&biome_raw, &mut biome_pos)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            if name != "biomes" {
+                return Err(bad());
+            }
+        }
+        biome_records.push(Some((start, biome_pos)));
+    }
+    if biome_pos != biome_raw.len() {
+        return Err(bad());
+    }
+
     fs::create_dir_all(out_dir)?;
     let threads = opts.threads;
 
@@ -4833,6 +5160,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     };
     let palette_record_for =
         |gci: usize| -> Option<&[u8]> { palette_records[gci].map(|(a, b)| &palette_raw[a..b]) };
+    let biome_record_for =
+        |gci: usize| -> Option<&[u8]> { biome_records[gci].map(|(a, b)| &biome_raw[a..b]) };
 
     // Decode voxel streams and recompute light once. The dedicated residual
     // stream needs the recomputed light as context, so this pass must finish
@@ -4858,7 +5187,14 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                     let c = &chunks[gci];
                     let skel = &skeleton[skel_offsets[gci]..skel_offsets[gci + 1]];
                     out.push(
-                        prepare_chunk(c, skel, palette_record_for(gci), Some(&mut source), &model)
+                        prepare_chunk(
+                            c,
+                            skel,
+                            palette_record_for(gci),
+                            biome_record_for(gci),
+                            Some(&mut source),
+                            &model,
+                        )
                             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
                     );
                 }
@@ -4888,8 +5224,15 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                     decoder: RangeDecoder::new(stream_slices[gci]),
                 }
             };
-            prepare_chunk(c, skel, palette_record_for(gci), Some(&mut source), &model)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+            prepare_chunk(
+                c,
+                skel,
+                palette_record_for(gci),
+                biome_record_for(gci),
+                Some(&mut source),
+                &model,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
         })?;
         for (slot, prepared) in prepared_slots.iter_mut().zip(parts) {
             *slot = Some(prepared);
@@ -5180,6 +5523,12 @@ pub struct VerifyReport {
     pub palette_coder: Option<PaletteCoder>,
     pub palette_ppmd_order: u32,
     pub palette_ppmd_mem: u32,
+    pub biome_raw_bytes: usize,
+    pub biome_stream_bytes: usize,
+    pub biome_token_bytes: usize,
+    pub biome_coder: Option<BiomeCoder>,
+    pub biome_ppmd_order: u32,
+    pub biome_ppmd_mem: u32,
     pub skeleton_cat_raw: [usize; SKEL_CATEGORIES],
     pub skeleton_cat_coded: [usize; SKEL_CATEGORIES],
     pub heightmap_omitted_chunks: usize,
@@ -5236,6 +5585,12 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
         palette_coder: s.palette_coder,
         palette_ppmd_order: s.palette_ppmd_order,
         palette_ppmd_mem: s.palette_ppmd_mem,
+        biome_raw_bytes: s.biome_raw_bytes,
+        biome_stream_bytes: s.biome_stream_bytes,
+        biome_token_bytes: s.biome_token_bytes,
+        biome_coder: s.biome_coder,
+        biome_ppmd_order: s.biome_ppmd_order,
+        biome_ppmd_mem: s.biome_ppmd_mem,
         skeleton_cat_raw: s.skeleton_cat_raw,
         skeleton_cat_coded: s.skeleton_cat_coded,
         heightmap_omitted_chunks: s.heightmap_omitted_chunks,
