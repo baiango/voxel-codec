@@ -275,13 +275,16 @@ pub fn write(doc: &Document) -> Vec<u8> {
     out
 }
 
-fn write_named(out: &mut Vec<u8>, name: &str, tag: &Tag) {
+/// Append one named tag (type id, name, payload). Used by the codec to build
+/// the skeleton field by field so it can attribute bytes to categories.
+pub fn write_named(out: &mut Vec<u8>, name: &str, tag: &Tag) {
     out.push(tag.type_id());
     write_string(out, name);
     write_payload(out, tag);
 }
 
-fn write_payload(out: &mut Vec<u8>, tag: &Tag) {
+/// Append a tag payload without its type id or name.
+pub fn write_payload(out: &mut Vec<u8>, tag: &Tag) {
     match tag {
         Tag::Byte(v) => out.push(*v as u8),
         Tag::Short(v) => out.extend_from_slice(&v.to_be_bytes()),
@@ -327,7 +330,7 @@ fn write_payload(out: &mut Vec<u8>, tag: &Tag) {
     }
 }
 
-fn write_string(out: &mut Vec<u8>, s: &str) {
+pub fn write_string(out: &mut Vec<u8>, s: &str) {
     let b = s.as_bytes();
     out.extend_from_slice(&(b.len() as i16).to_be_bytes());
     out.extend_from_slice(b);

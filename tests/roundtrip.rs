@@ -346,6 +346,88 @@ fn new_cpu_models_round_trip_through_the_archive() {
     }
 }
 
+fn heightmap_long_array(values: &[i32; 256]) -> Tag {
+    let mut words = vec![0u64; 37];
+    for (i, &v) in values.iter().enumerate() {
+        words[i / 7] |= (v as u64) << ((i % 7) * 9);
+    }
+    Tag::LongArray(words.into_iter().map(|w| w as i64).collect())
+}
+
+/// One stone/air section at Y=4 above an all-air section at Y=-4. The stone
+/// top is y=71, so with min_y=-64 MOTION_BLOCKING is 136 in every column.
+fn heightmap_chunk(all_columns_exact: bool) -> Vec<u8> {
+    let mut idx = [0u8; 4096];
+    for ly in 0..8usize {
+        for z in 0..16usize {
+            for x in 0..16usize {
+                idx[x + 16 * (z + 16 * ly)] = 1;
+            }
+        }
+    }
+    let mut values = [136i32; 256];
+    if !all_columns_exact {
+        values[37] = 137;
+    }
+    let root = Tag::Compound(vec![
+        ("DataVersion".to_string(), Tag::Int(5023)),
+        (
+            "Heightmaps".to_string(),
+            Tag::Compound(vec![
+                ("MOTION_BLOCKING".to_string(), heightmap_long_array(&values)),
+                ("WORLD_SURFACE".to_string(), heightmap_long_array(&values)),
+            ]),
+        ),
+        (
+            "sections".to_string(),
+            Tag::List {
+                elem_type: TAG_COMPOUND,
+                items: vec![
+                    section(-4, &["minecraft:air"], None),
+                    section(-3, &["minecraft:stone"], None),
+                    section(4, &["minecraft:air", "minecraft:stone"], Some(&idx)),
+                ],
+            },
+        ),
+    ]);
+    nbt::write(&Document {
+        root_name: String::new(),
+        root,
+    })
+}
+
+#[test]
+fn heightmap_is_recomputed_only_when_exact() {
+    let dir = tmp("heightmap-in");
+    let exact = heightmap_chunk(true);
+    let kept = heightmap_chunk(false);
+    write_region(&dir.join("r.0.0.mca"), 1, &exact);
+    write_region(&dir.join("r.1.0.mca"), 2, &kept);
+
+    let archive = dir.join("heightmap.voxc");
+    let out = tmp("heightmap-out");
+    let opts = Options {
+        paq_scope: PaqScope::Chunk,
+        skeleton: SkeletonCoder::Xz,
+        gpu: false,
+        vpaq_params: voxel_codec::vpaq::VpaqParams::default(),
+        vpaq_search: 0,
+        vpaq_search_chunks: 0,
+        vpaq_search_sched: SearchSched::Queue,
+        threads: 0,
+    };
+    let stats = codec::pack(&dir, &archive, opts).unwrap();
+    assert_eq!(stats.heightmap_omitted_chunks, 1);
+    assert_eq!(stats.heightmap_kept_chunks, 1);
+    assert!(stats.heightmap_saved_bytes > 0);
+
+    codec::unpack(&archive, &out, opts).unwrap();
+    let a = region::read_region(&out.join("r.0.0.mca")).unwrap();
+    let b = region::read_region(&out.join("r.1.0.mca")).unwrap();
+    assert_eq!(a.chunks[0].nbt, exact);
+    assert_eq!(b.chunks[0].nbt, kept);
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn gpu_path_rejects_cpu_only_flags_before_loading_a_library() {

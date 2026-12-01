@@ -9,8 +9,11 @@ with contexts taken from the actual 3-D neighbours (left, below, back), so
 stone next to stone is predicted as stone instead of being rediscovered from a
 byte history. The default scope is one model per Minecraft chunk; the remaining
 NBT skeleton is xz -9e. With the GPU per-chunk config search on `New World`
-that is **13.61 MB** against 32.49 MB of Minecraft zlib payloads and 52.59 MB
-of `.mca` files; the fixed default model is **13.55 MB**.
+that is **13.61 MB** before heightmap omission (that configuration was not
+re-measured here); the fixed default model is **12.40 MB** on the CPU, down from
+13.55 MB, against 32.49 MB of Minecraft zlib payloads and 52.59 MB of `.mca`
+files. Heightmaps are now recomputed from decoded blocks and omitted when the
+result is byte-exact.
 
 The archive path is voxel-PAQ only. Huffman/PAQ box code and the GPU byte/box
 PAQ search remain in the tree as explicit experiments (`dump`, `dump-nbt`,
@@ -126,6 +129,7 @@ encode, and xz.
 | **default (v12): voxel-aware PAQ, queued GPU config search + xz** | **13.61 MB** | **RTX 4070 Ti SUPER** | **288.1 s** | **32.0 s** | **3.86x** | **2.39x** |
 | voxel-aware PAQ, fixed default model (v12, `flags=60`) | 13.55 MB | RTX 4070 Ti SUPER | 120.9 s | 32.7 s | 3.88x | 2.40x |
 | voxel-aware PAQ, fixed default model (v12, `flags=60`) | 13.55 MB | Apple M4 (CPU, threads) | 92.9 s | 35.2 s | 3.88x | 2.40x |
+| **voxel-aware PAQ, fixed default model + heightmap omission** | **12.40 MB** | **Apple M4 (CPU, threads)** | **96.1 s** | **53.0 s** | **4.24x** | **2.62x** |
 
 ### Previous model (v11, `flags=0`)
 
@@ -167,6 +171,49 @@ The two archives have the same SHA-256
 pack scaling; unpack also compresses the rebuilt `.mca` on the worker pool.
 Region scope parallelises regions rather than chunks, so a single region-scope
 archive has no chunk-level parallelism by definition.
+
+### Skeleton composition and heightmap omission
+
+The packer records the NBT skeleton's bytes by top-level field category. `coded`
+is each category compressed on its own with the same coder as the skeleton
+(`xz -9e` by default), so the sum is a composition estimate rather than the
+single skeleton stream's size. Raw category bytes sum to the skeleton exactly.
+
+Full world (`New World`, 7,314 chunks, fixed default model, CPU, xz skeleton):
+
+| category | raw | coded |
+|---|---:|---:|
+| palette / `block_states` | 31.34 MB | 709.0 KB |
+| biomes | 9.48 MB | 111.7 KB |
+| heightmaps | 280.3 KB | 42.4 KB |
+| block light | 36.22 MB | 831.8 KB |
+| sky light | 30.71 MB | 668.4 KB |
+| block entities | 1.22 MB | 43.5 KB |
+| entities | 58.6 KB | 580 B |
+| other | 18.49 MB | 631.9 KB |
+| **skeleton total** | **127.82 MB** | **3.41 MB** |
+
+`r.0.0.mca` (794 chunks): 14.42 MB raw / 416.5 KB coded skeleton; heightmaps
+32.4 KB raw / 3.7 KB coded.
+
+Heightmaps are now recomputed from the decoded block states before the skeleton
+is written. Pack first learns, from the stored arrays, which block-state keys
+satisfy each of the six standard heightmap types. A chunk field is removed only
+when the recomputed `y - min_y + 1` values equal the stored 9-bit array exactly,
+and only when the remaining `Heightmaps` keys are in vanilla order, so restore
+needs no per-chunk offsets. The learned key -> mask table is zlib-compressed and
+stored in the archive (1.5 KB for the whole world). Conflicts between chunks
+leave the key out of the table, and those chunks keep their original bytes.
+
+Measured with `--vpaq-search 0` and otherwise default options, byte-exact:
+
+| input | before | after | savings | heightmap fields omitted |
+|---|---:|---:|---:|---:|
+| `New World` | 13,552,616 B | 12,398,565 B | 1,154,051 B (8.52%) | 4,565/4,565 chunks, 5.87 MB raw |
+| `r.0.0.mca` | 1,428,043 B | 1,297,346 B | 130,697 B (9.15%) | 551/551 chunks, 665.5 KB raw |
+
+Both runs report **0 mismatches**. The full-world run uses the same fixed
+`flags=60` PAQ model; no PAQ table or default model flag changed.
 
 ### Voxel-aware PAQ (default)
 
@@ -406,15 +453,18 @@ search benchmarks are deferred until every CPU-only model is ported to CUDA.
 ## Archive format
 
 ```
-VOXC, version 14
+VOXC, version 15
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz
 vpaq params         count, then per model: table_bits, table_shift,
                     weight_shift, flags u16, ctx_mask u16, weight_init u16
 regions             x, z, 1024 timestamps, first chunk, chunk count
-chunks              local index, original compression, raw flag,
+chunks              local index, original compression, flags u8
+                    (bit 0 raw, bits 1..6 omitted heightmap types),
                     NBT length, skeleton length
 skeleton            raw length, coded length, bytes
+heightmaps          zlib-compressed table: key count, then per key
+                    u16 length, bytes, u8 type mask
 streams             count, lengths, bytes
 ```
 

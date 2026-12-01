@@ -9,14 +9,20 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::codec::{Options, PaqScope, Stats, VerifyReport};
+use crate::codec::{Options, PaqScope, Stats, VerifyReport, SKEL_CATEGORIES};
 use crate::vpaq::VpaqParams;
 
 /// Column order is stable: append new columns at the end, never reorder.
 pub const HEADER: &str = "timestamp,command,input,archive,scope,threads,\
 gpu_devices,worker_sched,search_configs,search_units,seed,model_flags,\
 table_bits,ctx_mask,table_shift,weight_shift,weight_init,chunks,nbt_bytes,\
-archive_bytes,encode_ms,decode_ms,search_ms,config_chunk_tests,mismatches";
+archive_bytes,encode_ms,decode_ms,search_ms,config_chunk_tests,mismatches,\
+skel_palette_raw,skel_biomes_raw,skel_heightmaps_raw,skel_block_light_raw,\
+skel_sky_light_raw,skel_block_entities_raw,skel_entities_raw,skel_other_raw,\
+skel_palette_coded,skel_biomes_coded,skel_heightmaps_coded,skel_block_light_coded,\
+skel_sky_light_coded,skel_block_entities_coded,skel_entities_coded,skel_other_coded,\
+heightmap_omitted_chunks,heightmap_kept_chunks,heightmap_saved_bytes,\
+heightmap_map_bytes";
 
 /// Scalar measurements shared by the three instrumented commands.
 #[derive(Clone, Debug, Default)]
@@ -34,6 +40,12 @@ pub struct Metrics {
     pub search_seed: u64,
     pub gpu_devices: usize,
     pub vpaq_params: Option<VpaqParams>,
+    pub skeleton_cat_raw: [usize; SKEL_CATEGORIES],
+    pub skeleton_cat_coded: [usize; SKEL_CATEGORIES],
+    pub heightmap_omitted_chunks: usize,
+    pub heightmap_kept_chunks: usize,
+    pub heightmap_saved_bytes: usize,
+    pub heightmap_map_bytes: usize,
 }
 
 impl Metrics {
@@ -52,6 +64,12 @@ impl Metrics {
             search_seed: s.search_seed,
             gpu_devices: s.gpu_devices,
             vpaq_params: s.vpaq_params,
+            skeleton_cat_raw: s.skeleton_cat_raw,
+            skeleton_cat_coded: s.skeleton_cat_coded,
+            heightmap_omitted_chunks: s.heightmap_omitted_chunks,
+            heightmap_kept_chunks: s.heightmap_kept_chunks,
+            heightmap_saved_bytes: s.heightmap_saved_bytes,
+            heightmap_map_bytes: s.heightmap_map_bytes,
         }
     }
 
@@ -70,6 +88,12 @@ impl Metrics {
             search_seed: r.search_seed,
             gpu_devices: r.gpu_devices,
             vpaq_params: r.vpaq_params,
+            skeleton_cat_raw: r.skeleton_cat_raw,
+            skeleton_cat_coded: r.skeleton_cat_coded,
+            heightmap_omitted_chunks: r.heightmap_omitted_chunks,
+            heightmap_kept_chunks: r.heightmap_kept_chunks,
+            heightmap_saved_bytes: r.heightmap_saved_bytes,
+            heightmap_map_bytes: r.heightmap_map_bytes,
         }
     }
 }
@@ -193,8 +217,18 @@ pub fn format_row(rec: &Record<'_>) -> String {
     field_num(&mut s, format!("{:.3}", m.decode_ms));
     field_num(&mut s, format!("{:.3}", m.search_ms));
     field_num(&mut s, m.config_chunk_tests);
+    field_num(&mut s, m.mismatches);
+    for value in m.skeleton_cat_raw {
+        field_num(&mut s, value);
+    }
+    for value in m.skeleton_cat_coded {
+        field_num(&mut s, value);
+    }
+    field_num(&mut s, m.heightmap_omitted_chunks);
+    field_num(&mut s, m.heightmap_kept_chunks);
+    field_num(&mut s, m.heightmap_saved_bytes);
     // The last field intentionally has no trailing comma.
-    s.push_str(&m.mismatches.to_string());
+    s.push_str(&m.heightmap_map_bytes.to_string());
     s
 }
 
