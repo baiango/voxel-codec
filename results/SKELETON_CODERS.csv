@@ -1,0 +1,69 @@
+dataset,region,stream,variant,raw_bytes,xz_bytes,zlib_bytes,paq_bytes,rle_bytes,sparse_bytes,best_coder,best_bytes,xz_ms,zlib_ms,paq_ms,rle_ms,sparse_ms,roundtrip,note
+r.0.0,r.0.0,palette,stored,3237643,81936,137332,107200,3250488,5673541,xz,81936,1206.129,24.829,1835.662,2.906,4.533,ok,794 chunks
+r.0.0,r.0.0,biomes,stored,974541,10508,16951,17728,971990,1629288,xz,10508,152.011,3.780,521.285,0.835,1.460,ok,794 chunks
+r.0.0,r.0.0,heightmaps,stored,697904,109220,156667,138604,645686,1248234,xz,109220,174.348,35.726,559.914,0.625,1.083,ok,794 chunks
+r.0.0,r.0.0,block_light,stored,3644725,86204,128306,129158,395479,350541,xz,86204,1267.998,48.798,1894.978,2.880,8.655,ok,794 chunks
+r.0.0,r.0.0,sky_light,stored,3077996,92696,139201,107814,481230,2098685,xz,92696,837.411,61.262,1477.739,2.777,9.108,ok,794 chunks
+r.0.0,r.0.0,block_entities,stored,77388,4256,5210,4501,74209,124432,xz,4256,25.394,0.965,51.258,0.090,0.131,ok,794 chunks
+r.0.0,r.0.0,entities,stored,6592,116,50,25,5768,8243,paq,25,1.345,0.023,3.519,0.010,0.014,ok,794 chunks
+r.0.0,r.0.0,other,stored,3369720,98152,194550,109469,3206505,4514439,xz,98152,1396.751,50.378,2141.046,3.893,6.226,ok,794 chunks
+r.0.0,r.0.0,heightmaps,residual,2944,816,755,806,2967,3659,zlib,755,1.047,0.043,3.180,0.007,0.010,ok,551 records; 918 mismatching columns
+r.0.0,r.0.0,block_light,residual,263794,76816,99443,77432,265259,367638,xz,76816,58.573,13.548,197.393,0.313,0.664,ok,1765 arrays; 99070 mismatching nibbles; modes zero/sparse/rle/dense=301/962/502/0
+r.0.0,r.0.0,sky_light,residual,241804,67940,81830,63994,237185,348734,paq,63994,56.268,15.235,187.193,0.257,0.585,ok,1492 arrays; 283474 mismatching nibbles; modes zero/sparse/rle/dense=833/324/329/6
+r.0.0,r.0.0,light_combined,residual,505434,144664,186447,142330,502250,716188,paq,142330,128.672,28.324,317.505,0.493,1.133,ok,3257 arrays total; cross-check against pack residual record
+r.0.0,r.0.0,total_stored,total,15086509,483088,778267,614499,9031355,15647403,xz,483088,0.000,0.000,0.000,0.000,0.000,ok,sum of the eight stored categories
+r.0.0,r.0.0,total_residual,total,508542,145572,182028,142232,505411,720031,paq,142232,0.000,0.000,0.000,0.000,0.000,ok,sum of heightmap + block-light + sky-light residuals
+r.0.0,r.0.0,archive_skeleton_equiv,total,8174426,340540,536121,381155,8014371,12669974,xz,340540,0.000,0.000,0.000,0.000,0.000,ok,stored non-omitted categories + recomputed residuals
+r.0.0,r.0.0,light_stored_total,total,6722721,178900,267507,236972,876709,2449226,xz,178900,0.000,0.000,0.000,0.000,0.000,ok,stored BlockLight + SkyLight categories
+r.0.0,r.0.0,light_residual_total,total,505598,144756,181273,141426,502444,716372,paq,141426,0.000,0.000,0.000,0.000,0.000,ok,BlockLight + SkyLight residual streams
+r.-1.0,r.-1.0,palette,stored,758463,16288,24750,19792,759664,1313986,xz,16288,154.242,4.952,464.567,0.713,1.252,ok,433 chunks
+r.-1.0,r.-1.0,biomes,stored,491759,1328,2680,2988,491396,827980,xz,1328,53.617,0.674,259.783,0.398,0.686,ok,433 chunks
+r.-1.0,r.-1.0,heightmaps,stored,207582,11104,14800,12793,208878,382364,xz,11104,49.507,2.157,106.085,0.171,0.333,ok,433 chunks
+r.-1.0,r.-1.0,block_light,stored,658735,16096,21778,19915,63699,54653,xz,16096,208.968,7.445,337.772,0.564,1.716,ok,433 chunks
+r.-1.0,r.-1.0,sky_light,stored,616837,7364,12747,11647,75377,581405,xz,7364,156.735,5.572,279.079,0.413,1.503,ok,433 chunks
+r.-1.0,r.-1.0,block_entities,stored,11704,552,558,573,10842,17687,xz,552,2.194,0.043,6.558,0.015,0.022,ok,433 chunks
+r.-1.0,r.-1.0,entities,stored,5808,356,310,258,5089,7341,paq,258,1.315,0.036,3.190,0.010,0.012,ok,433 chunks
+r.-1.0,r.-1.0,other,stored,494349,21384,32807,25478,435571,687778,xz,21384,156.740,5.232,282.260,0.504,0.885,ok,433 chunks
+r.-1.0,r.-1.0,heightmaps,residual,1832,824,790,718,1842,2737,paq,718,0.897,0.040,2.154,0.004,0.007,ok,136 records; 10839 mismatching columns
+r.-1.0,r.-1.0,block_light,residual,43850,14272,16733,14005,44047,61566,paq,14005,7.859,1.560,38.518,0.055,0.107,ok,319 arrays; 17516 mismatching nibbles; modes zero/sparse/rle/dense=63/164/92/0
+r.-1.0,r.-1.0,sky_light,residual,105469,15140,24125,16963,102187,151308,xz,15140,22.340,1.558,71.182,0.114,0.227,ok,299 arrays; 171656 mismatching nibbles; modes zero/sparse/rle/dense=156/91/49/3
+r.-1.0,r.-1.0,light_combined,residual,149312,29644,42041,31552,146218,212866,xz,29644,32.284,3.321,94.090,0.162,0.318,ok,618 arrays total; cross-check against pack residual record
+r.-1.0,r.-1.0,total_stored,total,3245237,74472,110430,93444,2050516,3873194,xz,74472,0.000,0.000,0.000,0.000,0.000,ok,sum of the eight stored categories
+r.-1.0,r.-1.0,total_residual,total,151151,30236,41648,31686,148076,215611,xz,30236,0.000,0.000,0.000,0.000,0.000,ok,sum of heightmap + block-light + sky-light residuals
+r.-1.0,r.-1.0,archive_skeleton_equiv,total,1913234,70144,102753,80775,1850638,3070383,xz,70144,0.000,0.000,0.000,0.000,0.000,ok,stored non-omitted categories + recomputed residuals
+r.-1.0,r.-1.0,light_stored_total,total,1275572,23460,34525,31562,139076,636058,xz,23460,0.000,0.000,0.000,0.000,0.000,ok,stored BlockLight + SkyLight categories
+r.-1.0,r.-1.0,light_residual_total,total,149319,29412,40858,30968,146234,212874,xz,29412,0.000,0.000,0.000,0.000,0.000,ok,BlockLight + SkyLight residual streams
+r.-1.-1,r.-1.-1,palette,stored,1878610,47792,77891,60087,1884266,3279866,xz,47792,563.792,15.443,1038.125,3.064,3.100,ok,666 chunks
+r.-1.-1,r.-1.-1,biomes,stored,822690,5928,9096,12708,821185,1376128,xz,5928,148.261,2.430,498.968,0.723,1.883,ok,666 chunks
+r.-1.-1,r.-1.-1,heightmaps,stored,451936,69788,94364,85486,454750,879902,xz,69788,121.402,13.900,449.960,0.377,0.570,ok,666 chunks
+r.-1.-1,r.-1.-1,block_light,stored,2054675,50884,73684,74062,228609,198859,xz,50884,809.127,28.481,1125.663,1.675,5.024,ok,666 chunks
+r.-1.-1,r.-1.-1,sky_light,stored,1798936,55544,82632,63839,291874,1515471,xz,55544,493.850,32.577,1005.684,1.586,4.467,ok,666 chunks
+r.-1.-1,r.-1.-1,block_entities,stored,25994,1352,1508,1441,24454,41058,xz,1352,5.668,0.123,16.389,0.042,0.110,ok,666 chunks
+r.-1.-1,r.-1.-1,entities,stored,7728,400,372,381,6777,9821,zlib,372,1.482,0.058,4.542,0.014,0.015,ok,666 chunks
+r.-1.-1,r.-1.-1,other,stored,1774130,54012,106941,63169,1653352,2512312,xz,54012,944.312,30.465,1253.004,2.374,4.349,ok,666 chunks
+r.-1.-1,r.-1.-1,heightmaps,residual,4011,1832,1850,1719,4043,6233,paq,1719,1.980,0.162,7.302,0.010,0.012,ok,307 records; 5006 mismatching columns
+r.-1.-1,r.-1.-1,block_light,residual,154617,43752,53550,43336,155399,209378,paq,43336,47.991,9.264,167.276,0.183,0.364,ok,995 arrays; 58931 mismatching nibbles; modes zero/sparse/rle/dense=160/518/317/0
+r.-1.-1,r.-1.-1,sky_light,residual,253555,55176,73388,56068,241179,368490,xz,55176,64.389,9.146,248.389,0.267,0.603,ok,872 arrays; 283569 mismatching nibbles; modes zero/sparse/rle/dense=412/259/190/11
+r.-1.-1,r.-1.-1,light_combined,residual,408090,98324,129887,99341,396473,577818,xz,98324,128.668,18.872,477.688,0.480,0.996,ok,1867 arrays total; cross-check against pack residual record
+r.-1.-1,r.-1.-1,total_stored,total,8814699,285700,446488,361173,5365267,9813417,xz,285700,0.000,0.000,0.000,0.000,0.000,ok,sum of the eight stored categories
+r.-1.-1,r.-1.-1,total_residual,total,412183,100760,128788,101123,400621,584101,xz,100760,0.000,0.000,0.000,0.000,0.000,ok,sum of heightmap + block-light + sky-light residuals
+r.-1.-1,r.-1.-1,archive_skeleton_equiv,total,4921335,210244,324596,238909,4790655,7803286,xz,210244,0.000,0.000,0.000,0.000,0.000,ok,stored non-omitted categories + recomputed residuals
+r.-1.-1,r.-1.-1,light_stored_total,total,3853611,106428,156316,137901,520483,1714330,xz,106428,0.000,0.000,0.000,0.000,0.000,ok,stored BlockLight + SkyLight categories
+r.-1.-1,r.-1.-1,light_residual_total,total,408172,98928,126938,99404,396578,577868,xz,98928,0.000,0.000,0.000,0.000,0.000,ok,BlockLight + SkyLight residual streams
+all,all,palette,stored,5874716,134960,239833,185184,5894416,10267385,xz,134960,2051.479,49.608,3569.783,5.811,9.370,ok,1893 chunks
+all,all,biomes,stored,2288990,16776,28845,37945,2284569,3833388,xz,16776,428.612,7.077,1233.707,2.259,3.395,ok,1893 chunks
+all,all,heightmaps,stored,1357422,186712,266759,230462,1309313,2532652,xz,186712,305.314,28.099,990.846,1.496,2.187,ok,1893 chunks
+all,all,block_light,stored,6358135,146620,223588,231684,687787,604047,xz,146620,2261.136,80.757,3138.525,5.381,16.792,ok,1893 chunks
+all,all,sky_light,stored,5493769,152028,234509,181135,848481,4195553,xz,152028,1547.115,103.140,3004.106,4.890,15.461,ok,1893 chunks
+all,all,block_entities,stored,115086,5196,6507,5470,109505,183170,xz,5196,29.147,0.993,71.914,0.124,0.195,ok,1893 chunks
+all,all,entities,stored,20128,472,471,474,17634,25399,zlib,471,2.993,0.077,10.273,0.025,0.038,ok,1893 chunks
+all,all,other,stored,5638199,170660,334225,199518,5295428,7714521,xz,170660,2489.182,80.190,3146.632,6.675,12.018,ok,1893 chunks
+all,all,heightmaps,residual,8787,3140,3312,3134,8850,12877,paq,3134,2.280,0.170,10.043,0.015,0.030,ok,994 records; 16763 mismatching columns
+all,all,block_light,residual,462261,127196,168758,129098,464703,638574,xz,127196,129.826,30.521,381.145,0.494,1.131,ok,3079 arrays; 175517 mismatching nibbles; modes zero/sparse/rle/dense=524/1644/911/0
+all,all,sky_light,residual,600828,136468,180425,134827,580550,868524,paq,134827,188.350,39.547,844.502,0.652,1.431,ok,2663 arrays; 738699 mismatching nibbles; modes zero/sparse/rle/dense=1401/674/568/20
+all,all,light_combined,residual,1062836,263960,358833,266164,1044939,1506864,xz,263960,289.017,48.558,817.524,1.054,2.569,ok,5742 arrays total; cross-check against pack residual record
+all,all,total_stored,total,27146445,813424,1334737,1071872,16447133,29356115,xz,813424,0.000,0.000,0.000,0.000,0.000,ok,sum of the eight stored categories
+all,all,total_residual,total,1071876,266804,352495,267059,1054103,1519975,xz,266804,0.000,0.000,0.000,0.000,0.000,ok,sum of heightmap + block-light + sky-light residuals
+all,all,archive_skeleton_equiv,total,15008995,594868,962376,695650,14655655,23543838,xz,594868,0.000,0.000,0.000,0.000,0.000,ok,stored non-omitted categories + recomputed residuals
+all,all,light_stored_total,total,11851904,298648,458097,412819,1536268,4799600,xz,298648,0.000,0.000,0.000,0.000,0.000,ok,stored BlockLight + SkyLight categories
+all,all,light_residual_total,total,1063089,263664,349183,263925,1045253,1507098,xz,263664,0.000,0.000,0.000,0.000,0.000,ok,BlockLight + SkyLight residual streams

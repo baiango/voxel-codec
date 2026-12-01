@@ -258,6 +258,24 @@ for the propagation passes; encode is faster because xz sees much less
 skeleton. The full/large-world light benchmark is deferred until every CPU
 model is ported to CUDA; no full-world v17 run is claimed here.
 
+#### Skeleton coder benchmark (small regions)
+
+`skelbench` compares `xz -9e`, `zlib -9`, generic PAQ, PackBits RLE and
+sparse-exception coding on each skeleton category and on the recomputed
+heightmap/light residuals. Every stream is decoded again before its size is
+reported. On three region files (`r.0.0`, `r.-1.0`, `r.-1.-1`; 1,893 chunks,
+46.83 MB NBT), xz wins 7 of 8 stored categories; PAQ is only competitive on the
+residuals, where the aggregate difference is 0.1%. The heightmap and light
+recomputation cuts the archive-equivalent skeleton from 813.4 KB to 594.9 KB
+xz-coded. Full tables, CSV and the 0-mismatch cross-checks are in
+[`results/SKELETON_CODERS.md`](results/SKELETON_CODERS.md).
+
+```sh
+cargo run --release --bin skelbench -- --threads 10 \
+  --csv results/SKELETON_CODERS.csv \
+  "worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca" ...
+```
+
 ### Voxel-aware PAQ (default)
 
 The generic byte PAQ was the wrong model for this data. `src/vpaq.rs` codes the
