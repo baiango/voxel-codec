@@ -267,6 +267,7 @@ struct CpuChunkTiming {
 }
 
 struct CpuResult {
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     streams: Vec<Vec<u8>>,
     timing: Vec<CpuChunkTiming>,
     alloc_ms: f64,
@@ -375,6 +376,7 @@ fn nvidia_smi(device: i32, fields: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn start_gpu_clock_sampler(
     device: i32,
 ) -> Option<(
