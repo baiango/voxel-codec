@@ -61,8 +61,8 @@ fn header_and_row_have_same_columns() {
     assert!(row.contains(",pack,in/dir,out.voxc,"));
     assert!(row.contains(",0x00ff,"));
     assert!(row.contains(",123456,4242,"));
-    assert!(row.ends_with(",0"));
-    assert_eq!(csv::HEADER.matches(',').count() + 1, 48);
+    assert!(row.ends_with(",0.000"));
+    assert_eq!(csv::HEADER.matches(',').count() + 1, 59);
 }
 
 #[test]

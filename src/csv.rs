@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::codec::{
-    CandidateStat, Options, PaqScope, Stats, VerifyReport, WinnerStat, SKEL_CATEGORIES,
+    CandidateStat, Options, PaqScope, StageTimes, Stats, VerifyReport, WinnerStat, SKEL_CATEGORIES,
 };
 use crate::vpaq::{VpaqParams, CPU_ONLY_FLAGS};
 
@@ -24,7 +24,11 @@ skel_sky_light_raw,skel_block_entities_raw,skel_entities_raw,skel_other_raw,\
 skel_palette_coded,skel_biomes_coded,skel_heightmaps_coded,skel_block_light_coded,\
 skel_sky_light_coded,skel_block_entities_coded,skel_entities_coded,skel_other_coded,\
 heightmap_omitted_chunks,heightmap_kept_chunks,heightmap_saved_bytes,\
-heightmap_map_bytes,metadata_raw_bytes,metadata_bytes,metadata_coder";
+heightmap_map_bytes,metadata_raw_bytes,metadata_bytes,metadata_coder,\
+stage_metadata_ms,stage_skeleton_ms,stage_palette_ms,stage_biome_ms,\
+stage_palette_index_ms,stage_biome_index_ms,stage_recompute_ms,\
+stage_heightmap_residual_ms,stage_light_residual_ms,stage_nbt_rebuild_ms,\
+stage_region_write_ms";
 
 /// Scalar measurements shared by the three instrumented commands.
 #[derive(Clone, Debug, Default)]
@@ -51,6 +55,7 @@ pub struct Metrics {
     pub metadata_raw_bytes: usize,
     pub metadata_bytes: usize,
     pub metadata_coder: u8,
+    pub stages: StageTimes,
 }
 
 impl Metrics {
@@ -78,6 +83,7 @@ impl Metrics {
             metadata_raw_bytes: s.metadata_raw_bytes,
             metadata_bytes: s.metadata_bytes,
             metadata_coder: s.metadata_coder,
+            stages: s.stages.clone(),
         }
     }
 
@@ -105,6 +111,7 @@ impl Metrics {
             metadata_raw_bytes: r.metadata_raw_bytes,
             metadata_bytes: r.metadata_bytes,
             metadata_coder: r.metadata_coder,
+            stages: r.stages.clone(),
         }
     }
 }
@@ -241,8 +248,19 @@ pub fn format_row(rec: &Record<'_>) -> String {
     field_num(&mut s, m.heightmap_map_bytes);
     field_num(&mut s, m.metadata_raw_bytes);
     field_num(&mut s, m.metadata_bytes);
+    field_num(&mut s, m.metadata_coder);
+    field_num(&mut s, format!("{:.3}", m.stages.metadata_ms));
+    field_num(&mut s, format!("{:.3}", m.stages.skeleton_ms));
+    field_num(&mut s, format!("{:.3}", m.stages.palette_ms));
+    field_num(&mut s, format!("{:.3}", m.stages.biome_ms));
+    field_num(&mut s, format!("{:.3}", m.stages.palette_index_ms));
+    field_num(&mut s, format!("{:.3}", m.stages.biome_index_ms));
+    field_num(&mut s, format!("{:.3}", m.stages.recompute_ms));
+    field_num(&mut s, format!("{:.3}", m.stages.heightmap_residual_ms));
+    field_num(&mut s, format!("{:.3}", m.stages.light_residual_ms));
+    field_num(&mut s, format!("{:.3}", m.stages.nbt_rebuild_ms));
     // The last field intentionally has no trailing comma.
-    s.push_str(&m.metadata_coder.to_string());
+    s.push_str(&format!("{:.3}", m.stages.region_write_ms));
     s
 }
 

@@ -32,12 +32,14 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use ppmd_rust::{Ppmd7Decoder, Ppmd7Encoder};
 use xz2::read::XzDecoder;
-use xz2::stream::{Check, Stream};
+use xz2::stream::{Check, MtStreamBuilder, Stream};
 use xz2::write::XzEncoder;
 
 use crate::greedy::{self, Box3, VOL};
@@ -53,7 +55,7 @@ const MAGIC: &[u8; 4] = b"VOXC";
 /// v24 compresses the archive header tables (voxel-PAQ parameters, region
 /// table, chunk table, stream lengths and the heightmap mask table) as one
 /// metadata blob, and moves the stream lengths next to those tables.
-const VERSION: u8 = 24;
+const VERSION: u8 = 25;
 const VPAQ: &str = "__data_vpaq";
 
 /// 7-Zip's PPMd ultra preset uses order 32. Its `CEncProps::Normalize`
@@ -219,6 +221,36 @@ impl Default for Options {
     }
 }
 
+/// Wall-clock time spent in each non-voxel-PAQ stage, in milliseconds. The
+/// fields are filled by the command that performs the work: `pack` records the
+/// encode side, `unpack` the decode side. Unrelated stages stay zero.
+#[derive(Default, Clone, Debug)]
+pub struct StageTimes {
+    /// Archive metadata blob: decompress on decode, compress on encode.
+    pub metadata_ms: f64,
+    /// NBT skeleton stream: xz decompress on decode, xz compress on encode.
+    pub skeleton_ms: f64,
+    /// Palette stream PPMd7 decode/encode (token transform included).
+    pub palette_ms: f64,
+    /// Biome stream PPMd7 decode/encode (token transform included).
+    pub biome_ms: f64,
+    /// Decode-only: walk the palette stream to make per-chunk records.
+    pub palette_index_ms: f64,
+    /// Decode-only: scan skeleton placeholders to make per-chunk biome records.
+    pub biome_index_ms: f64,
+    /// Decode: parallel voxel decode + heightmap/light recompute. Encode: the
+    /// parallel per-chunk CPU coding pass (which also recomputes them).
+    pub recompute_ms: f64,
+    /// Heightmap residual stream decode (decode only).
+    pub heightmap_residual_ms: f64,
+    /// Light residual + manifest decode/encode.
+    pub light_residual_ms: f64,
+    /// Rebuild chunk NBT from the prepared documents (decode only).
+    pub nbt_rebuild_ms: f64,
+    /// Rebuild region files, i.e. zlib recompress + write (decode only).
+    pub region_write_ms: f64,
+}
+
 #[derive(Default, Clone)]
 pub struct Stats {
     pub region_files: usize,
@@ -307,6 +339,8 @@ pub struct Stats {
     pub vpaq_params: Option<VpaqParams>,
     pub encode_ms: f64,
     pub decode_ms: f64,
+    /// Wall-clock breakdown of the non-voxel-PAQ stages.
+    pub stages: StageTimes,
     /// Time spent in the GPU configuration search, if one ran.
     pub search_ms: f64,
     /// Number of (config, unit) combinations tested by the search.
@@ -1316,21 +1350,56 @@ fn encode_palette_xz(data: &[u8]) -> io::Result<Vec<u8>> {
     enc.finish()
 }
 
-/// xz -9e for the skeleton stream (raw or NBT-tokenised).
-fn encode_skeleton_xz(data: &[u8]) -> io::Result<Vec<u8>> {
-    encode_palette_xz(data)
+/// Fixed block size for the skeleton's multithreaded xz stream. Block
+/// boundaries depend only on this size, never on the worker count, so the
+/// archive bytes stay identical for `--threads 0` and `--threads N`.
+const SKEL_XZ_BLOCK: u64 = 8 << 20;
+
+/// Multithreaded xz -9e. Each block is independent, so this trades a little
+/// cross-block context for parallel compression; the block size is fixed.
+fn encode_skeleton_xz_mt(data: &[u8], threads: u32) -> io::Result<Vec<u8>> {
+    let mut builder = MtStreamBuilder::new();
+    builder
+        .preset(9 | (1 << 31))
+        .threads(threads.max(1))
+        .block_size(SKEL_XZ_BLOCK)
+        .check(Check::Crc64)
+        .timeout_ms(300);
+    let stream = builder.encoder().map_err(io::Error::other)?;
+    let mut enc = XzEncoder::new_stream(Vec::new(), stream);
+    enc.write_all(data)?;
+    enc.finish()
 }
 
 /// Encode a skeleton blob: try raw `xz -9e` and the NBT token stream
 /// token stream (`src/ntok.rs`) followed by `xz -9e`, keep the smaller, and
 /// return `(coder code, bytes, token length)`. Code 2 is raw xz, code 3 is
-/// xz + ntok; both are exact.
-fn encode_skeleton_stream(raw: &[u8]) -> io::Result<(u8, Vec<u8>, usize)> {
-    let xz = encode_skeleton_xz(raw)?;
-    if let Some(token) = crate::ntok::encode(raw) {
-        let token_z = encode_skeleton_xz(&token)?;
+/// xz + ntok; both are exact. The two candidate streams are compressed in
+/// parallel on a fixed multithreaded xz block layout.
+fn encode_skeleton_stream(raw: &[u8], threads: usize) -> io::Result<(u8, Vec<u8>, usize)> {
+    let token = crate::ntok::encode(raw);
+    let total = threads.max(1);
+    let mt = (total / 2).max(1) as u32;
+    let (xz, token_z) = match &token {
+        Some(t) if total > 1 => std::thread::scope(|scope| {
+            let a = scope.spawn(|| encode_skeleton_xz_mt(raw, mt));
+            let b = scope.spawn(|| encode_skeleton_xz_mt(t, mt));
+            (a.join().unwrap(), b.join().unwrap())
+        }),
+        Some(t) => (
+            encode_skeleton_xz_mt(raw, 1),
+            encode_skeleton_xz_mt(t, 1),
+        ),
+        None => (
+            encode_skeleton_xz_mt(raw, total as u32),
+            Ok(Vec::new()),
+        ),
+    };
+    let xz = xz?;
+    let token_z = token_z?;
+    if let Some(t) = token {
         if token_z.len() < xz.len() {
-            return Ok((3, token_z, token.len()));
+            return Ok((3, token_z, t.len()));
         }
     }
     Ok((2, xz, 0))
@@ -1839,6 +1908,11 @@ fn canonical_heightmap_order(items: &[(String, Tag)]) -> bool {
 const LIGHT_ARRAY_BYTES: usize = 2048;
 const LIGHT_VOXELS: usize = 4096;
 const LIGHT_TYPES: usize = 2;
+/// Fixed number of independent residual streams per light type. A fixed count
+/// (not derived from `--threads`) keeps archives byte-identical for any worker
+/// count; decode runs the shards in parallel and the streams are contiguous
+/// slices of archive order, so only the adaptive-model reset cost changes.
+const LIGHT_SHARDS: usize = 8;
 const LIGHT_NAMES: [&str; LIGHT_TYPES] = ["BlockLight", "SkyLight"];
 
 #[derive(Clone, Copy, Default)]
@@ -3413,6 +3487,8 @@ fn coded_category_size(data: &[u8], ranges: &[(u32, u32)]) -> io::Result<usize> 
 /// Compress a region directory (or one `.mca`) into one archive.
 pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let t0 = Instant::now();
+    let mut stages = StageTimes::default();
+    let mut lap;
     if opts.vpaq_params.flags & !crate::vpaq::ENCODE_FLAGS != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -3507,6 +3583,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     #[cfg(not(feature = "cuda"))]
     let gpu_outs: Option<Vec<ChunkOut>> = None;
 
+    lap = Instant::now();
     if let Some(outs) = gpu_outs {
         for ((ri, _), out) in jobs.iter().zip(outs) {
             region_chunk_outs[*ri].push(out);
@@ -3629,6 +3706,8 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     if opts.paq_scope == PaqScope::Region {
         vpaq_streams = region_streams;
     }
+    stages.recompute_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
 
     // A voxel-PAQ stream is one unit: a Minecraft chunk or a whole region.
     // Both configuration search and encoding use the same unit list.
@@ -3858,7 +3937,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     // generic-PAQ (1) skeleton coders are decode-only for older archives.
     let skeleton_raw_len = skeleton_blob.len();
     let (skeleton_coder, skeleton_z, skeleton_token_len) =
-        encode_skeleton_stream(&skeleton_blob)?;
+        encode_skeleton_stream(&skeleton_blob, opts.threads)?;
     stats.skeleton_token_bytes = skeleton_token_len;
     stats.skeleton_zlib_bytes = skeleton_z.len();
     let cat_coded = crate::parallel::try_map_indexed(SKEL_CATEGORIES, opts.threads, |cat| {
@@ -3867,6 +3946,8 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     for (dst, value) in stats.skeleton_cat_coded.iter_mut().zip(cat_coded) {
         *dst = value;
     }
+    stages.skeleton_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
 
     // The palette/block-state stream gets PPMd7 order 32 with 7-Zip's reduced
     // memory over the block-aware token stream. xz remains the fallback when
@@ -3903,6 +3984,8 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     // actual raw/coded sizes so the per-category composition stays meaningful.
     stats.skeleton_cat_raw[CAT_PALETTE] = palette_blob.len();
     stats.skeleton_cat_coded[CAT_PALETTE] = palette_z.len();
+    stages.palette_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
 
     // The `biomes` stream follows the same policy: biome-aware PPMd7 tokens,
     // with xz as the fallback when the transform cannot reproduce the input.
@@ -3935,6 +4018,8 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     stats.biome_ppmd_mem = biome_mem;
     stats.skeleton_cat_raw[CAT_BIOMES] = biome_blob.len();
     stats.skeleton_cat_coded[CAT_BIOMES] = biome_z.len();
+    stages.biome_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
 
     let heightmap_entries = model.sorted_entries();
     let heightmap_table_raw = {
@@ -3970,42 +4055,82 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         enc.finish()
     };
     stats.heightmap_residual_bytes = heightmap_residual_z.len();
+    stages.heightmap_residual_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
 
     stats.light_residual_raw_bytes = light_residual_blob.len();
     stats.light_manifest_raw_bytes = light_meta_blob.len();
     let (light_manifest_coder, light_manifest_z) = compress_small(&light_meta_blob)?;
     stats.light_manifest_bytes = light_manifest_z.len();
-    // Separate block- and sky-light models. Array order is archive order, type
-    // by type, matching the metadata stream.
-    let mut light_block_enc = lres::LightEncoder::new(0);
-    let mut light_sky_enc = lres::LightEncoder::new(1);
+    // Separate block- and sky-light models, each split into LIGHT_SHARDS
+    // contiguous independent streams so decode can run them in parallel. Array
+    // order within a shard is archive order, type by type, matching the
+    // manifest. The shard boundaries are a pure function of the array count, so
+    // the bytes do not depend on --threads.
+    let mut light_flat: [Vec<(usize, usize)>; LIGHT_TYPES] = std::array::from_fn(|_| Vec::new());
     for ty in 0..LIGHT_TYPES {
-        for chunk in &light_chunks {
-            for array in &chunk.arrays[ty] {
+        for (ci, chunk) in light_chunks.iter().enumerate() {
+            for ai in 0..chunk.arrays[ty].len() {
+                light_flat[ty].push((ci, ai));
+            }
+        }
+    }
+    let mut light_k = [0usize; LIGHT_TYPES];
+    let mut light_tasks: Vec<(u8, usize, usize)> = Vec::new();
+    for ty in 0..LIGHT_TYPES {
+        let total = light_flat[ty].len();
+        let k = LIGHT_SHARDS.min(total);
+        light_k[ty] = k;
+        for s in 0..k {
+            light_tasks.push((ty as u8, s * total / k, (s + 1) * total / k));
+        }
+    }
+    let flat_ref = &light_flat;
+    let chunk_ref = &light_chunks;
+    let shard_streams = crate::parallel::try_map_indexed(
+        light_tasks.len(),
+        opts.threads,
+        |ti| -> io::Result<Vec<u8>> {
+            let (ty, start, end) = light_tasks[ti];
+            let mut enc = lres::LightEncoder::new(ty);
+            for idx in start..end {
+                let (ci, ai) = flat_ref[ty as usize][idx];
+                let chunk = &chunk_ref[ci];
+                let array = &chunk.arrays[ty as usize][ai];
                 let section_y = chunk.context.ys.get(array.si).copied().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "bad light section")
                 })?;
                 let off = (section_y - chunk.context.min_y) as usize * LIGHT_VOXELS;
                 let ctx = lres::ArrayCtx {
-                    ty: ty as u8,
-                    values: &chunk.context.values[ty],
+                    ty,
+                    values: &chunk.context.values[ty as usize],
                     emission: &chunk.context.emission,
                     top: &chunk.context.top,
                     min_y: chunk.context.min_y,
                     section_y,
                     off,
                 };
-                let res = if ty == 0 {
-                    light_block_enc.encode_array(&ctx, &array.diff)
-                } else {
-                    light_sky_enc.encode_array(&ctx, &array.diff)
-                };
-                res.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                enc.encode_array(&ctx, &array.diff)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             }
+            Ok(enc.finish())
+        },
+    )?;
+    let mut light_streams: [Vec<Vec<u8>>; LIGHT_TYPES] = std::array::from_fn(|_| Vec::new());
+    let mut shard_iter = shard_streams.into_iter();
+    for ty in 0..LIGHT_TYPES {
+        for _ in 0..light_k[ty] {
+            light_streams[ty].push(shard_iter.next().expect("missing light shard"));
         }
     }
-    let (light_block_z, light_sky_z) = (light_block_enc.finish(), light_sky_enc.finish());
-    stats.light_residual_bytes = light_manifest_z.len() + light_block_z.len() + light_sky_z.len();
+    stats.light_residual_bytes = light_manifest_z.len()
+        + light_streams
+            .iter()
+            .flatten()
+            .map(|s: &Vec<u8>| s.len())
+            .sum::<usize>();
+    stages.light_residual_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
 
     // v24 header tables travel as one metadata blob: voxel-PAQ parameters,
     // the region table (including all 1024 timestamps per region), the chunk
@@ -4042,6 +4167,8 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     stats.metadata_raw_bytes = meta_raw.len();
     stats.metadata_bytes = 1 + 8 + 8 + meta_z.len();
     stats.metadata_coder = meta_coder;
+    stages.metadata_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
 
     let mut w = BufWriter::new(File::create(archive)?);
     w.write_all(MAGIC)?;
@@ -4094,10 +4221,17 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     put_u64(&mut w, light_manifest_z.len() as u64)?;
     w.write_all(&light_manifest_z)?;
 
-    put_u64(&mut w, light_block_z.len() as u64)?;
-    w.write_all(&light_block_z)?;
-    put_u64(&mut w, light_sky_z.len() as u64)?;
-    w.write_all(&light_sky_z)?;
+    // Light residual: per type, a shard count, one length per shard, then the
+    // shard payloads in shard order.
+    for ty in 0..LIGHT_TYPES {
+        w.write_all(&[light_k[ty] as u8])?;
+        for s in &light_streams[ty] {
+            put_u64(&mut w, s.len() as u64)?;
+        }
+        for s in &light_streams[ty] {
+            w.write_all(s)?;
+        }
+    }
 
     // Stream lengths live in the metadata blob.
     for s in &vpaq_streams {
@@ -4107,6 +4241,8 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
 
     stats.archive_bytes = fs::metadata(archive)?.len() as usize;
     stats.encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    stages.region_write_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    stats.stages = stages;
     Ok(stats)
 }
 
@@ -4489,6 +4625,24 @@ fn restore_biomes(doc: &mut nbt::Document, stream: &[u8]) -> Result<(), String> 
     Ok(())
 }
 
+/// Optional per-stage profiling inside the parallel prepare pass. The counters
+/// hold summed CPU nanoseconds; `unpack` divides by the worker count and prints
+/// them when `VOXC_PROFILE` is set.
+static PROF_NBT_NS: AtomicU64 = AtomicU64::new(0);
+static PROF_RESTORE_NS: AtomicU64 = AtomicU64::new(0);
+static PROF_HEIGHT_NS: AtomicU64 = AtomicU64::new(0);
+static PROF_LIGHT_NS: AtomicU64 = AtomicU64::new(0);
+
+fn prof_reset() {
+    for c in [&PROF_NBT_NS, &PROF_RESTORE_NS, &PROF_HEIGHT_NS, &PROF_LIGHT_NS] {
+        c.store(0, Ordering::Relaxed);
+    }
+}
+
+fn prof_ms(c: &AtomicU64) -> f64 {
+    c.load(Ordering::Relaxed) as f64 / 1e6
+}
+
 fn prepare_chunk(
     rec: &ArchiveChunk,
     skel: &[u8],
@@ -4500,9 +4654,12 @@ fn prepare_chunk(
     if rec.raw {
         return Ok(PreparedChunk::Raw(skel.to_vec()));
     }
+    let t = Instant::now();
     let mut doc = nbt::parse(skel).map_err(|e| e.to_string())?;
     restore_palettes(&mut doc, palette_record.ok_or("missing palette record")?)?;
     restore_biomes(&mut doc, biome_record.ok_or("missing biome record")?)?;
+    PROF_NBT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let t = Instant::now();
     {
         let source = source.ok_or("missing voxel stream")?;
         if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
@@ -4515,6 +4672,8 @@ fn prepare_chunk(
             }
         }
     }
+    PROF_RESTORE_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let t = Instant::now();
     let heightmap = if rec.heightmap_mask != 0 {
         Some(Box::new(
             compute_heightmap_values(&doc, model).ok_or("cannot recompute heightmaps")?,
@@ -4522,11 +4681,14 @@ fn prepare_chunk(
     } else {
         None
     };
+    PROF_HEIGHT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let t = Instant::now();
     let light = if rec.has_light {
         Some(compute_light_data(&doc).ok_or("cannot recompute light")?)
     } else {
         None
     };
+    PROF_LIGHT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     Ok(PreparedChunk::Ready {
         doc,
         heightmap,
@@ -4570,6 +4732,8 @@ fn checked_nbt_len(rec: &ArchiveChunk, nbt: Vec<u8>) -> io::Result<Vec<u8>> {
 /// Decompress one archive into a directory of `.mca` files.
 pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats> {
     let t0 = Instant::now();
+    let mut stages = StageTimes::default();
+    let mut lap = Instant::now();
     let buf = fs::read(archive)?;
     let mut r = Rd::new(&buf);
     if r.take(4)? != MAGIC {
@@ -4628,6 +4792,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     if m.p != meta_raw.len() {
         return Err(bad());
     }
+    stages.metadata_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
     let n_chunks = chunks.len();
     let n_regions = regions.len();
 
@@ -4635,6 +4801,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let skel_z_len = r.u64()? as usize;
     let skel_z = r.take(skel_z_len)?;
     let skeleton = decode_skeleton(skeleton_coder, skel_raw_len, skel_z)?;
+    stages.skeleton_ms = lap.elapsed().as_secs_f64() * 1000.0;
 
     let palette_coder = match r.u8()? {
         0 => PaletteCoder::Ppmd7,
@@ -4667,6 +4834,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     if palette_raw.len() != palette_raw_len {
         return Err(bad());
     }
+    stages.palette_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
     let mut palette_records: Vec<Option<(usize, usize)>> = Vec::with_capacity(n_chunks);
     let mut pos = 0usize;
     for c in &chunks {
@@ -4683,6 +4852,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     if pos != palette_raw.len() {
         return Err(bad());
     }
+    stages.palette_index_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
 
     let biome_coder = match r.u8()? {
         0 => BiomeCoder::Ppmd7,
@@ -4715,6 +4886,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     if biome_raw.len() != biome_raw_len {
         return Err(bad());
     }
+    stages.biome_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
 
     let model = heightmap_model;
 
@@ -4833,10 +5006,24 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         return Err(bad());
     }
 
-    let light_block_z_len = r.u64()? as usize;
-    let light_block_z = r.take(light_block_z_len)?;
-    let light_sky_z_len = r.u64()? as usize;
-    let light_sky_z = r.take(light_sky_z_len)?;
+    // Light residual: per type a shard count, one length per shard, then the
+    // shard payloads.
+    let mut light_k = [0usize; LIGHT_TYPES];
+    let mut light_streams: [Vec<&[u8]>; LIGHT_TYPES] = std::array::from_fn(|_| Vec::new());
+    for ty in 0..LIGHT_TYPES {
+        let n = r.u8()? as usize;
+        if n > LIGHT_SHARDS {
+            return Err(bad());
+        }
+        light_k[ty] = n;
+        let mut lens = Vec::with_capacity(n);
+        for _ in 0..n {
+            lens.push(r.u64()? as usize);
+        }
+        for len in lens {
+            light_streams[ty].push(r.take(len)?);
+        }
+    }
 
     let want = match scope {
         PaqScope::Region => n_regions,
@@ -5047,6 +5234,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     if biome_pos != biome_raw.len() {
         return Err(bad());
     }
+    stages.biome_index_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
 
     fs::create_dir_all(out_dir)?;
     let threads = opts.threads;
@@ -5066,6 +5255,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     // Decode voxel streams and recompute light once. The dedicated residual
     // stream needs the recomputed light as context, so this pass must finish
     // before that stream can be read.
+    prof_reset();
     let mut prepared_slots: Vec<Option<PreparedChunk>> = (0..n_chunks).map(|_| None).collect();
     if scope == PaqScope::Region {
         let parts = crate::parallel::try_map_indexed(
@@ -5138,6 +5328,17 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             *slot = Some(prepared);
         }
     }
+    stages.recompute_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    if std::env::var_os("VOXC_PROFILE").is_some() {
+        eprintln!(
+            "profile prepare   nbt {:.2}s restore {:.2}s height {:.2}s light {:.2}s (CPU sum)",
+            prof_ms(&PROF_NBT_NS) / 1000.0,
+            prof_ms(&PROF_RESTORE_NS) / 1000.0,
+            prof_ms(&PROF_HEIGHT_NS) / 1000.0,
+            prof_ms(&PROF_LIGHT_NS) / 1000.0,
+        );
+    }
+    lap = Instant::now();
     // The heightmap residual shares one adaptive model over the archive, so it
     // is decoded once, in archive order, after every chunk has its voxel widths
     // and recomputed heights. Applying the stored arrays is cheap and needs no
@@ -5175,11 +5376,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         }
     }
-
-    let prepared: Vec<std::sync::Mutex<Option<PreparedChunk>>> = prepared_slots
-        .into_iter()
-        .map(std::sync::Mutex::new)
-        .collect();
+    stages.heightmap_residual_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
 
     // Start each chunk record with its v17 metadata. Payloads are appended by
     // the dedicated decoders below, in the same order `restore_light` expects.
@@ -5203,60 +5401,102 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         light_records[i] = Some(record);
     }
 
-    let mut block_decoder = lres::LightDecoder::new(0);
-    let mut sky_decoder = lres::LightDecoder::new(1);
-    let mut block_reader = RangeDecoder::new(light_block_z);
-    let mut sky_reader = RangeDecoder::new(light_sky_z);
+    // Flatten the manifest in archive order, exactly as the encoder did, then
+    // decode the independent light-residual shards in parallel.
+    let mut light_flat: [Vec<(usize, usize)>; LIGHT_TYPES] = std::array::from_fn(|_| Vec::new());
     for ty in 0..LIGHT_TYPES {
-        let (decoder, reader) = if ty == 0 {
-            (&mut block_decoder, &mut block_reader)
-        } else {
-            (&mut sky_decoder, &mut sky_reader)
-        };
         for (i, meta) in light_metas.iter().enumerate() {
             let Some(meta) = meta else {
                 continue;
             };
-            if meta.mask & (1 << ty) == 0 {
-                continue;
-            }
-            let guard = prepared[i].lock().unwrap();
-            let Some(PreparedChunk::Ready {
-                light: Some(data), ..
-            }) = guard.as_ref()
-            else {
-                return Err(bad());
-            };
-            for &(si, _pos) in &meta.arrays[ty] {
-                let Some(&section_y) = data.ys.get(si) else {
-                    return Err(bad());
-                };
-                if section_y < data.min_y {
-                    return Err(bad());
-                }
-                let off = (section_y - data.min_y) as usize * LIGHT_VOXELS;
-                if off + LIGHT_VOXELS > data.values[ty].len() {
-                    return Err(bad());
-                }
-                let ctx = lres::ArrayCtx {
-                    ty: ty as u8,
-                    values: &data.values[ty],
-                    emission: &data.emission,
-                    top: &data.top,
-                    min_y: data.min_y,
-                    section_y,
-                    off,
-                };
-                let payload = decoder
-                    .decode_array(&ctx, reader)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                light_records[i]
-                    .as_mut()
-                    .ok_or_else(bad)?
-                    .extend_from_slice(&payload);
+            for ai in 0..meta.arrays[ty].len() {
+                light_flat[ty].push((i, ai));
             }
         }
     }
+    let mut light_tasks: Vec<(u8, usize, usize, &[u8])> = Vec::new();
+    for ty in 0..LIGHT_TYPES {
+        let total = light_flat[ty].len();
+        let k = LIGHT_SHARDS.min(total);
+        if light_k[ty] != k || light_streams[ty].len() != k {
+            return Err(bad());
+        }
+        for s in 0..k {
+            light_tasks.push((
+                ty as u8,
+                s * total / k,
+                (s + 1) * total / k,
+                light_streams[ty][s],
+            ));
+        }
+    }
+    let flat_ref = &light_flat;
+    let metas_ref = &light_metas;
+    let slots_ref = &prepared_slots;
+    let shard_payloads = crate::parallel::try_map_indexed(light_tasks.len(), threads, |ti| {
+        let (ty, start, end, stream) = light_tasks[ti];
+        let tyu = ty as usize;
+        let mut decoder = lres::LightDecoder::new(ty);
+        let mut reader = RangeDecoder::new(stream);
+        let mut out: Vec<(usize, Vec<u8>)> = Vec::with_capacity(end - start);
+        for idx in start..end {
+            let (ci, ai) = flat_ref[tyu][idx];
+            let meta = metas_ref[ci].as_ref().ok_or_else(bad)?;
+            let (si, _pos) = *meta.arrays[tyu].get(ai).ok_or_else(bad)?;
+            let Some(PreparedChunk::Ready {
+                light: Some(data), ..
+            }) = slots_ref[ci].as_ref()
+            else {
+                return Err(bad());
+            };
+            let Some(&section_y) = data.ys.get(si) else {
+                return Err(bad());
+            };
+            if section_y < data.min_y {
+                return Err(bad());
+            }
+            let off = (section_y - data.min_y) as usize * LIGHT_VOXELS;
+            if off + LIGHT_VOXELS > data.values[tyu].len() {
+                return Err(bad());
+            }
+            let ctx = lres::ArrayCtx {
+                ty,
+                values: &data.values[tyu],
+                emission: &data.emission,
+                top: &data.top,
+                min_y: data.min_y,
+                section_y,
+                off,
+            };
+            let payload = decoder
+                .decode_array(&ctx, &mut reader)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            out.push((idx, payload));
+        }
+        Ok(out)
+    })?;
+    let mut light_payloads: [Vec<Vec<u8>>; LIGHT_TYPES] =
+        std::array::from_fn(|ty| vec![Vec::new(); light_flat[ty].len()]);
+    for ((ty, _, _, _), out) in light_tasks.iter().zip(shard_payloads) {
+        for (idx, payload) in out {
+            light_payloads[*ty as usize][idx] = payload;
+        }
+    }
+    for ty in 0..LIGHT_TYPES {
+        for (idx, &(ci, _ai)) in light_flat[ty].iter().enumerate() {
+            light_records[ci]
+                .as_mut()
+                .ok_or_else(bad)?
+                .extend_from_slice(&light_payloads[ty][idx]);
+        }
+    }
+    stages.light_residual_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
+
+    let prepared: Vec<std::sync::Mutex<Option<PreparedChunk>>> = prepared_slots
+        .into_iter()
+        .map(std::sync::Mutex::new)
+        .collect();
 
     let decoded = crate::parallel::try_map_indexed(n_chunks, threads, |gci| {
         let prepared = prepared[gci].lock().unwrap().take().ok_or_else(bad)?;
@@ -5265,6 +5505,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         checked_nbt_len(&chunks[gci], nbt)
     })?;
     stats.nbt_bytes = decoded.iter().map(|nbt| nbt.len()).sum();
+    stages.nbt_rebuild_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    lap = Instant::now();
 
     crate::parallel::try_map_indexed(n_regions, threads, |ri| {
         let reg = &regions[ri];
@@ -5280,6 +5522,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     })?;
 
     stats.decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    stages.region_write_ms = lap.elapsed().as_secs_f64() * 1000.0;
+    stats.stages = stages;
     Ok(stats)
 }
 
@@ -5404,6 +5648,8 @@ pub struct VerifyReport {
     pub metadata_raw_bytes: usize,
     pub metadata_bytes: usize,
     pub metadata_coder: u8,
+    /// Decode-side wall-clock breakdown of the non-voxel-PAQ stages.
+    pub stages: StageTimes,
     pub search_candidates: Vec<CandidateStat>,
     pub winner_distribution: Vec<WinnerStat>,
 }
@@ -5467,6 +5713,7 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
         metadata_raw_bytes: s.metadata_raw_bytes,
         metadata_bytes: s.metadata_bytes,
         metadata_coder: s.metadata_coder,
+        stages: d.stages.clone(),
         search_candidates: s.search_candidates.clone(),
         winner_distribution: s.winner_distribution.clone(),
         files: cmp.files,
@@ -5876,17 +6123,17 @@ mod tests {
             ]);
             nbt::write_named(&mut raw, "", &root);
         }
-        let (code, z, token_len) = encode_skeleton_stream(&raw).unwrap();
+        let (code, z, token_len) = encode_skeleton_stream(&raw, 4).unwrap();
         assert_eq!(decode_skeleton(code, raw.len(), &z).unwrap(), raw);
         assert_eq!(code, 3, "NBT token stream should win on this input");
         assert!(token_len > 0);
 
         // The xz-only fallback stays decodable.
-        let xz = encode_skeleton_xz(&raw).unwrap();
+        let xz = encode_skeleton_xz_mt(&raw, 1).unwrap();
         assert_eq!(decode_skeleton(2, raw.len(), &xz).unwrap(), raw);
 
         // Non-NBT data falls back to raw xz.
-        let (code, z, token_len) = encode_skeleton_stream(b"not an nbt stream").unwrap();
+        let (code, z, token_len) = encode_skeleton_stream(b"not an nbt stream", 4).unwrap();
         assert_eq!(code, 2);
         assert_eq!(token_len, 0);
         assert_eq!(

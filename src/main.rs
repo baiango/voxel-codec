@@ -43,6 +43,27 @@ fn coder_name(o: Options) -> String {
     format!("{scope}; xz skeleton")
 }
 
+fn report_stages(stages: &voxel_codec::codec::StageTimes) {
+    let rows = [
+        ("metadata", stages.metadata_ms),
+        ("skeleton", stages.skeleton_ms),
+        ("palette", stages.palette_ms),
+        ("biome", stages.biome_ms),
+        ("palette index", stages.palette_index_ms),
+        ("biome index", stages.biome_index_ms),
+        ("recompute", stages.recompute_ms),
+        ("heightmap res", stages.heightmap_residual_ms),
+        ("light res", stages.light_residual_ms),
+        ("nbt rebuild", stages.nbt_rebuild_ms),
+        ("region write", stages.region_write_ms),
+    ];
+    for (name, ms) in rows {
+        if ms > 0.0 {
+            println!("  stage {:<14} {:>8.0} ms", name, ms);
+        }
+    }
+}
+
 fn report(stats: &Stats, opts: Options) {
     println!("coder             {}", coder_name(opts));
     println!(
@@ -194,6 +215,7 @@ fn report(stats: &Stats, opts: Options) {
     if stats.decode_ms > 0.0 {
         println!("decode            {:.0} ms", stats.decode_ms);
     }
+    report_stages(&stats.stages);
 }
 
 fn write_csv(path: &Option<PathBuf>, rec: &voxel_codec::csv::Record<'_>) {
@@ -605,6 +627,7 @@ fn main() -> ExitCode {
                 }
                 println!("NBT decompressed  {}", human(s.nbt_bytes));
                 println!("decode            {:.0} ms", s.decode_ms);
+                report_stages(&s.stages);
                 write_csv(
                     &csv_path,
                     &voxel_codec::csv::Record::from_stats(
@@ -772,6 +795,7 @@ fn main() -> ExitCode {
                 );
                 println!("encode            {:.0} ms", r.encode_ms);
                 println!("decode            {:.0} ms", r.decode_ms);
+                report_stages(&r.stages);
                 println!("verify wall       {:.0} ms", r.compare_ms);
                 write_csv(
                     &csv_path,

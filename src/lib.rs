@@ -7,6 +7,8 @@ pub mod greedy;
 pub mod hres;
 pub mod huff;
 pub mod lres;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub mod metal;
 pub mod nbt;
 pub mod ntok;
 pub mod palette;
