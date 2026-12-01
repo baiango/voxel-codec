@@ -899,6 +899,45 @@ fn palette_split_preserves_exact_key_order() {
 }
 
 #[test]
+fn block_aware_palette_round_trips_modded_and_nonstandard_names() {
+    // Four palettes cycled across many sections so the block-aware transform
+    // clearly wins. They cover modded names, duplicate entries, two property
+    // orders of the same state, and strings that the tokenizer must escape.
+    let palettes: [&[&str]; 4] = [
+        &[
+            "minecraft:stone",
+            "minecraft:stone",
+            "minecraft:dirt",
+            "minecraft:stone",
+        ],
+        &[
+            "somemod:strange_block[weird.key=some/value,other=has:colon]",
+            "minecraft:air",
+        ],
+        &[
+            "minecraft:oak_stairs[facing=north,half=bottom]",
+            "minecraft:oak_stairs[half=bottom,facing=north]",
+            "minecraft:oak_stairs[facing=south]",
+        ],
+        &["minecraft:stone[]", "bareid_without_namespace"],
+    ];
+    let mut sections = Vec::new();
+    for k in 0..48usize {
+        let palette = palettes[k % palettes.len()];
+        let idx = palette_indices(palette.len(), k as u32);
+        sections.push(section((k % 24) as i8 - 12, palette, Some(&idx)));
+    }
+    let nbt = chunk_with_sections(sections);
+    let stats = pack_unpack_roundtrip("palette-block-modded", &nbt);
+    assert_eq!(
+        stats.palette_coder,
+        Some(codec::PaletteCoder::Ppmd7Block),
+        "block-aware transform should win on repeated palettes"
+    );
+    assert!(stats.palette_token_bytes > 0);
+}
+
+#[test]
 fn missing_block_states_round_trips_an_empty_palette_stream() {
     let nbt = nbt::write(&Document {
         root_name: String::new(),

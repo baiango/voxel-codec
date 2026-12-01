@@ -84,10 +84,16 @@ fn report(stats: &Stats, opts: Options) {
         println!("skeleton (NBT)    {}", human(stats.skeleton_bytes));
         println!("skeleton (coded)  {}", human(stats.skeleton_zlib_bytes));
         let palette_detail = if stats.palette_ppmd_order > 0 {
+            let token = if stats.palette_token_bytes > 0 {
+                format!(", token {}", human(stats.palette_token_bytes))
+            } else {
+                String::new()
+            };
             format!(
-                " order {}, mem {} MiB",
+                " order {}, mem {} MiB{}",
                 stats.palette_ppmd_order,
-                stats.palette_ppmd_mem / (1 << 20)
+                stats.palette_ppmd_mem / (1 << 20),
+                token
             )
         } else {
             String::new()
@@ -559,10 +565,16 @@ fn main() -> ExitCode {
                 println!("skeleton (NBT)    {}", human(r.skeleton_bytes));
                 println!("skeleton (coded)  {}", human(r.skeleton_zlib_bytes));
                 let palette_detail = if r.palette_ppmd_order > 0 {
+                    let token = if r.palette_token_bytes > 0 {
+                        format!(", token {}", human(r.palette_token_bytes))
+                    } else {
+                        String::new()
+                    };
                     format!(
-                        " order {}, mem {} MiB",
+                        " order {}, mem {} MiB{}",
                         r.palette_ppmd_order,
-                        r.palette_ppmd_mem / (1 << 20)
+                        r.palette_ppmd_mem / (1 << 20),
+                        token
                     )
                 } else {
                     String::new()

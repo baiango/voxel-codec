@@ -9,7 +9,8 @@ with contexts taken from the actual 3-D neighbours (left, below, back), so
 stone next to stone is predicted as stone instead of being rediscovered from a
 byte history. The default scope is one model per Minecraft chunk; the remaining
 NBT skeleton is xz -9e, while the block-state palettes move to a dedicated
-PPMd7 stream (order 32, 7-Zip reduced memory). With the GPU per-chunk config
+PPMd7 stream (order 32, 7-Zip reduced memory) over a block-aware token transform.
+With the GPU per-chunk config
 search on `New World` that is **13.61 MB** before heightmap omission (that
 configuration was not re-measured here); the fixed default model is **12.35 MB**
 on the CPU after heightmap residual coding, down from 13.55 MB, against
@@ -341,6 +342,50 @@ The palette stream is 37,837 B smaller than its xz-coded v18 form, and the whole
 archive is **45,912 B smaller (3.88%)**. `verify` reported **0 mismatches**.
 The full/large-world v19 benchmark is not claimed here.
 
+#### Block-aware PPMd palette transform (archive v20)
+
+v19 fed the raw named `block_states` bytes to PPMd7. v20 first rewrites them
+into a token stream (`src/palette.rs`): every block-state string is split into
+namespace, block id, property keys and property values plus the
+`ns:id[k=v,...]` shape; global dictionaries for namespaces, block ids, property
+keys and property values replace the repeated strings with varint ids, and the
+palette list element type, compound field order and `__data_vpaq` sentinel
+become small shape tokens.
+
+Exactness is enforced twice. A string is tokenized only when re-joining its
+parts reproduces it exactly, so modded names, duplicate entries, arbitrary
+property order and nonstandard strings fall through to literal tokens instead of
+being normalised. Encode also re-parses the whole stream and verifies that
+re-serialising every tag reproduces the input byte for byte, otherwise the
+transform is skipped. Decode rebuilds the exact tag trees through
+`nbt::write_named`, so the palette stream and palette order are unchanged.
+
+The token stream goes to the same `ppmd-rust` PPMd7 coder with the same order 32
+and reduced memory. Pack tries generic PPMd7, the block transform and xz and
+writes the smallest; decode supports all three coders, so generic PPMd and xz
+remain the fallbacks.
+
+Measurements (CPU, order 32, byte-exact decode) on five region files:
+
+| input | raw | generic PPMd7 | block PPMd7 | margin |
+|---|---:|---:|---:|---:|
+| `r.0.0.mca` | 3,237,643 B | 44,099 B | **43,977 B** | 122 B (0.28%) |
+| `r.-1.0.mca` | 758,463 B | 8,931 B | **8,770 B** | 161 B (1.80%) |
+| `r.-1.-1.mca` | 1,878,610 B | 25,633 B | **25,457 B** | 176 B (0.69%) |
+| `r.1.0.mca` | 5,727,283 B | 79,012 B | **78,185 B** | 827 B (1.05%) |
+| `r.0.-1.mca` | 6,957,700 B | 103,613 B | **101,433 B** | 2,180 B (2.10%) |
+
+The transform wins on every region file tried. On `r.0.0.mca` the archive is
+1,138,043 B versus 1,138,157 B for v19: 114 B smaller (122 B off the palette,
+minus 8 B for the stored token length). `verify` reported **0 mismatches**. Encoding
+and decoding are also faster because PPMd sees a smaller stream: on `r.0.0` the
+palette coder took 42.6/39.6 ms (generic) versus 29.3/29.4 ms (token).
+
+```sh
+cargo run --release --bin palbench -- \
+  "worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca" ...
+```
+
 #### One CPU thread vs one CUDA thread (voxel-PAQ)
 
 `thrbench` encodes the same chunks with one pinned CPU thread and one CUDA thread
@@ -651,7 +696,7 @@ rows from the actual CUDA search. The 32-candidate measurement on
 ## Archive format
 
 ```
-VOXC, version 19
+VOXC, version 20
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz
 vpaq params         count, then per model: table_bits, table_shift,
@@ -662,8 +707,10 @@ chunks              local index, original compression, flags u8
                     bit 7 light residual present),
                     NBT length, skeleton length, palette entry count u16
 skeleton            non-palette skeleton: raw length, coded length, bytes
-palette             coder u8 (0 = PPMd7, 1 = xz), order u32, memory u32,
-                    raw length, coded length, bytes
+palette             coder u8 (0 = PPMd7, 1 = xz, 2 = PPMd7 over the
+                    block-aware token stream), order u32, memory u32,
+                    raw length, token length (0 for coders 0/1),
+                    coded length, bytes
 heightmaps          zlib-compressed table: key count, then per key
                     u16 length, bytes, u8 type mask
 heightmap residual  raw length, coded length, PAQ bytes; per chunk with a

@@ -49,7 +49,7 @@ use crate::region::{self, Header, OutChunk};
 use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS, FLAG_BLOCK_CLASS};
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 19;
+const VERSION: u8 = 20;
 const VPAQ: &str = "__data_vpaq";
 
 /// 7-Zip's PPMd ultra preset uses order 32. Its `CEncProps::Normalize`
@@ -133,13 +133,17 @@ pub enum SkeletonCoder {
     Xz,
 }
 
-/// Coder used for the dedicated palette/block-state stream. PPMd7 is the
-/// primary choice; xz is the fallback when PPMd is unavailable or does not
-/// produce a smaller stream.
+/// Coder used for the dedicated palette/block-state stream. PPMd7 over the
+/// block-aware token stream is the primary choice; generic PPMd7 over the raw
+/// stream and xz are fallbacks when they produce a smaller stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteCoder {
+    /// Generic PPMd7 over the raw concatenated `block_states` tags.
     Ppmd7,
+    /// xz over the raw stream.
     Xz,
+    /// PPMd7 over the block-aware token stream (see `palette.rs`).
+    Ppmd7Block,
 }
 
 impl PaletteCoder {
@@ -147,6 +151,7 @@ impl PaletteCoder {
         match self {
             PaletteCoder::Ppmd7 => "ppmd7",
             PaletteCoder::Xz => "xz",
+            PaletteCoder::Ppmd7Block => "ppmd7+block",
         }
     }
 }
@@ -224,6 +229,8 @@ pub struct Stats {
     pub palette_raw_bytes: usize,
     /// Coded dedicated palette stream.
     pub palette_stream_bytes: usize,
+    /// Size of the block-aware token stream fed to PPMd7 (zero when unused).
+    pub palette_token_bytes: usize,
     /// Coder chosen for the palette stream.
     pub palette_coder: Option<PaletteCoder>,
     /// PPMd7 order and reduced memory actually used (zero for xz fallback).
@@ -626,16 +633,11 @@ fn plan_section(section: &mut Tag, interner: &mut Interner) -> Option<Vec<Box3>>
     Some(boxes)
 }
 
-fn plan_vpaq(
-    section: &mut Tag,
-    model: &mut crate::vpaq::VoxelModel,
-    enc: &mut RangeEncoder,
-    below: Option<&Layer>,
-) -> Option<Layer> {
-    let bc = section.get_mut("block_states")?;
-    let Tag::Compound(items) = bc else {
-        return None;
-    };
+/// Decide whether a section's `block_states.data` long array can be moved to the
+/// voxel stream. Returns the data field index, the unpacked indices, the index
+/// bit width and the palette length. `plan_vpaq` and the palette-stream
+/// benchmark both use this so they replace exactly the same sections.
+fn section_data_index(items: &[(String, Tag)]) -> Option<(usize, [u8; VOL], u32, usize)> {
     let palette_list = match items
         .iter()
         .find(|(k, _)| k == "palette")
@@ -667,6 +669,29 @@ fn plan_vpaq(
     if pack_indices(&indices, bits) != *data {
         return None;
     }
+    Some((data_idx, indices, bits, palette_len))
+}
+
+fn plan_vpaq(
+    section: &mut Tag,
+    model: &mut crate::vpaq::VoxelModel,
+    enc: &mut RangeEncoder,
+    below: Option<&Layer>,
+) -> Option<Layer> {
+    let bc = section.get_mut("block_states")?;
+    let Tag::Compound(items) = bc else {
+        return None;
+    };
+    let (data_idx, indices, _bits, palette_len) = section_data_index(items)?;
+    let palette_list = match items
+        .iter()
+        .find(|(k, _)| k == "palette")
+        .map(|(_, v)| v)
+        .and_then(Tag::as_list)
+    {
+        Some(p) => p,
+        None => return None,
+    };
     let classes = if model.params().flags & FLAG_BLOCK_CLASS != 0 {
         palette_classes(palette_list)
     } else {
@@ -1257,6 +1282,109 @@ fn decode_palette_xz(data: &[u8], raw_len: usize) -> io::Result<Vec<u8>> {
         return Err(bad());
     }
     Ok(out)
+}
+
+/// Rebuild the exact raw palette stream that `pack` hands to the palette coder,
+/// without running the (slow) voxel encoder. The `block_states.data` long array
+/// is replaced by the `__data_vpaq` sentinel under the same predicate `plan_vpaq`
+/// uses, so this produces the byte-identical stream. Used by `palbench` and the
+/// palette tests.
+pub fn palette_stream(input: &Path) -> io::Result<Vec<u8>> {
+    let paths = if input.is_file() {
+        vec![input.to_path_buf()]
+    } else {
+        region_paths(&region_dir(input)?)?
+    };
+    let mut out = Vec::new();
+    for path in &paths {
+        let raw = region::read_region(path)?;
+        for chunk in raw.chunks {
+            let Ok(mut doc) = nbt::parse(&chunk.nbt) else {
+                continue;
+            };
+            if nbt::write(&doc) != chunk.nbt {
+                continue;
+            }
+            if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
+                for section in sections {
+                    if let Some(Tag::Compound(items)) = section.get_mut("block_states") {
+                        if let Some((data_idx, _, _, _)) = section_data_index(items) {
+                            items[data_idx] = (VPAQ.to_string(), Tag::Byte(0));
+                        }
+                    }
+                }
+            }
+            let (_, _, palettes) = write_skeleton_categorized(&doc);
+            for palette in palettes {
+                out.extend_from_slice(&palette);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Result of the palette transform benchmark on one input.
+#[derive(Default, Clone, Debug)]
+pub struct PaletteBench {
+    pub raw_bytes: usize,
+    pub order: u32,
+    pub mem: u32,
+    /// Generic PPMd7 over the raw palette stream (the current baseline).
+    pub generic_bytes: usize,
+    pub generic_encode_ms: f64,
+    pub generic_decode_ms: f64,
+    pub generic_ok: bool,
+    /// Block-aware transform size before and after PPMd7.
+    pub block_raw_bytes: usize,
+    pub block_bytes: usize,
+    pub block_encode_ms: f64,
+    pub block_decode_ms: f64,
+    pub block_ok: bool,
+    /// xz over the raw stream, kept as the fallback reference.
+    pub xz_bytes: usize,
+}
+
+/// Time PPMd7 over the raw palette stream and over the block-aware token stream
+/// on one input, decoding both to confirm a byte-exact round trip.
+pub fn bench_palette(input: &Path) -> io::Result<PaletteBench> {
+    let raw = palette_stream(input)?;
+    let order = PALETTE_PPMD_ORDER;
+    let mem = palette_ppmd_mem(raw.len());
+    let mut bench = PaletteBench {
+        raw_bytes: raw.len(),
+        order,
+        mem,
+        ..PaletteBench::default()
+    };
+    if raw.is_empty() {
+        return Ok(bench);
+    }
+
+    let t = Instant::now();
+    let generic = encode_palette_ppmd(&raw, order, mem)?;
+    bench.generic_encode_ms = t.elapsed().as_secs_f64() * 1000.0;
+    bench.generic_bytes = generic.len();
+    let t = Instant::now();
+    let back = decode_palette_ppmd(&generic, order, mem, raw.len())?;
+    bench.generic_decode_ms = t.elapsed().as_secs_f64() * 1000.0;
+    bench.generic_ok = back == raw;
+
+    if let Some(token) = crate::palette::encode(&raw) {
+        bench.block_raw_bytes = token.len();
+        let t = Instant::now();
+        let coded = encode_palette_ppmd(&token, order, mem)?;
+        bench.block_encode_ms = t.elapsed().as_secs_f64() * 1000.0;
+        bench.block_bytes = coded.len();
+        let t = Instant::now();
+        let token_back = decode_palette_ppmd(&coded, order, mem, token.len())?;
+        bench.block_decode_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let raw_back = crate::palette::decode(&token_back)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        bench.block_ok = raw_back == raw;
+    }
+
+    bench.xz_bytes = encode_palette_xz(&raw)?.len();
+    Ok(bench)
 }
 
 /// Per-block-state bitmask of the heightmap types the block satisfies. Bit
@@ -3678,22 +3806,44 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     }
 
     // The palette/block-state stream gets PPMd7 order 32 with 7-Zip's reduced
-    // memory. Keep xz as the fallback when PPMd errors or does not win.
+    // memory. Try the block-aware token transform with the same order/memory
+    // as generic PPMd, and keep generic PPMd and xz as fallbacks; the smallest
+    // coded stream wins.
     stats.palette_raw_bytes = palette_blob.len();
-    let (palette_coder, palette_z, palette_order, palette_mem) = if palette_blob.is_empty() {
-        (PaletteCoder::Xz, Vec::new(), 0, 0)
-    } else {
-        let mem = palette_ppmd_mem(palette_blob.len());
-        let ppmd = encode_palette_ppmd(&palette_blob, PALETTE_PPMD_ORDER, mem);
-        let xz = encode_palette_xz(&palette_blob)?;
-        match ppmd {
-            Ok(ppmd) if ppmd.len() < xz.len() => {
-                (PaletteCoder::Ppmd7, ppmd, PALETTE_PPMD_ORDER, mem)
+    let (palette_coder, palette_z, palette_order, palette_mem, palette_token_len) =
+        if palette_blob.is_empty() {
+            (PaletteCoder::Xz, Vec::new(), 0, 0, 0)
+        } else {
+            let mem = palette_ppmd_mem(palette_blob.len());
+            let ppmd = encode_palette_ppmd(&palette_blob, PALETTE_PPMD_ORDER, mem);
+            let block = crate::palette::encode(&palette_blob)
+                .and_then(|token| {
+                    let coded = encode_palette_ppmd(&token, PALETTE_PPMD_ORDER, mem).ok()?;
+                    Some((coded, token.len()))
+                });
+            let xz = encode_palette_xz(&palette_blob)?;
+
+            let mut best = (PaletteCoder::Xz, xz, 0u32, 0u32, 0usize);
+            if let Ok(ppmd) = ppmd {
+                if ppmd.len() < best.1.len() {
+                    best = (PaletteCoder::Ppmd7, ppmd, PALETTE_PPMD_ORDER, mem, 0);
+                }
             }
-            _ => (PaletteCoder::Xz, xz, 0, 0),
-        }
-    };
+            if let Some((coded, token_len)) = block {
+                if coded.len() < best.1.len() {
+                    best = (
+                        PaletteCoder::Ppmd7Block,
+                        coded,
+                        PALETTE_PPMD_ORDER,
+                        mem,
+                        token_len,
+                    );
+                }
+            }
+            best
+        };
     stats.palette_stream_bytes = palette_z.len();
+    stats.palette_token_bytes = palette_token_len;
     stats.palette_coder = Some(palette_coder);
     stats.palette_ppmd_order = palette_order;
     stats.palette_ppmd_mem = palette_mem;
@@ -3829,10 +3979,14 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     w.write_all(&[match palette_coder {
         PaletteCoder::Ppmd7 => 0,
         PaletteCoder::Xz => 1,
+        PaletteCoder::Ppmd7Block => 2,
     }])?;
     put_u32(&mut w, palette_order)?;
     put_u32(&mut w, palette_mem)?;
     put_u64(&mut w, palette_blob.len() as u64)?;
+    // Length of the token stream PPMd sees, before inverse transform. Zero for
+    // the raw-PPMd and xz coders.
+    put_u64(&mut w, palette_token_len as u64)?;
     put_u64(&mut w, palette_z.len() as u64)?;
     w.write_all(&palette_z)?;
 
@@ -4299,11 +4453,13 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let palette_coder = match r.u8()? {
         0 => PaletteCoder::Ppmd7,
         1 => PaletteCoder::Xz,
+        2 => PaletteCoder::Ppmd7Block,
         _ => return Err(bad()),
     };
     let palette_order = r.u32()?;
     let palette_mem = r.u32()?;
     let palette_raw_len = r.u64()? as usize;
+    let palette_token_len = r.u64()? as usize;
     let palette_z_len = r.u64()? as usize;
     let palette_z = r.take(palette_z_len)?;
     let palette_raw = if palette_raw_len == 0 {
@@ -4314,6 +4470,12 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                 decode_palette_ppmd(palette_z, palette_order, palette_mem, palette_raw_len)?
             }
             PaletteCoder::Xz => decode_palette_xz(palette_z, palette_raw_len)?,
+            PaletteCoder::Ppmd7Block => {
+                let token =
+                    decode_palette_ppmd(palette_z, palette_order, palette_mem, palette_token_len)?;
+                crate::palette::decode(&token)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            }
         }
     };
     if palette_raw.len() != palette_raw_len {
@@ -4478,6 +4640,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         chunks: n_chunks,
         palette_raw_bytes: palette_raw_len,
         palette_stream_bytes: palette_z_len,
+        palette_token_bytes: palette_token_len,
         palette_coder: Some(palette_coder),
         palette_ppmd_order: palette_order,
         palette_ppmd_mem: palette_mem,
@@ -4949,6 +5112,7 @@ pub struct VerifyReport {
     pub skeleton_zlib_bytes: usize,
     pub palette_raw_bytes: usize,
     pub palette_stream_bytes: usize,
+    pub palette_token_bytes: usize,
     pub palette_coder: Option<PaletteCoder>,
     pub palette_ppmd_order: u32,
     pub palette_ppmd_mem: u32,
@@ -5002,6 +5166,7 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
         skeleton_zlib_bytes: s.skeleton_zlib_bytes,
         palette_raw_bytes: s.palette_raw_bytes,
         palette_stream_bytes: s.palette_stream_bytes,
+        palette_token_bytes: s.palette_token_bytes,
         palette_coder: s.palette_coder,
         palette_ppmd_order: s.palette_ppmd_order,
         palette_ppmd_mem: s.palette_ppmd_mem,
@@ -5357,5 +5522,37 @@ mod tests {
         );
         let xz = encode_palette_xz(&data).unwrap();
         assert_eq!(decode_palette_xz(&xz, data.len()).unwrap(), data);
+    }
+
+    #[test]
+    fn palette_block_coder_round_trips() {
+        // A realistic repeated palette stream: the block-aware transform plus
+        // PPMd must decode byte-exactly and beat generic PPMd.
+        let mut data = Vec::new();
+        for _ in 0..200u32 {
+            let palette = Tag::List {
+                elem_type: nbt::TAG_STRING,
+                items: vec![
+                    Tag::Str("minecraft:oak_stairs[facing=north,half=bottom]".into()),
+                    Tag::Str("minecraft:stone".into()),
+                    Tag::Str("somemod:custom_block".into()),
+                ],
+            };
+            let fields = vec![
+                ("palette".to_string(), palette),
+                ("__data_vpaq".to_string(), Tag::Byte(0)),
+            ];
+            nbt::write_named(&mut data, "block_states", &Tag::Compound(fields));
+        }
+        let token = crate::palette::encode(&data).expect("transform");
+        let mem = palette_ppmd_mem(data.len());
+        let coded = encode_palette_ppmd(&token, PALETTE_PPMD_ORDER, mem).unwrap();
+        let token_back =
+            decode_palette_ppmd(&coded, PALETTE_PPMD_ORDER, mem, token.len()).unwrap();
+        let raw_back = crate::palette::decode(&token_back).unwrap();
+        assert_eq!(raw_back, data);
+
+        let generic = encode_palette_ppmd(&data, PALETTE_PPMD_ORDER, mem).unwrap();
+        assert!(coded.len() < generic.len(), "block transform should win here");
     }
 }

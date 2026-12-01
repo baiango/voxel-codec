@@ -8,6 +8,7 @@ pub mod huff;
 pub mod lres;
 pub mod nbt;
 pub mod paq;
+pub mod palette;
 pub mod parallel;
 pub mod region;
 pub mod vpaq;
