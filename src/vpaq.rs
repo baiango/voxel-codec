@@ -528,7 +528,10 @@ pub struct VpaqParams {
 impl Default for VpaqParams {
     fn default() -> Self {
         VpaqParams {
-            table_bits: 17,
+            // 2^13 is the measured sweet spot: smallest archives and the
+            // fastest CPU/CUDA runs. Smaller tables cost size quickly; larger
+            // ones only add reset traffic and latency.
+            table_bits: 13,
             ctx_mask: CTX_BITS,
             // The count-dependent rate makes a faster base shift profitable:
             // fresh slots start at 1 and confident ones settle at 3.
@@ -1344,10 +1347,7 @@ impl VoxelModel {
 /// entry is always the current default, so a search can never make things
 /// worse by picking an untried random mix.
 pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
-    let mut out = vec![VpaqParams {
-        table_bits: 14,
-        ..VpaqParams::default()
-    }];
+    let mut out = vec![VpaqParams::default()];
     let mut state = seed | 1;
     let mut next = || {
         state ^= state << 13;
@@ -1371,9 +1371,8 @@ pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
         }
         let p = VpaqParams {
             // Search caps tables at 15 bits so one SM can run several
-            // independent configurations; larger tables are still valid in
-            // archives produced by hand.
-            table_bits: [13, 14, 15, 15][(next() % 4) as usize],
+            // independent configurations; 2^13 is the default.
+            table_bits: [12, 13, 13, 14, 15][(next() % 5) as usize],
             ctx_mask,
             table_shift: (1 + next() % 7) as u8,
             weight_shift: (9 + next() % 8) as u8,

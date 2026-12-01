@@ -11,11 +11,8 @@ byte history. The default scope is one model per Minecraft chunk; the remaining
 NBT skeleton is xz -9e (over an NBT token stream when that is smaller), while
 the block-state palettes and section biomes move to dedicated PPMd7 streams
 (order 32, 7-Zip reduced memory) over block-aware and biome-aware token transforms.
-With the GPU per-chunk config
-search on `New World` that is **13.61 MB** before heightmap omission (that
-configuration was not re-measured here); the fixed default model is **12.35 MB**
-on the CPU after heightmap residual coding, down from 13.55 MB, against
-32.49 MB of Minecraft zlib payloads and 52.59 MB of `.mca` files. Standard
+On `New World` the default archive is **10.83 MB** against 32.49 MB of
+Minecraft zlib payloads and 52.59 MB of `.mca` files, verified byte-exact. Standard
 heightmaps and section light arrays are recomputed from decoded blocks; only a
 coded residual is kept.
 
@@ -597,7 +594,7 @@ region-file round-trips.
 
 The measurement encoded the same chunks with one pinned CPU thread and one CUDA
 thread (`vpaq_bench_kernel<<<1,1>>>`) using the v18 default voxel model
-(`table_bits=17`, `flags=60`) and the identical per-section arrays from
+(`table_bits=17` at the time, `flags=60`) and the identical per-section arrays from
 `codec::collect_vpaq_chunk`. Twelve chunks spread over `r.0.0.mca` (585,728
 voxels) were timed for 1 warmup + 5 iterations after excluding allocation and
 copies. On an RTX 3070 one CUDA thread is **11.57x slower per voxel** than one
@@ -690,7 +687,7 @@ independently chooses a random number of context models from 1 to 16, so the
 search covers small and large models in the same pass. The model family runs
 out of useful diversity well before 17k configs; 16 already produces only a
 handful of distinct winners. Search models use up to 2^15 tables; the fixed
-baseline keeps up to 2^17 and wins per chunk whenever the tuned stream is not
+baseline keeps the same model and wins per chunk whenever the tuned stream is not
 smaller. The per-chunk parameter table costs a few tens of KB, so the archive
 can still be slightly larger than the fixed-model archive even when every tuned
 stream is no worse.

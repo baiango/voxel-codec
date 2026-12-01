@@ -28,7 +28,7 @@ by 7,975 B (0.074%) and 18.5 s of encode.
 
 All rows 0 mismatches.
 
-## Region r.0.0.mca, CUDA (RTX 4070 Ti SUPER, one device)
+## Region r.0.0.mca, CUDA (RTX 3070, one device)
 
 | table bits | encode | decode | mismatches |
 |---:|---:|---:|---:|
