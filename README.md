@@ -174,23 +174,23 @@ archive has no chunk-level parallelism by definition.
 
 ### Skeleton composition and heightmap omission
 
-The packer records the NBT skeleton's bytes by top-level field category. `coded`
-is each category compressed on its own with the same coder as the skeleton
-(`xz -9e` by default), so the sum is a composition estimate rather than the
-single skeleton stream's size. Raw category bytes sum to the skeleton exactly.
+The packer records the NBT skeleton's xz-coded bytes by top-level field
+category. Each category is compressed on its own with the same coder as the
+skeleton stream (`xz -9e` by default), so the sum is a composition estimate;
+the archive itself uses one skeleton stream.
 
 Full world (`New World`, 7,314 chunks, fixed default model, CPU, xz skeleton):
 
-| category | raw | coded |
-|---|---:|---:|
-| palette / `block_states` | 31.34 MB | 709.0 KB |
-| biomes | 9.48 MB | 111.7 KB |
-| heightmaps | 280.3 KB | 42.4 KB |
-| block light | 36.22 MB | 831.8 KB |
-| sky light | 30.71 MB | 668.4 KB |
-| block entities | 1.22 MB | 43.5 KB |
-| entities | 58.6 KB | 580 B |
-| other | 18.49 MB | 631.9 KB |
+| category | xz-coded |
+|---|---:|
+| palette / `block_states` | 709.0 KB |
+| biomes | 111.7 KB |
+| heightmaps | 42.4 KB |
+| block light | 831.8 KB |
+| sky light | 668.4 KB |
+| block entities | 43.5 KB |
+| entities | 580 B |
+| other | 631.9 KB |
 | **skeleton total** | **127.82 MB** | **3.41 MB** |
 
 `r.0.0.mca` (794 chunks): 14.42 MB raw / 416.5 KB coded skeleton; heightmaps
