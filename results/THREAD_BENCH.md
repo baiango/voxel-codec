@@ -9,8 +9,8 @@ Both encoders used the **v18 voxel-PAQ default model** and the same section
 arrays: `table_bits=17` (2^17 entries per context table), `ctx_mask=0xffff`,
 `table_shift=1`, `weight_shift=13`, `weight_init=8192`, `flags=60`
 (counts + tags + indirect + occupancy). The model parameters are the v18
-defaults; the surrounding tree also carries an unrelated palette-stream
-experiment, which does not change the voxel model or these parameters.
+defaults; the surrounding palette-stream work (archive v19) changes only the NBT
+container, not the voxel model or these parameters.
 
 ## Headline
 
