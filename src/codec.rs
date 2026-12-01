@@ -50,7 +50,7 @@ use crate::region::{self, Header, OutChunk};
 use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS, FLAG_BLOCK_CLASS};
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 22;
+const VERSION: u8 = 23;
 const VPAQ: &str = "__data_vpaq";
 
 /// 7-Zip's PPMd ultra preset uses order 32. Its `CEncProps::Normalize`
@@ -249,6 +249,9 @@ pub struct Stats {
     pub on_disk_payload: usize,
     pub skeleton_bytes: usize,
     pub skeleton_zlib_bytes: usize,
+    /// Size of the NBT token stream when the skeleton uses `xz + ntok`
+    /// (zero when raw xz, zlib or PAQ is used).
+    pub skeleton_token_bytes: usize,
     /// Raw dedicated palette stream: concatenated named `block_states` tags.
     pub palette_raw_bytes: usize,
     /// Coded dedicated palette stream.
@@ -1325,6 +1328,38 @@ fn encode_palette_xz(data: &[u8]) -> io::Result<Vec<u8>> {
     let mut enc = XzEncoder::new_stream(Vec::new(), stream);
     enc.write_all(data)?;
     enc.finish()
+}
+
+/// xz -9e for the skeleton stream (raw or NBT-tokenised).
+fn encode_skeleton_xz(data: &[u8]) -> io::Result<Vec<u8>> {
+    encode_palette_xz(data)
+}
+
+/// Encode a skeleton blob for `--skeleton xz`: try raw `xz -9e` and the NBT
+/// token stream (`src/ntok.rs`) followed by `xz -9e`, keep the smaller, and
+/// return `(coder code, bytes, token length)`. Code 2 is raw xz, code 3 is
+/// xz + ntok; both are exact.
+fn encode_skeleton_stream(raw: &[u8]) -> io::Result<(u8, Vec<u8>, usize)> {
+    let xz = encode_skeleton_xz(raw)?;
+    if let Some(token) = crate::ntok::encode(raw) {
+        let token_z = encode_skeleton_xz(&token)?;
+        if token_z.len() < xz.len() {
+            return Ok((3, token_z, token.len()));
+        }
+    }
+    Ok((2, xz, 0))
+}
+
+fn decode_skeleton_stream(code: u8, z: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    XzDecoder::new(z).read_to_end(&mut out)?;
+    if code == 3 {
+        out =
+            crate::ntok::decode(&out).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    } else if code != 2 {
+        return Err(bad());
+    }
+    Ok(out)
 }
 
 fn decode_palette_xz(data: &[u8], raw_len: usize) -> io::Result<Vec<u8>> {
@@ -3949,25 +3984,20 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     stats.vpaq_stream_bytes = vpaq_streams.iter().map(|s| s.len()).sum();
 
     // Compress the non-palette skeleton as one stream so chunks and regions
-    // share context.
+    // share context. With `--skeleton xz`, also try the NBT token transform
+    // (`src/ntok.rs`) and keep whichever xz stream is smaller. The archive
+    // stores which one was used, so raw xz remains a decode fallback.
     let skeleton_raw_len = skeleton_blob.len();
-    let skeleton_z = match opts.skeleton {
+    let (skeleton_coder, skeleton_z, skeleton_token_len) = match opts.skeleton {
         SkeletonCoder::Zlib => {
             let mut z = ZlibEncoder::new(Vec::new(), Compression::new(9));
             z.write_all(&skeleton_blob)?;
-            z.finish()?
+            (0u8, z.finish()?, 0usize)
         }
-        SkeletonCoder::Paq => crate::paq::encode_stream(&skeleton_blob),
-        SkeletonCoder::Xz => {
-            // xz -9e: the extreme preset is what makes the long light matches
-            // across chunks pay off.
-            let stream =
-                Stream::new_easy_encoder(9 | (1 << 31), Check::Crc64).map_err(io::Error::other)?;
-            let mut enc = XzEncoder::new_stream(Vec::new(), stream);
-            enc.write_all(&skeleton_blob)?;
-            enc.finish()?
-        }
+        SkeletonCoder::Paq => (1u8, crate::paq::encode_stream(&skeleton_blob), 0usize),
+        SkeletonCoder::Xz => encode_skeleton_stream(&skeleton_blob)?,
     };
+    stats.skeleton_token_bytes = skeleton_token_len;
     stats.skeleton_zlib_bytes = skeleton_z.len();
     let cat_coded = crate::parallel::try_map_indexed(SKEL_CATEGORIES, opts.threads, |cat| {
         coded_category_size(&skeleton_blob, &skel_cat_ranges[cat], opts.skeleton)
@@ -4155,11 +4185,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         PaqScope::Chunk => 0,
         PaqScope::Region => 1,
     }])?;
-    w.write_all(&[match opts.skeleton {
-        SkeletonCoder::Zlib => 0,
-        SkeletonCoder::Paq => 1,
-        SkeletonCoder::Xz => 2,
-    }])?;
+    w.write_all(&[skeleton_coder])?;
     write_vpaq_params(&mut w, &vpaq_archive_params)?;
 
     put_u32(&mut w, regions.len() as u32)?;
@@ -4642,12 +4668,10 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         1 => PaqScope::Region,
         _ => return Err(bad()),
     };
-    let skeleton_coder = match r.u8()? {
-        0 => SkeletonCoder::Zlib,
-        1 => SkeletonCoder::Paq,
-        2 => SkeletonCoder::Xz,
-        _ => return Err(bad()),
-    };
+    let skeleton_coder = r.u8()?;
+    if skeleton_coder > 3 {
+        return Err(bad());
+    }
     let vpaq_params = read_vpaq_params(&mut r)?;
 
     let n_regions = r.u32()? as usize;
@@ -4698,17 +4722,14 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let skel_z_len = r.u64()? as usize;
     let skel_z = r.take(skel_z_len)?;
     let skeleton = match skeleton_coder {
-        SkeletonCoder::Zlib => {
+        0 => {
             let mut v = Vec::new();
             ZlibDecoder::new(skel_z).read_to_end(&mut v)?;
             v
         }
-        SkeletonCoder::Paq => crate::paq::decode_stream(skel_z, skel_raw_len),
-        SkeletonCoder::Xz => {
-            let mut v = Vec::new();
-            XzDecoder::new(skel_z).read_to_end(&mut v)?;
-            v
-        }
+        1 => crate::paq::decode_stream(skel_z, skel_raw_len),
+        2 | 3 => decode_skeleton_stream(skeleton_coder, skel_z)?,
+        _ => return Err(bad()),
     };
 
     let palette_coder = match r.u8()? {
@@ -5517,6 +5538,7 @@ pub struct VerifyReport {
     pub archive_bytes: usize,
     pub skeleton_bytes: usize,
     pub skeleton_zlib_bytes: usize,
+    pub skeleton_token_bytes: usize,
     pub palette_raw_bytes: usize,
     pub palette_stream_bytes: usize,
     pub palette_token_bytes: usize,
@@ -5579,6 +5601,7 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
         archive_bytes: s.archive_bytes,
         skeleton_bytes: s.skeleton_bytes,
         skeleton_zlib_bytes: s.skeleton_zlib_bytes,
+        skeleton_token_bytes: s.skeleton_token_bytes,
         palette_raw_bytes: s.palette_raw_bytes,
         palette_stream_bytes: s.palette_stream_bytes,
         palette_token_bytes: s.palette_token_bytes,
@@ -5978,6 +6001,71 @@ mod tests {
         assert!(
             coded.len() < generic.len(),
             "block transform should win here"
+        );
+    }
+
+    #[test]
+    fn skeleton_ntok_xz_round_trips() {
+        // A synthetic skeleton with the repeating keys, strings and section
+        // placeholders of real chunks. The token stream should win, but the
+        // contract under test is exact round-trip and a raw-xz fallback.
+        let mut raw = Vec::new();
+        for i in 0..400i32 {
+            let root = Tag::Compound(vec![
+                ("DataVersion".into(), Tag::Int(5023)),
+                ("xPos".into(), Tag::Int(i)),
+                ("zPos".into(), Tag::Int(-i)),
+                ("yPos".into(), Tag::Int(-4)),
+                ("Status".into(), Tag::Str("minecraft:full".into())),
+                ("LastUpdate".into(), Tag::Long(1_234_567_890 + i as i64)),
+                (
+                    "sections".into(),
+                    Tag::List {
+                        elem_type: nbt::TAG_COMPOUND,
+                        items: (0..24)
+                            .map(|y| {
+                                Tag::Compound(vec![
+                                    ("Y".into(), Tag::Byte(y as i8 - 4)),
+                                    ("block_states".into(), Tag::Compound(vec![])),
+                                    ("biomes".into(), Tag::Compound(vec![])),
+                                ])
+                            })
+                            .collect(),
+                    },
+                ),
+                (
+                    "block_entities".into(),
+                    Tag::List {
+                        elem_type: nbt::TAG_COMPOUND,
+                        items: vec![],
+                    },
+                ),
+                (
+                    "entities".into(),
+                    Tag::List {
+                        elem_type: nbt::TAG_COMPOUND,
+                        items: vec![],
+                    },
+                ),
+            ]);
+            nbt::write_named(&mut raw, "", &root);
+        }
+        let (code, z, token_len) = encode_skeleton_stream(&raw).unwrap();
+        assert_eq!(decode_skeleton_stream(code, &z).unwrap(), raw);
+        assert_eq!(code, 3, "NBT token stream should win on this input");
+        assert!(token_len > 0);
+
+        // The xz-only fallback stays decodable.
+        let xz = encode_skeleton_xz(&raw).unwrap();
+        assert_eq!(decode_skeleton_stream(2, &xz).unwrap(), raw);
+
+        // Non-NBT data falls back to raw xz.
+        let (code, z, token_len) = encode_skeleton_stream(b"not an nbt stream").unwrap();
+        assert_eq!(code, 2);
+        assert_eq!(token_len, 0);
+        assert_eq!(
+            decode_skeleton_stream(code, &z).unwrap(),
+            b"not an nbt stream"
         );
     }
 }

@@ -1096,3 +1096,36 @@ fn biome_runs_checkerboards_and_repeated_palettes_round_trip() {
     assert!(stats.biome_stream_bytes > 0);
     assert!(stats.biome_coder.is_some());
 }
+
+#[test]
+fn nbt_token_skeleton_archive_round_trips() {
+    // Enough repeated chunks that the NBT token stream beats raw xz on the
+    // skeleton, so the archive really stores coder 3 (xz + ntok).
+    let dir = tmp("skeleton-ntok-in");
+    let nbt = chunk_nbt();
+    let indices: Vec<u16> = (0..256).collect();
+    write_multi_region(&dir.join("r.0.0.mca"), 7, &nbt, &indices);
+    let archive = dir.join("skeleton-ntok.voxc");
+    let out = tmp("skeleton-ntok-out");
+    let opts = Options {
+        paq_scope: PaqScope::Chunk,
+        skeleton: SkeletonCoder::Xz,
+        gpu: false,
+        vpaq_params: voxel_codec::vpaq::VpaqParams::default(),
+        vpaq_search: 0,
+        vpaq_search_chunks: 0,
+        vpaq_search_sched: SearchSched::Queue,
+        threads: 0,
+    };
+    let stats = codec::pack(&dir, &archive, opts).unwrap();
+    assert!(
+        stats.skeleton_token_bytes > 0,
+        "NBT token skeleton should beat raw xz on this input"
+    );
+    codec::unpack(&archive, &out, opts).unwrap();
+    let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+    assert_eq!(back.chunks.len(), indices.len());
+    for c in &back.chunks {
+        assert_eq!(c.nbt, nbt);
+    }
+}

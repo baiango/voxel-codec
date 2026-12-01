@@ -8,9 +8,9 @@ region file byte-for-byte at the uncompressed-NBT level.
 with contexts taken from the actual 3-D neighbours (left, below, back), so
 stone next to stone is predicted as stone instead of being rediscovered from a
 byte history. The default scope is one model per Minecraft chunk; the remaining
-NBT skeleton is xz -9e, while the block-state palettes and section biomes move
-to dedicated PPMd7 streams (order 32, 7-Zip reduced memory) over field-aware
-token transforms.
+NBT skeleton is xz -9e (over an NBT token stream when that is smaller), while
+the block-state palettes and section biomes move to dedicated PPMd7 streams
+(order 32, 7-Zip reduced memory) over field-aware token transforms.
 With the GPU per-chunk config
 search on `New World` that is **13.61 MB** before heightmap omission (that
 configuration was not re-measured here); the fixed default model is **12.35 MB**
@@ -517,6 +517,56 @@ cargo run --release --bin biomebench -- --field \
 
 Full numbers are in [`results/BIOME_TRANSFORM.md`](results/BIOME_TRANSFORM.md).
 
+#### NBT-tokenised xz skeleton (archive v23)
+
+v22 fed the remaining skeleton to raw `xz -9e`. The skeleton is still full of
+NBT framing: every compound field repeats `(key, type)`, every string repeats
+its value, and list/array/compound counts use 4-byte big-endian lengths. v23
+first rewrites that stream with `src/ntok.rs`:
+
+* compound `(key, type)` headers become ids in a field dictionary; every string
+  (names and payloads) becomes an id in a global string dictionary. Both
+  dictionaries grow in first-use order, so no table is stored: an id equal to
+  the current size means "new definition follows";
+* list element types stay explicit; counts and string/byte-array lengths become
+  varints;
+* bare top-level `TAG_End` items (the `other` category's chunk terminators)
+  round-trip as a one-byte opcode.
+
+`encode` parses every top-level item and re-serialises it, rejecting the
+stream unless the bytes match exactly; decode rebuilds through
+`nbt::write_named`, so key order and payloads are unchanged. Pack tries raw
+`xz -9e` and `ntok` + `xz -9e` and keeps the smaller. The skeleton coder byte is
+`2` for raw xz and `3` for xz + ntok, so raw xz stays a decode fallback and no
+extra length field is needed (xz decompresses to EOF, then code 3 runs
+`ntok::decode`).
+
+Measured with `fieldxz` on the three-region set and `r.0.0` (see
+[`results/NBT_XZ.md`](results/NBT_XZ.md)), the whole skeleton is:
+
+| input | raw | raw xz | ntok + xz | margin |
+|---|---:|---:|---:|---:|
+| `r.0.0` | 3,962,654 B | 104,880 B | **91,620 B** | **13,260 B (12.6%)** |
+| three regions | 6,986,826 B | 180,384 B | **159,220 B** | **21,164 B (11.7%)** |
+
+End-to-end archives (CPU, `--vpaq-search 0 --threads 10`, v23 against v22):
+
+| input | v22 archive | v23 archive | margin |
+|---|---:|---:|---:|
+| `r.0.0.mca` | 1,134,011 B | **1,120,751 B** | **13,260 B (1.17%)** |
+| `r.0.0` + `r.-1.0` + `r.-1.-1` | 2,073,445 B | **2,052,281 B** | **21,164 B (1.02%)** |
+
+Both archives were unpacked and compared with the source with **0 mismatches**;
+a repeated pack was byte-identical. The same measurements explain the negative
+results: tokenising biomes and coding it with xz **loses** 500 B to raw xz
+(PPMd over the tokens wins instead), NBT tokens coded with PPMd lose badly, and
+zigzag-varint integers and chunk reordering lose to the fixed-width,
+current-order streams. Those variants are documented and not integrated.
+
+```sh
+cargo run --release --bin fieldxz -- nbt DUMP/all__other__stored.bin
+```
+
 #### One CPU thread vs one CUDA thread (voxel-PAQ)
 
 `thrbench` encodes the same chunks with one pinned CPU thread and one CUDA thread
@@ -827,9 +877,10 @@ rows from the actual CUDA search. The 32-candidate measurement on
 ## Archive format
 
 ```
-VOXC, version 22
+VOXC, version 23
 u8  paq scope       0 = chunk, 1 = region
-u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz
+u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz,
+                    3 = xz over the NBT token stream (`src/ntok.rs`)
 vpaq params         count, then per model: table_bits, table_shift,
                     weight_shift, flags u16, ctx_mask u16, weight_init u16
 regions             x, z, 1024 timestamps, first chunk, chunk count
@@ -838,7 +889,8 @@ chunks              local index, original compression, flags u8
                     bit 7 light residual present),
                     NBT length, skeleton length, palette entry count u16
 skeleton            non-palette, non-biome skeleton: raw length, coded
-                    length, bytes
+                    length, bytes (raw xz for coder 2, xz of the NBT
+                    token stream for coder 3)
 palette             coder u8 (0 = PPMd7, 1 = xz, 2 = PPMd7 over the
                     block-aware token stream), order u32, memory u32,
                     raw length, token length (0 for coders 0/1),
@@ -899,6 +951,7 @@ set. The reported `mismatches` must be 0.
 | `src/codec.rs` | voxel-PAQ archive format, pack/unpack/verify |
 | `src/palette.rs` | block-aware palette token transform |
 | `src/biomes.rs` | biome-aware palette/data/pattern token transform |
+| `src/ntok.rs` | NBT field/string dictionary token stream for the xz skeleton |
 | `src/fieldpaq.rs` | field-aware palette/biome/NBT token coders |
 | `src/lres.rs` | dedicated block/sky light-residual PAQ model |
 | `src/hres.rs` | dedicated heightmap-residual PAQ model |

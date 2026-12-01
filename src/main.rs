@@ -83,6 +83,12 @@ fn report(stats: &Stats, opts: Options) {
     if stats.chunks > 0 {
         println!("skeleton (NBT)    {}", human(stats.skeleton_bytes));
         println!("skeleton (coded)  {}", human(stats.skeleton_zlib_bytes));
+        if stats.skeleton_token_bytes > 0 {
+            println!(
+                "skeleton token    {} raw (xz + ntok)",
+                human(stats.skeleton_token_bytes)
+            );
+        }
         let palette_detail = if stats.palette_ppmd_order > 0 {
             let token = if stats.palette_token_bytes > 0 {
                 format!(", token {}", human(stats.palette_token_bytes))
@@ -363,7 +369,8 @@ fn usage() {
          \x20 --coder vpaq              entropy coder (voxel-aware PAQ)\n\
          \x20 --paq-scope chunk|region   PAQ model reset per chunk or per region\n\
          \x20                            (default chunk)\n\
-         \x20 --skeleton zlib|xz|paq    codec for non-voxel NBT (default xz)\n\
+         \x20 --skeleton zlib|xz|paq    codec for non-voxel NBT (default xz;\n\
+         \x20                            xz also tries an NBT token stream)\n\
          \x20 --gpu-lib <libpaq_cuda.so>  use CUDA for voxel-PAQ encode/decode/search\n\
          \x20 --gpus <n>                devices to use for --gpu-lib (default 1)\n\
          \x20 --vpaq-search <n>         configs per chunk (default 16, 0 off)\n\
@@ -674,6 +681,12 @@ fn main() -> ExitCode {
                 println!("archive           {}", human(r.archive_bytes));
                 println!("skeleton (NBT)    {}", human(r.skeleton_bytes));
                 println!("skeleton (coded)  {}", human(r.skeleton_zlib_bytes));
+                if r.skeleton_token_bytes > 0 {
+                    println!(
+                        "skeleton token    {} raw (xz + ntok)",
+                        human(r.skeleton_token_bytes)
+                    );
+                }
                 let palette_detail = if r.palette_ppmd_order > 0 {
                     let token = if r.palette_token_bytes > 0 {
                         format!(", token {}", human(r.palette_token_bytes))

@@ -9,6 +9,7 @@ pub mod hres;
 pub mod huff;
 pub mod lres;
 pub mod nbt;
+pub mod ntok;
 pub mod palette;
 pub mod paq;
 pub mod parallel;
