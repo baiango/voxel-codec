@@ -1,0 +1,34 @@
+reading worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca
+reading worlds/New World/dimensions/minecraft/overworld/region/r.-1.0.mca
+reading worlds/New World/dimensions/minecraft/overworld/region/r.-1.-1.mca
+training heightmap model on 1893 chunks
+processing r.0.0 (794 chunks)
+r.0.0: 794 chunks, 15.09 MB stored skeleton, 2.9 KB heightmap residual, 505.6 KB light residual
+processing r.-1.0 (433 chunks)
+r.-1.0: 433 chunks, 3.25 MB stored skeleton, 1.8 KB heightmap residual, 149.3 KB light residual
+processing r.-1.-1 (666 chunks)
+r.-1.-1: 666 chunks, 8.81 MB stored skeleton, 4.0 KB heightmap residual, 408.2 KB light residual
+measuring concatenated all-region streams
+wrote results/FIELD_CODERS.csv
+
+=== all / all ===
+stream                variant        raw         xz       zlib        paq        rle     sparse      field  best        winner roundtrip
+palette                stored    5.87 MB   135.0 KB   239.8 KB   185.2 KB    5.89 MB   10.27 MB   161.3 KB  xz        135.0 KB 
+biomes                 stored    2.29 MB    16.8 KB    28.8 KB    37.9 KB    2.28 MB    3.83 MB    25.9 KB  xz         16.8 KB 
+heightmaps             stored    1.36 MB   186.7 KB   266.8 KB   230.5 KB    1.31 MB    2.53 MB   226.9 KB  xz        186.7 KB 
+block_light            stored    6.36 MB   146.6 KB   223.6 KB   231.7 KB   687.8 KB   604.0 KB          -  xz        146.6 KB 
+sky_light              stored    5.49 MB   152.0 KB   234.5 KB   181.1 KB   848.5 KB    4.20 MB          -  xz        152.0 KB 
+block_entities         stored   115.1 KB     5.2 KB     6.5 KB     5.5 KB   109.5 KB   183.2 KB     9.8 KB  xz          5.2 KB 
+entities               stored    20.1 KB      472 B      471 B      474 B    17.6 KB    25.4 KB      404 B  field        404 B 
+other                  stored    5.64 MB   170.7 KB   334.2 KB   199.5 KB    5.30 MB    7.71 MB   517.5 KB  xz        170.7 KB 
+heightmaps           residual     8.8 KB     3.1 KB     3.3 KB     3.1 KB     8.8 KB    12.9 KB          -  paq         3.1 KB 
+block_light          residual   462.3 KB   127.2 KB   168.8 KB   129.1 KB   464.7 KB   638.6 KB          -  xz        127.2 KB 
+sky_light            residual   600.8 KB   136.5 KB   180.4 KB   134.8 KB   580.5 KB   868.5 KB          -  paq       134.8 KB 
+light_combined       residual    1.06 MB   264.0 KB   358.8 KB   266.2 KB    1.04 MB    1.51 MB          -  xz        264.0 KB 
+total_stored            total   27.15 MB   813.4 KB    1.33 MB    1.07 MB   16.45 MB   29.36 MB          -  xz        813.4 KB 
+total_residual          total    1.07 MB   266.8 KB   352.5 KB   267.1 KB    1.05 MB    1.52 MB          -  xz        266.8 KB 
+archive_skeleton_equiv    total   15.01 MB   594.9 KB   962.4 KB   695.6 KB   14.66 MB   23.54 MB          -  xz        594.9 KB 
+light_stored_total      total   11.85 MB   298.6 KB   458.1 KB   412.8 KB    1.54 MB    4.80 MB          -  xz        298.6 KB 
+light_residual_total    total    1.06 MB   263.7 KB   349.2 KB   263.9 KB    1.05 MB    1.51 MB          -  xz        263.7 KB 
+
+1893 chunks, 46.83 MB NBT bytes, 68 rows, 136.493116417 elapsed, all coders round-tripped

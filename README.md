@@ -314,6 +314,34 @@ cargo run --release --bin skelbench -- --threads 10 \
   "worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca" ...
 ```
 
+#### Field-aware coders (small regions)
+
+`src/fieldpaq.rs` adds token models for the predictable skeleton fields
+instead of feeding their NBT bytes to a generic coder: a global string/block
+dictionary plus an exact-payload match model for palettes, a run/neighbour
+model for biome ids, and an NBT token model (tag type, key id, length, string
+dictionary and match model) for the other NBT categories. Unseen strings and
+numeric payloads go through the byte PAQ with the match model. All shapes are
+reconstructed through `nbt::write`, so key order and list element types stay
+byte-exact.
+
+On the same three-region sample the field coder beats xz on `entities` only
+(20,128 B raw: xz 472 B, field 404 B, +14.4%; it wins in every region), so the
+per-field selector enables it there. It loses to xz on palette/biomes/
+heightmaps/block-entities/other (palette is 19.5% larger in aggregate, but
+wins by 17.3% on `r.-1.0` alone), so those fields keep xz. All 68 measured rows
+decode byte-exactly. The archive still uses one xz skeleton stream; the field
+selector is measured by `skelbench` and is ready for a per-category archive
+layout when that is justified. See
+[`results/FIELD_CODERS.md`](results/FIELD_CODERS.md) and
+[`results/FIELD_CODERS.csv`](results/FIELD_CODERS.csv).
+
+```sh
+cargo run --release --bin skelbench -- --threads 10 \
+  --csv results/FIELD_CODERS.csv \
+  "worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca" ...
+```
+
 ### Voxel-aware PAQ (default)
 
 The generic byte PAQ was the wrong model for this data. `src/vpaq.rs` codes the
@@ -612,6 +640,7 @@ set. The reported `mismatches` must be 0.
 |---|---|
 | `src/main.rs` | CLI |
 | `src/codec.rs` | voxel-PAQ archive format, pack/unpack/verify |
+| `src/fieldpaq.rs` | field-aware palette/biome/NBT token coders |
 | `src/lres.rs` | dedicated block/sky light-residual PAQ model |
 | `src/nbt.rs` | byte-exact NBT reader/writer and block-state keys |
 | `src/region.rs` | `.mca` container reader/writer |

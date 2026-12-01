@@ -257,6 +257,31 @@ fn non_negative(n: i32) -> Result<usize> {
     }
 }
 
+/// Parse one named tag at `*pos`, advancing the cursor. Used by the field
+/// coders, whose streams concatenate named tags without a document root.
+pub fn parse_named(buf: &[u8], pos: &mut usize) -> Result<(String, Tag)> {
+    let mut r = Reader { buf, pos: *pos };
+    let t = r.u8()?;
+    if t == TAG_END {
+        return Err(NbtError("unexpected TAG_End in named tag stream".into()));
+    }
+    let name = r.string()?;
+    let tag = r.payload(t, 0)?;
+    *pos = r.pos;
+    Ok((name, tag))
+}
+
+/// Parse a stream that is one named tag after another. This is the shape of
+/// the palette, biomes, block-entity and entity skeleton categories.
+pub fn parse_named_all(buf: &[u8]) -> Result<Vec<(String, Tag)>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < buf.len() {
+        out.push(parse_named(buf, &mut pos)?);
+    }
+    Ok(out)
+}
+
 /// Parse an unnamed-root NBT document (what an Anvil chunk payload contains).
 pub fn parse(buf: &[u8]) -> Result<Document> {
     let mut r = Reader { buf, pos: 0 };

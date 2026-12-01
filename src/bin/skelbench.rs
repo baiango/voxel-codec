@@ -29,6 +29,7 @@ use std::time::Instant;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use voxel_codec::fieldpaq::{self, Kind as FieldKind};
 use voxel_codec::nbt::{self, Tag};
 use voxel_codec::paq;
 use voxel_codec::parallel;
@@ -1549,6 +1550,7 @@ struct Row {
     raw: usize,
     coded: [usize; 5],
     ms: [f64; 5],
+    field: Option<FieldMeas>,
     roundtrip: bool,
     note: String,
 }
@@ -1561,6 +1563,38 @@ fn best_coder(coded: &[usize; 5]) -> (Coder, usize) {
         }
     }
     (CODERS[best], coded[best])
+}
+
+/// Predictable skeleton fields get a field-aware model. The field coder is
+/// only enabled where the stream has the matching NBT shape; everything else
+/// stays on xz as the fallback.
+fn field_kind(stream: &str, variant: &str) -> Option<FieldKind> {
+    match stream {
+        "palette" => Some(FieldKind::Palette),
+        "biomes" => Some(FieldKind::Biomes),
+        "heightmaps" if variant == "stored" => Some(FieldKind::Nbt),
+        "block_entities" | "entities" | "other" => Some(FieldKind::Nbt),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FieldMeas {
+    bytes: usize,
+    ms: f64,
+    ok: bool,
+}
+
+fn best_for_row(r: &Row) -> (&'static str, usize) {
+    let (coder, mut bytes) = best_coder(&r.coded);
+    let mut name = coder.name();
+    if let Some(f) = r.field {
+        if f.ok && f.bytes < bytes {
+            name = "field";
+            bytes = f.bytes;
+        }
+    }
+    (name, bytes)
 }
 
 fn measure(
@@ -1588,6 +1622,29 @@ fn measure(
             Err(_) => roundtrip = false,
         }
     }
+    // Field-aware coder, when this stream has its structured shape. An encode
+    // error means the model is not applicable and xz stays the fallback; a
+    // decode failure or mismatch is a correctness failure and is reported.
+    let field = field_kind(stream, variant).and_then(|kind| {
+        let t0 = Instant::now();
+        match fieldpaq::encode(kind, data) {
+            Ok(z) => {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let ok = fieldpaq::decode(&z, data.len())
+                    .map(|back| back == data)
+                    .unwrap_or(false);
+                Some(FieldMeas {
+                    bytes: z.len(),
+                    ms,
+                    ok,
+                })
+            }
+            Err(e) => {
+                eprintln!("field model skipped for {stream}: {e}");
+                None
+            }
+        }
+    });
     Some(Row {
         dataset: dataset.into(),
         region: region.into(),
@@ -1596,6 +1653,7 @@ fn measure(
         raw: data.len(),
         coded,
         ms,
+        field,
         roundtrip,
         note,
     })
@@ -1637,6 +1695,7 @@ fn total_row(
         raw,
         coded,
         ms: [0.0; CODER_COUNT],
+        field: None,
         roundtrip,
         note: note.into(),
     })
@@ -1823,12 +1882,19 @@ fn write_csv(path: &Path, rows: &[Row]) -> io::Result<()> {
     s.push_str(
         "dataset,region,stream,variant,raw_bytes,xz_bytes,zlib_bytes,paq_bytes,rle_bytes,\
          sparse_bytes,best_coder,best_bytes,xz_ms,zlib_ms,paq_ms,rle_ms,sparse_ms,\
-         roundtrip,note\n",
+         field_bytes,field_ms,field_ok,roundtrip,note\n",
     );
     for r in rows {
-        let (best, best_bytes) = best_coder(&r.coded);
+        let (best, best_bytes) = best_for_row(r);
+        let field_bytes = r.field.map(|f| f.bytes.to_string()).unwrap_or_default();
+        let field_ms = r.field.map(|f| format!("{:.3}", f.ms)).unwrap_or_default();
+        let field_ok = match r.field {
+            Some(f) if f.ok => "ok",
+            Some(_) => "FAIL",
+            None => "-",
+        };
         s.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{},{}\n",
+            "{},{},{},{},{},{},{},{},{},{},{},{},{:.3},{:.3},{:.3},{:.3},{:.3},{},{},{},{},{}\n",
             r.dataset,
             r.region,
             r.stream,
@@ -1839,13 +1905,16 @@ fn write_csv(path: &Path, rows: &[Row]) -> io::Result<()> {
             r.coded[2],
             r.coded[3],
             r.coded[4],
-            best.name(),
+            best,
             best_bytes,
             r.ms[0],
             r.ms[1],
             r.ms[2],
             r.ms[3],
             r.ms[4],
+            field_bytes,
+            field_ms,
+            field_ok,
             if r.roundtrip { "ok" } else { "FAIL" },
             r.note.replace(',', ";"),
         ));
@@ -1873,7 +1942,7 @@ fn print_dataset(rows: &[Row], dataset: &str, region: &str) {
     }
     println!("\n=== {dataset} / {region} ===");
     println!(
-        "{:<20} {:>8} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}  {:<7} {:>10} {}",
+        "{:<20} {:>8} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}  {:<7} {:>10} {}",
         "stream",
         "variant",
         "raw",
@@ -1882,14 +1951,15 @@ fn print_dataset(rows: &[Row], dataset: &str, region: &str) {
         "paq",
         "rle",
         "sparse",
+        "field",
         "best",
         "winner",
         "roundtrip"
     );
     for r in &selected {
-        let (best, best_bytes) = best_coder(&r.coded);
+        let (best, best_bytes) = best_for_row(r);
         println!(
-            "{:<20} {:>8} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}  {:<7} {:>10} {}",
+            "{:<20} {:>8} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10} {:>10}  {:<7} {:>10} {}",
             r.stream,
             r.variant,
             human(r.raw),
@@ -1898,7 +1968,12 @@ fn print_dataset(rows: &[Row], dataset: &str, region: &str) {
             human(r.coded[2]),
             human(r.coded[3]),
             human(r.coded[4]),
-            best.name(),
+            match r.field {
+                Some(f) if f.ok => human(f.bytes),
+                Some(_) => "FAIL".to_string(),
+                None => "-".to_string(),
+            },
+            best,
             human(best_bytes),
             if r.roundtrip { "" } else { "ROUNDTRIP FAIL" }
         );
@@ -1946,9 +2021,11 @@ fn usage() -> ! {
          \x20 skelbench [--threads N] [--csv PATH] [--dump-dir DIR] <region-dir|file.mca>...\n\
          \n\
          Each category stream is compressed with xz -9e, zlib -9, generic PAQ,\n\
-         PackBits RLE and sparse exceptions. Every stream is decoded again and\n\
-         compared; the CSV records the 0-mismatch result. Stored heightmap/light\n\
-         fields and recomputed heightmap/light residuals are both measured.\n"
+         PackBits RLE and sparse exceptions, plus a field-aware PAQ model for\n\
+         palette, biomes and the other NBT categories. Every stream is decoded\n\
+         again and compared; the CSV records the 0-mismatch result and which\n\
+         coder won each field. Stored heightmap/light fields and recomputed\n\
+         heightmap/light residuals are both measured.\n"
     );
     std::process::exit(2)
 }
@@ -2169,7 +2246,8 @@ fn main() -> io::Result<()> {
 
     print_dataset(&rows, "all", "all");
 
-    let any_fail = rows.iter().any(|r| !r.roundtrip);
+    let field_fail = rows.iter().any(|r| matches!(r.field, Some(f) if !f.ok));
+    let any_fail = rows.iter().any(|r| !r.roundtrip) || field_fail;
     eprintln!(
         "\n{} chunks, {} NBT bytes, {} rows, {} elapsed{}{}",
         all_stats.chunks,
