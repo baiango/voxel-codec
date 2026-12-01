@@ -9,8 +9,10 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::codec::{Options, PaqScope, Stats, VerifyReport, SKEL_CATEGORIES};
-use crate::vpaq::VpaqParams;
+use crate::codec::{
+    CandidateStat, Options, PaqScope, Stats, VerifyReport, WinnerStat, SKEL_CATEGORIES,
+};
+use crate::vpaq::{VpaqParams, CPU_ONLY_FLAGS};
 
 /// Column order is stable: append new columns at the end, never reorder.
 pub const HEADER: &str = "timestamp,command,input,archive,scope,threads,\
@@ -253,6 +255,37 @@ pub fn append(path: &Path, rec: &Record<'_>) -> io::Result<()> {
     file.flush()
 }
 
+/// Append rows with a shared header. No-op for an empty slice; otherwise all
+/// rows from one run go out in a single `write_all`, so concurrent writers
+/// never truncate or interleave each other's rows.
+fn append_rows(
+    path: &Path,
+    header: &str,
+    len: usize,
+    mut row: impl FnMut(usize) -> String,
+) -> io::Result<()> {
+    if len == 0 {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut buf = String::new();
+    if file.metadata()?.len() == 0 {
+        buf.push_str(header);
+        buf.push('\n');
+    }
+    for i in 0..len {
+        buf.push_str(&row(i));
+        buf.push('\n');
+    }
+    file.write_all(buf.as_bytes())?;
+    file.flush()
+}
+
 /// RFC3339 UTC timestamp, e.g. `2026-12-01T08:26:00Z`.
 fn timestamp_now() -> String {
     let secs = SystemTime::now()
@@ -288,9 +321,134 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Search instrumentation rows use their own file because one run produces one
-/// row per candidate plus one row per distinct final winner. `row_type` is
-/// `candidate` or `winner`. Column order is stable: append only.
+/// Used-model search rows: one row per model the search actually selected.
+/// Zero-win candidates are omitted. Column order is stable: append only.
+pub const USED_HEADER: &str = "timestamp,command,input,candidate_id,\
+flags,table_bits,ctx_mask,table_shift,weight_shift,weight_init,\
+chunks_won,chunks_used,searched_chunks,search_configs,archive_bytes,\
+encode_ms,search_ms,decode_ms,mismatches,cpu_only,search_seed";
+
+/// Per-run measurements copied onto every used-model row.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearchRun {
+    pub searched_chunks: usize,
+    pub search_configs: usize,
+    pub search_seed: u64,
+    pub archive_bytes: usize,
+    pub encode_ms: f64,
+    pub search_ms: f64,
+    pub decode_ms: f64,
+    pub mismatches: usize,
+}
+
+/// One model selected by a search. `chunks_won` counts search wins (zero for a
+/// fixed baseline) and `chunks_used` counts chunks that finally use the model.
+#[derive(Clone, Copy)]
+pub struct UsedModelRecord<'a> {
+    pub command: &'a str,
+    pub input: &'a Path,
+    /// Candidate index, or `None` for a fixed baseline that is not a candidate.
+    pub candidate_id: Option<usize>,
+    pub params: VpaqParams,
+    pub chunks_won: usize,
+    pub chunks_used: usize,
+    pub cpu_only: bool,
+    pub run: SearchRun,
+}
+
+/// Build one record per used model: every final per-chunk winner, plus any
+/// candidate that won at least one chunk but is absent from the final
+/// distribution (for example after the fixed-baseline fallback). A candidate
+/// with no wins and no final chunks is never emitted.
+pub fn used_models<'a>(
+    command: &'a str,
+    input: &'a Path,
+    candidates: &[CandidateStat],
+    winners: &[WinnerStat],
+    run: SearchRun,
+) -> Vec<UsedModelRecord<'a>> {
+    let mut rows: Vec<UsedModelRecord<'a>> = Vec::new();
+    let mut covered: Vec<VpaqParams> = Vec::new();
+    for w in winners {
+        let cand = w
+            .candidate_id
+            .and_then(|id| candidates.iter().find(|c| c.id == id))
+            .or_else(|| candidates.iter().find(|c| c.params == w.params));
+        rows.push(UsedModelRecord {
+            command,
+            input,
+            candidate_id: w.candidate_id.or_else(|| cand.map(|c| c.id)),
+            params: w.params,
+            chunks_won: cand.map_or(0, |c| c.wins),
+            chunks_used: w.chunks,
+            cpu_only: w.params.flags & CPU_ONLY_FLAGS != 0,
+            run,
+        });
+        covered.push(w.params);
+    }
+    for c in candidates.iter().filter(|c| c.wins > 0) {
+        if covered.contains(&c.params) {
+            continue;
+        }
+        rows.push(UsedModelRecord {
+            command,
+            input,
+            candidate_id: Some(c.id),
+            params: c.params,
+            chunks_won: c.wins,
+            chunks_used: 0,
+            cpu_only: c.cpu_only,
+            run,
+        });
+    }
+    rows
+}
+
+/// Format one used-model row, without the trailing newline.
+pub fn format_used_model_row(rec: &UsedModelRecord<'_>) -> String {
+    let p = rec.params;
+    let run = rec.run;
+    let mut s = String::with_capacity(224);
+    field(&mut s, &timestamp_now());
+    field(&mut s, rec.command);
+    field(&mut s, &rec.input.to_string_lossy());
+    match rec.candidate_id {
+        Some(id) => field_num(&mut s, id),
+        None => field(&mut s, ""),
+    }
+    field_num(&mut s, p.flags);
+    field_num(&mut s, p.table_bits);
+    field(&mut s, &format!("0x{:04x}", p.ctx_mask));
+    field_num(&mut s, p.table_shift);
+    field_num(&mut s, p.weight_shift);
+    field_num(&mut s, p.weight_init);
+    field_num(&mut s, rec.chunks_won);
+    field_num(&mut s, rec.chunks_used);
+    field_num(&mut s, run.searched_chunks);
+    field_num(&mut s, run.search_configs);
+    field_num(&mut s, run.archive_bytes);
+    field_num(&mut s, format!("{:.3}", run.encode_ms));
+    field_num(&mut s, format!("{:.3}", run.search_ms));
+    field_num(&mut s, format!("{:.3}", run.decode_ms));
+    field_num(&mut s, run.mismatches);
+    field_num(&mut s, u8::from(rec.cpu_only));
+    // The last field intentionally has no trailing comma.
+    s.push_str(&run.search_seed.to_string());
+    s
+}
+
+/// Append used-model rows, writing the header only when the file is new or
+/// empty. All rows from one run go out in a single `write_all`.
+pub fn append_used_models(path: &Path, recs: &[UsedModelRecord<'_>]) -> io::Result<()> {
+    append_rows(path, USED_HEADER, recs.len(), |i| {
+        format_used_model_row(&recs[i])
+    })
+}
+
+/// Full-candidate search rows: one row per tested candidate and one row per
+/// distinct final winner. Only written when the caller asks for the optional
+/// full-candidate file; the normal search CSV is used-model-only.
+/// `row_type` is `candidate` or `winner`. Column order is stable: append only.
 pub const SEARCH_HEADER: &str = "timestamp,command,input,row_type,candidate_id,\
 flags,table_bits,ctx_mask,table_shift,weight_shift,weight_init,\
 coded_bytes,chunks_won,cpu_only,searched_chunks,search_configs,search_seed";
@@ -346,30 +504,12 @@ pub fn format_search_row(rec: &SearchRecord<'_>) -> String {
     s
 }
 
-/// Append search rows, creating the file and writing the header when needed.
-/// All rows from one run go out in a single `write_all`, so concurrent writers
-/// never truncate each other's rows and a run never interleaves partially.
+/// Append full-candidate search rows, creating the file and writing the header
+/// when needed. See [`append_rows`] for the write guarantees.
 pub fn append_search(path: &Path, recs: &[SearchRecord<'_>]) -> io::Result<()> {
-    if recs.is_empty() {
-        return Ok(());
-    }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    let mut buf = String::new();
-    if file.metadata()?.len() == 0 {
-        buf.push_str(SEARCH_HEADER);
-        buf.push('\n');
-    }
-    for rec in recs {
-        buf.push_str(&format_search_row(rec));
-        buf.push('\n');
-    }
-    file.write_all(buf.as_bytes())?;
-    file.flush()
+    append_rows(path, SEARCH_HEADER, recs.len(), |i| {
+        format_search_row(&recs[i])
+    })
 }
 
 #[cfg(test)]

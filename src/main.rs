@@ -163,6 +163,53 @@ fn write_csv(path: &Option<PathBuf>, rec: &voxel_codec::csv::Record<'_>) {
     }
 }
 
+fn search_run(
+    searched_chunks: usize,
+    search_configs: usize,
+    search_seed: u64,
+    archive_bytes: usize,
+    encode_ms: f64,
+    search_ms: f64,
+    decode_ms: f64,
+    mismatches: usize,
+) -> voxel_codec::csv::SearchRun {
+    voxel_codec::csv::SearchRun {
+        searched_chunks,
+        search_configs,
+        search_seed,
+        archive_bytes,
+        encode_ms,
+        search_ms,
+        decode_ms,
+        mismatches,
+    }
+}
+
+/// Append the used-model search CSV (default): one row per selected model,
+/// zero-win candidates omitted.
+#[allow(clippy::too_many_arguments)]
+fn write_used_csv(
+    path: &Option<PathBuf>,
+    command: &str,
+    input: &Path,
+    candidates: &[codec::CandidateStat],
+    winners: &[codec::WinnerStat],
+    run: voxel_codec::csv::SearchRun,
+) {
+    let Some(path) = path else {
+        return;
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let rows = voxel_codec::csv::used_models(command, input, candidates, winners, run);
+    if let Err(e) = voxel_codec::csv::append_used_models(path, &rows) {
+        eprintln!("warning: cannot append {}: {e}", path.display());
+    }
+}
+
+/// Append the optional full-candidate CSV: every tested candidate plus each
+/// distinct final winner.
 #[allow(clippy::too_many_arguments)]
 fn write_search_csv(
     path: &Option<PathBuf>,
@@ -306,8 +353,10 @@ fn usage() {
          \x20 --threads <n>             CPU workers for pack/unpack (default cores, 0 serial)\n\
          \x20 --csv <path>              append one CSV row per pack/unpack/verify run\n\
          \x20                            (or set VOXC_CSV)\n\
-         \x20 --search-csv <path>       append per-candidate and final-winner search rows\n\
-         \x20                            (or set VOXC_SEARCH_CSV)"
+         \x20 --search-csv <path>       append one row per used PAQ model (zero-win\n\
+         \x20                            search candidates omitted; VOXC_SEARCH_CSV)\n\
+         \x20 --search-all-csv <path>   also append every candidate and winner row\n\
+         \x20                            (optional; VOXC_SEARCH_ALL_CSV)"
     );
 }
 
@@ -338,10 +387,20 @@ fn parse_vpaq_params(
 
 fn parse_options(
     args: &[String],
-) -> Result<(Options, Option<PathBuf>, Option<PathBuf>, Vec<String>), String> {
+) -> Result<
+    (
+        Options,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Option<PathBuf>,
+        Vec<String>,
+    ),
+    String,
+> {
     let mut opts = Options::default();
     let mut csv = None;
     let mut search_csv = None;
+    let mut search_all_csv = None;
     let mut pos = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -355,6 +414,11 @@ fn parse_options(
                 i += 1;
                 let v = args.get(i).ok_or("--search-csv needs a path")?;
                 search_csv = Some(PathBuf::from(v));
+            }
+            "--search-all-csv" => {
+                i += 1;
+                let v = args.get(i).ok_or("--search-all-csv needs a path")?;
+                search_all_csv = Some(PathBuf::from(v));
             }
             "--coder" => {
                 i += 1;
@@ -430,7 +494,7 @@ fn parse_options(
         }
         i += 1;
     }
-    Ok((opts, csv, search_csv, pos))
+    Ok((opts, csv, search_csv, search_all_csv, pos))
 }
 
 fn main() -> ExitCode {
@@ -454,7 +518,7 @@ fn main() -> ExitCode {
         eprintln!("gpu-search needs a build with --features cuda");
         return ExitCode::FAILURE;
     }
-    let (opts, csv, search_csv, pos) = match parse_options(&args[1..]) {
+    let (opts, csv, search_csv, search_all_csv, pos) = match parse_options(&args[1..]) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -466,6 +530,8 @@ fn main() -> ExitCode {
     let csv_path = csv.or_else(|| std::env::var_os("VOXC_CSV").map(PathBuf::from));
     let search_csv_path =
         search_csv.or_else(|| std::env::var_os("VOXC_SEARCH_CSV").map(PathBuf::from));
+    let search_all_csv_path =
+        search_all_csv.or_else(|| std::env::var_os("VOXC_SEARCH_ALL_CSV").map(PathBuf::from));
 
     let result = match cmd.as_str() {
         "pack" => {
@@ -481,8 +547,25 @@ fn main() -> ExitCode {
                     &csv_path,
                     &voxel_codec::csv::Record::from_stats("pack", &input, Some(&out), opts, &s, 0),
                 );
-                write_search_csv(
+                write_used_csv(
                     &search_csv_path,
+                    "pack",
+                    &input,
+                    &s.search_candidates,
+                    &s.winner_distribution,
+                    search_run(
+                        s.search_units,
+                        s.search_configs as usize,
+                        s.search_seed,
+                        s.archive_bytes,
+                        s.encode_ms,
+                        s.search_ms,
+                        s.decode_ms,
+                        0,
+                    ),
+                );
+                write_search_csv(
+                    &search_all_csv_path,
                     "pack",
                     &input,
                     &s.search_candidates,
@@ -637,8 +720,25 @@ fn main() -> ExitCode {
                     &csv_path,
                     &voxel_codec::csv::Record::from_verify("verify", &input, opts, &r),
                 );
-                write_search_csv(
+                write_used_csv(
                     &search_csv_path,
+                    "verify",
+                    &input,
+                    &r.search_candidates,
+                    &r.winner_distribution,
+                    search_run(
+                        r.search_units,
+                        r.search_configs as usize,
+                        r.search_seed,
+                        r.archive_bytes,
+                        r.encode_ms,
+                        r.search_ms,
+                        r.decode_ms,
+                        r.mismatches,
+                    ),
+                );
+                write_search_csv(
+                    &search_all_csv_path,
                     "verify",
                     &input,
                     &r.search_candidates,
@@ -684,8 +784,25 @@ fn main() -> ExitCode {
             let input = PathBuf::from(&pos[0]);
             codec::cpu_search(&input, opts).map(|r| {
                 report_search(&r);
-                write_search_csv(
+                write_used_csv(
                     &search_csv_path,
+                    "search",
+                    &input,
+                    &r.candidates,
+                    &r.winner_distribution,
+                    search_run(
+                        r.searched,
+                        r.configs.len(),
+                        r.seed,
+                        0,
+                        0.0,
+                        r.search_ms,
+                        0.0,
+                        0,
+                    ),
+                );
+                write_search_csv(
+                    &search_all_csv_path,
                     "search",
                     &input,
                     &r.candidates,

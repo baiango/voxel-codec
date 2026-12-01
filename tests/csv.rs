@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use voxel_codec::codec::{Options, Stats};
-use voxel_codec::csv::{self, Record, SearchRecord};
+use voxel_codec::codec::{CandidateStat, Options, Stats, WinnerStat};
+use voxel_codec::csv::{self, Record, SearchRecord, SearchRun, UsedModelRecord};
 use voxel_codec::vpaq::VpaqParams;
 
 fn tmp(name: &str) -> PathBuf {
@@ -211,4 +211,158 @@ fn append_search_writes_header_once_for_all_rows() {
     assert!(lines[1].contains(",candidate,0,"));
     assert!(lines[2].contains(",winner,0,"));
     assert!(lines[3].contains(",winner,0,"));
+}
+
+fn candidate(id: usize, flags: u16, table_bits: u8, wins: usize) -> CandidateStat {
+    CandidateStat {
+        id,
+        params: search_params(flags, table_bits),
+        bytes: 1000 + id as u64,
+        wins,
+        cpu_only: flags & voxel_codec::vpaq::CPU_ONLY_FLAGS != 0,
+    }
+}
+
+fn winner(params: VpaqParams, candidate_id: Option<usize>, chunks: usize) -> WinnerStat {
+    WinnerStat {
+        params,
+        candidate_id,
+        chunks,
+    }
+}
+
+fn sample_run() -> SearchRun {
+    SearchRun {
+        searched_chunks: 300,
+        search_configs: 8,
+        search_seed: 0x5EED,
+        archive_bytes: 4_242,
+        encode_ms: 12.5,
+        search_ms: 3.75,
+        decode_ms: 2.25,
+        mismatches: 0,
+    }
+}
+
+fn sample_used() -> (Vec<CandidateStat>, Vec<WinnerStat>) {
+    let candidates = vec![
+        candidate(0, 60, 14, 120),
+        candidate(1, 1084, 15, 0),
+        candidate(2, 92, 16, 180),
+        candidate(3, 60, 17, 0),
+    ];
+    let winners = vec![
+        winner(candidates[2].params, Some(2), 200),
+        winner(candidates[0].params, Some(0), 100),
+    ];
+    (candidates, winners)
+}
+
+#[test]
+fn used_model_rows_omit_zero_win_candidates() {
+    let (candidates, winners) = sample_used();
+    let rows = csv::used_models(
+        "search",
+        Path::new("world.mca"),
+        &candidates,
+        &winners,
+        sample_run(),
+    );
+    let ids: Vec<Option<usize>> = rows.iter().map(|r| r.candidate_id).collect();
+    assert_eq!(ids, vec![Some(2), Some(0)]);
+    assert_eq!(rows[0].chunks_used, 200);
+    assert_eq!(rows[0].chunks_won, 180);
+    assert_eq!(rows[1].chunks_used, 100);
+    assert_eq!(rows[1].chunks_won, 120);
+}
+
+#[test]
+fn used_model_rows_keep_winning_candidate_missing_from_final_choice() {
+    // Candidate 3 wins a chunk during the search but the baseline fallback
+    // replaces it in the final distribution. It still counts as used.
+    let candidates = vec![candidate(0, 60, 14, 199), candidate(3, 92, 17, 1)];
+    let winners = vec![winner(candidates[0].params, Some(0), 300)];
+    let rows = csv::used_models(
+        "search",
+        Path::new("in"),
+        &candidates,
+        &winners,
+        sample_run(),
+    );
+    assert_eq!(rows.len(), 2);
+    let extra = rows
+        .iter()
+        .find(|r| r.candidate_id == Some(3))
+        .expect("winning candidate kept");
+    assert_eq!(extra.chunks_won, 1);
+    assert_eq!(extra.chunks_used, 0);
+}
+
+#[test]
+fn used_model_row_matches_header_and_run_metrics() {
+    let (candidates, winners) = sample_used();
+    let rows = csv::used_models(
+        "search",
+        Path::new("world.mca"),
+        &candidates,
+        &winners,
+        sample_run(),
+    );
+    let row = csv::format_used_model_row(&rows[0]);
+    assert_eq!(
+        row.split(',').count(),
+        csv::USED_HEADER.split(',').count(),
+        "used header and row column counts differ"
+    );
+    assert_eq!(csv::USED_HEADER.split(',').count(), 21);
+    assert!(row.contains(",search,world.mca,2,92,16,0x00ff,2,11,4096,180,200,"));
+    assert!(row.contains(",300,8,4242,12.500,3.750,2.250,0,0,"));
+    assert!(row.ends_with(",24301"));
+}
+
+#[test]
+fn baseline_winner_row_has_empty_candidate_id() {
+    let baseline = search_params(60, 18);
+    let rec = UsedModelRecord {
+        command: "verify",
+        input: Path::new("r.0.0.mca"),
+        candidate_id: None,
+        params: baseline,
+        chunks_won: 0,
+        chunks_used: 794,
+        cpu_only: false,
+        run: sample_run(),
+    };
+    let row = csv::format_used_model_row(&rec);
+    assert_eq!(row.split(',').count(), csv::USED_HEADER.split(',').count());
+    assert!(row.contains(",verify,r.0.0.mca,,60,18,"));
+    assert!(row.contains(",0,794,"));
+}
+
+#[test]
+fn append_used_models_writes_header_once() {
+    let dir = tmp("used-append");
+    let path = dir.join("used.csv");
+    let (candidates, winners) = sample_used();
+    let rows = csv::used_models(
+        "search",
+        Path::new("in"),
+        &candidates,
+        &winners,
+        sample_run(),
+    );
+    csv::append_used_models(&path, &rows).unwrap();
+    csv::append_used_models(&path, &[]).unwrap();
+    csv::append_used_models(&path, &rows[..1]).unwrap();
+
+    let text = fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "header plus three rows");
+    assert_eq!(lines[0], csv::USED_HEADER);
+    assert_eq!(
+        text.matches(csv::USED_HEADER).count(),
+        1,
+        "header must be written exactly once"
+    );
+    assert!(lines[1].contains(",search,in,2,"));
 }

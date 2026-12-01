@@ -2,9 +2,10 @@
 //! every searched chunk in the final winner distribution.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use voxel_codec::codec::{self, Options};
+use voxel_codec::csv::{self, SearchRun};
 use voxel_codec::nbt::{self, Document, Tag, TAG_COMPOUND};
 use voxel_codec::region::{self, Header, OutChunk};
 use voxel_codec::vpaq::CPU_ONLY_FLAGS;
@@ -112,11 +113,7 @@ fn cpu_search_accounts_for_every_candidate_and_chunk() {
     assert_eq!(report.configs.len(), 5);
     assert_eq!(report.candidates.len(), 5);
     assert_eq!(
-        report
-            .candidates
-            .iter()
-            .filter(|c| c.wins > 0)
-            .count(),
+        report.candidates.iter().filter(|c| c.wins > 0).count(),
         1,
         "one searched chunk has exactly one candidate winner"
     );
@@ -144,5 +141,44 @@ fn cpu_search_accounts_for_every_candidate_and_chunk() {
     assert_eq!(
         winner_total, report.searched,
         "final winners must cover every searched chunk"
+    );
+
+    // The used-model CSV keeps only models the search actually selected:
+    // every final winner, plus any winner of at least one search chunk.
+    let used = csv::used_models(
+        "search",
+        Path::new("r.0.0.mca"),
+        &report.candidates,
+        &report.winner_distribution,
+        SearchRun {
+            searched_chunks: report.searched,
+            search_configs: report.configs.len(),
+            search_seed: report.seed,
+            ..SearchRun::default()
+        },
+    );
+    assert!(
+        !used.is_empty(),
+        "at least the single searched chunk's winner is used"
+    );
+    for row in &used {
+        assert!(
+            row.chunks_won > 0 || row.chunks_used > 0,
+            "used rows must have wins or final chunks"
+        );
+    }
+    for c in report.candidates.iter().filter(|c| c.wins == 0) {
+        assert!(
+            !used
+                .iter()
+                .any(|r| r.candidate_id == Some(c.id) && r.chunks_used == 0),
+            "zero-win candidate {} must be omitted",
+            c.id
+        );
+    }
+    assert_eq!(
+        used.iter().map(|r| r.chunks_used).sum::<usize>(),
+        report.searched,
+        "used rows cover every searched chunk exactly once"
     );
 }

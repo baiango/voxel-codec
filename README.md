@@ -53,7 +53,7 @@ cargo run --release --features cuda -- pack <region-dir> out.voxc \
   --coder vpaq --gpu-lib /path/to/libpaq_cuda.so \
   --vpaq-search 32
 
-# CPU-only search measurement (no CUDA): one row per candidate plus winners
+# CPU-only search measurement (no CUDA): one CSV row per used model
 voxel-codec search <region-dir|file.mca> \
   --vpaq-search 32 --search-csv results/search.csv
 
@@ -83,7 +83,8 @@ Options:
 | `--vpaq-params` | `k=v,...` | set `table_bits`, `ctx_mask`, `table_shift`, `weight_shift`, `weight_init`, `flags` |
 | `--threads` | available cores (default), `0` = serial | CPU workers for **pack** and **unpack** |
 | `--csv` | path | append one CSV row per **pack**/**unpack**/**verify** run (also `VOXC_CSV`) |
-| `--search-csv` | path | append per-candidate and final-winner rows for searches (also `VOXC_SEARCH_CSV`) |
+| `--search-csv` | path | append one row per used PAQ model for each search (also `VOXC_SEARCH_CSV`) |
+| `--search-all-csv` | path | optional full-candidate file: every tested candidate plus each winner (also `VOXC_SEARCH_ALL_CSV`) |
 
 `pack` also accepts a single `.mca`; it just produces a one-region archive.
 `stat <dir>` prints the uncompressed/on-disk baseline without packing.
@@ -105,18 +106,36 @@ Rows record the command, input/archive, scope, threads, GPU devices, search
 scheduling, model flags and table parameters, sizes, timings, search work, and
 the verify mismatch count. The normal terminal output is unchanged.
 
-`--search-csv <path>` (or `VOXC_SEARCH_CSV`) appends one row per search
-candidate and one row per distinct final per-chunk winner. Candidate rows carry
-the candidate id, `flags`, `table_bits`, `ctx_mask`, `table_shift`,
-`weight_shift`, `weight_init`, the coded bytes summed over the searched chunks,
-the number of searched chunks it won, and a `cpu_only` flag (kept for report
-compatibility; it is now always zero because every model is GPU-supported).
-Winner rows have
-`row_type=winner`, an empty `coded_bytes`, and `chunks_won` equal to the number
-of chunks that used that model after the fixed-baseline fallback. The header is
-written once and each run appends its rows with a single write. `search` runs the
-same candidate set on the CPU and never writes an archive; `pack`/`verify` with
-`--gpu-lib` write the same schema from the CUDA search.
+`--search-csv <path>` (or `VOXC_SEARCH_CSV`) appends **one row per PAQ model
+the search actually used**. A model is used when it won at least one searched
+chunk or appears in the final per-chunk winner distribution; candidates with
+zero wins are omitted. Each row carries the `candidate_id` (empty for a fixed
+baseline), `flags`, `table_bits`, `ctx_mask`, `table_shift`, `weight_shift`,
+`weight_init`, `chunks_won`, `chunks_used`, the searched-chunk count, the
+search config count `N`, `archive_bytes`, `encode_ms`, `search_ms`, `decode_ms`,
+`mismatches`, and `cpu_only`. The header is written once and each run appends
+its rows with a single write.
+
+The optional `--search-all-csv <path>` (or `VOXC_SEARCH_ALL_CSV`) keeps the
+complete diagnostic file: one `row_type=candidate` row per tested candidate
+(including zero-win configs) with its summed coded bytes, plus one
+`row_type=winner` row per distinct final winner. `search` runs the same
+candidate set on the CPU and never writes an archive; `pack`/`verify` with
+`--gpu-lib` write both files from the actual CUDA search.
+
+### Per-candidate search statistics
+
+`voxel-codec search <region-dir|file.mca> --vpaq-search N --search-csv path`
+runs the same deterministic candidate set as the CUDA search on the CPU and
+reports, for every candidate, its id, flags, table/context/learning parameters,
+coded bytes over the searched chunks, chunks won, and whether it is CPU-only.
+The CSV keeps only the models that were actually selected; add
+`--search-all-csv path` to retain every tested candidate. The command never
+writes an archive; the fixed default model and the archive version are
+unchanged. `pack`/`verify` with `--gpu-lib` write the same rows from the actual
+CUDA search. A 32-candidate measurement on `r.0.0.mca`, including the exact flag
+values that never won, is in
+[`results/SEARCH_RESULTS.md`](results/SEARCH_RESULTS.md).
 
 ## Measured on `New World`
 
