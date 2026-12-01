@@ -533,6 +533,11 @@ pub struct VpaqSearch {
     pub global: crate::vpaq::VpaqParams,
     /// Coded bytes for the global best over the sample.
     pub global_bytes: u64,
+    /// Coded bytes per candidate, summed over every sampled unit.
+    pub candidate_bytes: Vec<u64>,
+    /// Sampled units where each candidate had the smallest stream (ties keep
+    /// the earlier candidate, matching the per-unit winner selection).
+    pub candidate_wins: Vec<usize>,
     /// Populated by the global queue scheduler; `None` for the static split.
     pub queue: Option<QueueMetrics>,
 }
@@ -594,6 +599,8 @@ pub fn vpaq_search(
             best: Vec::new(),
             global: p,
             global_bytes: 0,
+            candidate_bytes: vec![0; configs.len()],
+            candidate_wins: vec![0; configs.len()],
             queue: None,
         });
     }
@@ -647,6 +654,7 @@ pub fn vpaq_search(
     }
     let mut best = Vec::with_capacity(units);
     let mut global_totals = vec![0u64; configs.len()];
+    let mut candidate_wins = vec![0usize; configs.len()];
     for u in 0..units {
         let row = &sizes[u * configs.len()..(u + 1) * configs.len()];
         let mut bi = 0usize;
@@ -658,6 +666,7 @@ pub fn vpaq_search(
         for (i, &v) in row.iter().enumerate() {
             global_totals[i] += v;
         }
+        candidate_wins[bi] += 1;
         best.push(configs[bi]);
     }
     let mut gi = 0usize;
@@ -672,6 +681,8 @@ pub fn vpaq_search(
         best,
         global: configs[gi],
         global_bytes: global_totals[gi],
+        candidate_bytes: global_totals.clone(),
+        candidate_wins,
         queue: None,
     })
 }
@@ -736,6 +747,8 @@ pub fn vpaq_search_queue(
             best: Vec::new(),
             global: p,
             global_bytes: 0,
+            candidate_bytes: vec![0; configs.len()],
+            candidate_wins: vec![0; configs.len()],
             queue: Some(QueueMetrics {
                 device_jobs: vec![0; devices.len()],
                 ..QueueMetrics::default()
@@ -816,6 +829,7 @@ pub fn vpaq_search_queue(
     }
     let mut best = Vec::with_capacity(units);
     let mut global_totals = vec![0u64; configs.len()];
+    let mut candidate_wins = vec![0usize; configs.len()];
     for u in 0..units {
         let row = &sizes[u * configs.len()..(u + 1) * configs.len()];
         let mut bi = 0usize;
@@ -827,6 +841,7 @@ pub fn vpaq_search_queue(
         for (i, &v) in row.iter().enumerate() {
             global_totals[i] += v;
         }
+        candidate_wins[bi] += 1;
         best.push(configs[bi]);
     }
     let mut gi = 0usize;
@@ -841,6 +856,8 @@ pub fn vpaq_search_queue(
         best,
         global: configs[gi],
         global_bytes: global_totals[gi],
+        candidate_bytes: global_totals.clone(),
+        candidate_wins,
         queue: Some(QueueMetrics {
             device_jobs,
             device_busy_cycles: device_busy,

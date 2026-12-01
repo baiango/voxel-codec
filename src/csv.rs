@@ -254,6 +254,90 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// Search instrumentation rows use their own file because one run produces one
+/// row per candidate plus one row per distinct final winner. `row_type` is
+/// `candidate` or `winner`. Column order is stable: append only.
+pub const SEARCH_HEADER: &str = "timestamp,command,input,row_type,candidate_id,\
+flags,table_bits,ctx_mask,table_shift,weight_shift,weight_init,\
+coded_bytes,chunks_won,cpu_only,searched_chunks,search_configs,search_seed";
+
+/// One row in the per-candidate search CSV.
+#[derive(Clone, Copy)]
+pub struct SearchRecord<'a> {
+    pub command: &'a str,
+    pub input: &'a Path,
+    /// `candidate` or `winner`.
+    pub row_type: &'a str,
+    /// Candidate index. `None` for a baseline victory that is not a candidate.
+    pub candidate_id: Option<usize>,
+    pub params: VpaqParams,
+    /// Summed coded bytes; `None` for winner-distribution rows.
+    pub coded_bytes: Option<u64>,
+    /// Candidate wins, or the number of chunks using this winner.
+    pub chunks: usize,
+    pub cpu_only: bool,
+    pub searched_chunks: usize,
+    pub search_configs: usize,
+    pub search_seed: u64,
+}
+
+/// Format one search row, without the trailing newline.
+pub fn format_search_row(rec: &SearchRecord<'_>) -> String {
+    let p = rec.params;
+    let mut s = String::with_capacity(192);
+    field(&mut s, &timestamp_now());
+    field(&mut s, rec.command);
+    field(&mut s, &rec.input.to_string_lossy());
+    field(&mut s, rec.row_type);
+    match rec.candidate_id {
+        Some(id) => field_num(&mut s, id),
+        None => field(&mut s, ""),
+    }
+    field_num(&mut s, p.flags);
+    field_num(&mut s, p.table_bits);
+    field(&mut s, &format!("0x{:04x}", p.ctx_mask));
+    field_num(&mut s, p.table_shift);
+    field_num(&mut s, p.weight_shift);
+    field_num(&mut s, p.weight_init);
+    match rec.coded_bytes {
+        Some(bytes) => field_num(&mut s, bytes),
+        None => field(&mut s, ""),
+    }
+    field_num(&mut s, rec.chunks);
+    field_num(&mut s, u8::from(rec.cpu_only));
+    field_num(&mut s, rec.searched_chunks);
+    field_num(&mut s, rec.search_configs);
+    // The last field intentionally has no trailing comma.
+    s.push_str(&rec.search_seed.to_string());
+    s
+}
+
+/// Append search rows, creating the file and writing the header when needed.
+/// All rows from one run go out in a single `write_all`, so concurrent writers
+/// never truncate each other's rows and a run never interleaves partially.
+pub fn append_search(path: &Path, recs: &[SearchRecord<'_>]) -> io::Result<()> {
+    if recs.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut buf = String::new();
+    if file.metadata()?.len() == 0 {
+        buf.push_str(SEARCH_HEADER);
+        buf.push('\n');
+    }
+    for rec in recs {
+        buf.push_str(&format_search_row(rec));
+        buf.push('\n');
+    }
+    file.write_all(buf.as_bytes())?;
+    file.flush()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

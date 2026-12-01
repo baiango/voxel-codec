@@ -47,6 +47,10 @@ cargo run --release --features cuda -- pack <region-dir> out.voxc \
   --coder vpaq --gpu-lib /path/to/libpaq_cuda.so \
   --vpaq-search 32
 
+# CPU-only search measurement (no CUDA): one row per candidate plus winners
+voxel-codec search <region-dir|file.mca> \
+  --vpaq-search 32 --search-csv results/search.csv
+
 # Dump raw decompressed NBT with Minecraft-chunk offsets for PAQ experiments
 voxel-codec dump-nbt <region-dir> world.nbt
 cargo run --release --features cuda -- gpu-search world.nbt \
@@ -73,6 +77,7 @@ Options:
 | `--vpaq-params` | `k=v,...` | set `table_bits`, `ctx_mask`, `table_shift`, `weight_shift`, `weight_init`, `flags` |
 | `--threads` | available cores (default), `0` = serial | CPU workers for **pack** and **unpack** |
 | `--csv` | path | append one CSV row per **pack**/**unpack**/**verify** run (also `VOXC_CSV`) |
+| `--search-csv` | path | append per-candidate and final-winner rows for searches (also `VOXC_SEARCH_CSV`) |
 
 `pack` also accepts a single `.mca`; it just produces a one-region archive.
 `stat <dir>` prints the uncompressed/on-disk baseline without packing.
@@ -93,6 +98,17 @@ new, and existing rows are never truncated, so many runs can share one file.
 Rows record the command, input/archive, scope, threads, GPU devices, search
 scheduling, model flags and table parameters, sizes, timings, search work, and
 the verify mismatch count. The normal terminal output is unchanged.
+
+`--search-csv <path>` (or `VOXC_SEARCH_CSV`) appends one row per search
+candidate and one row per distinct final per-chunk winner. Candidate rows carry
+the candidate id, `flags`, `table_bits`, `ctx_mask`, `table_shift`,
+`weight_shift`, `weight_init`, the coded bytes summed over the searched chunks,
+the number of searched chunks it won, and a `cpu_only` flag. Winner rows have
+`row_type=winner`, an empty `coded_bytes`, and `chunks_won` equal to the number
+of chunks that used that model after the fixed-baseline fallback. The header is
+written once and each run appends its rows with a single write. `search` runs the
+same candidate set on the CPU and never writes an archive; `pack`/`verify` with
+`--gpu-lib` write the same schema from the CUDA search.
 
 ## Measured on `New World`
 
@@ -372,6 +388,20 @@ static one (`sha256 68a4f208...`), so the scheduler changes only distribution,
 not winners. Queue job split was 62,240 / 54,784 (53.2% / 46.8%) with a 7.0 s
 cross-GPU tail. Global host `fetch_add` cost 0.022 ms over 11 claims; device
 per-job `atomicAdd` averaged 0.399 us and 0.0735% of aggregate GPU wall time.
+
+### Per-candidate search statistics
+
+`voxel-codec search <region-dir|file.mca> --vpaq-search N --search-csv path`
+runs the same deterministic candidate set as the CUDA search on the CPU and
+reports, for every candidate, its id, flags, table/context/learning parameters,
+coded bytes over the searched chunks, chunks won, and whether it is CPU-only.
+It also writes one row per distinct final per-chunk winner. The command never
+writes an archive; the fixed default model and the archive version are
+unchanged. `pack`/`verify` with `--gpu-lib` write the same candidate and winner
+rows from the actual CUDA search. The 32-candidate measurement on
+`r.0.0.mca`, including the exact flag values that never won, is in
+[`results/SEARCH_RESULTS.md`](results/SEARCH_RESULTS.md). Full/large-world
+search benchmarks are deferred until every CPU-only model is ported to CUDA.
 
 ## Archive format
 

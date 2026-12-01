@@ -1,6 +1,6 @@
 //! Anvil (`.mca`) region container: 8 KiB table header plus zlib chunks.
 
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -64,6 +64,29 @@ fn decompress(compression: u8, payload: &[u8]) -> std::io::Result<Vec<u8>> {
         }
     }
     Ok(out)
+}
+
+/// Number of present chunks in a region file, read from the 8 KiB location
+/// table only. This avoids decompressing every chunk when a search only needs
+/// the global chunk count for sampling.
+pub fn chunk_count(path: &Path) -> std::io::Result<usize> {
+    let mut file = File::open(path)?;
+    let mut header = [0u8; 2 * SECTOR];
+    match file.read_exact(&mut header) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(0),
+        Err(e) => return Err(e),
+    }
+    let mut n = 0usize;
+    for i in 0..CHUNKS_PER_REGION {
+        let entry = u32::from_be_bytes(header[4 * i..4 * i + 4].try_into().unwrap());
+        let offset = (entry >> 8) as usize;
+        let sectors = (entry & 0xff) as usize;
+        if offset != 0 && sectors != 0 {
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 pub fn read_region(path: &Path) -> std::io::Result<RawRegion> {

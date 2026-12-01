@@ -165,6 +165,82 @@ pub struct Stats {
     pub search_seed: u64,
     /// Devices used for GPU encode/decode/search; zero means CPU-only.
     pub gpu_devices: usize,
+    /// One row per tested search configuration. Empty when no search ran.
+    pub search_candidates: Vec<CandidateStat>,
+    /// How many chunks ended up using each distinct model after the fixed
+    /// baseline fallback. Empty when no search ran.
+    pub winner_distribution: Vec<WinnerStat>,
+}
+
+/// One configuration candidate measured by the voxel-PAQ search.
+#[derive(Clone, Debug, Default)]
+pub struct CandidateStat {
+    /// Position in the search candidate list.
+    pub id: usize,
+    pub params: VpaqParams,
+    /// Coded bytes for this candidate, summed over every searched chunk.
+    pub bytes: u64,
+    /// Searched chunks where this candidate produced the smallest stream.
+    pub wins: usize,
+    /// True when the configuration enables a model the CUDA kernels do not
+    /// implement. A CPU search can test these; the GPU search masks them out.
+    pub cpu_only: bool,
+}
+
+/// One distinct model chosen by the search, with the number of chunks that
+/// ended up using it after the fixed-baseline fallback.
+#[derive(Clone, Debug, Default)]
+pub struct WinnerStat {
+    pub params: VpaqParams,
+    /// Index in the candidate list, or `None` when the fixed baseline won and
+    /// differs from every candidate.
+    pub candidate_id: Option<usize>,
+    pub chunks: usize,
+}
+
+/// Result of a CPU-side configuration search. It mirrors the measurement part
+/// of the GPU search without touching the archive format.
+#[derive(Clone, Debug, Default)]
+pub struct SearchReport {
+    /// Total chunks in the input.
+    pub units: usize,
+    /// Chunks actually tested.
+    pub searched: usize,
+    pub configs: Vec<VpaqParams>,
+    pub candidates: Vec<CandidateStat>,
+    pub winner_distribution: Vec<WinnerStat>,
+    pub seed: u64,
+    pub search_ms: f64,
+    pub config_chunk_tests: u64,
+    pub baseline: VpaqParams,
+}
+
+/// Group per-chunk model choices into a winner distribution sorted by chunk
+/// count (descending) and then candidate id. Ties in the count keep the lower
+/// id first; baseline-only winners sort after candidates.
+fn summarize_winners(params: &[VpaqParams], candidates: &[CandidateStat]) -> Vec<WinnerStat> {
+    let mut counts: Vec<(VpaqParams, usize)> = Vec::new();
+    for &p in params {
+        if let Some(entry) = counts.iter_mut().find(|(q, _)| *q == p) {
+            entry.1 += 1;
+        } else {
+            counts.push((p, 1));
+        }
+    }
+    let mut out: Vec<WinnerStat> = counts
+        .into_iter()
+        .map(|(params, chunks)| WinnerStat {
+            candidate_id: candidates.iter().find(|c| c.params == params).map(|c| c.id),
+            params,
+            chunks,
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.chunks
+            .cmp(&a.chunks)
+            .then_with(|| a.candidate_id.cmp(&b.candidate_id))
+    });
+    out
 }
 
 struct Interner {
@@ -743,10 +819,18 @@ fn search_multi(
     let mut ids = Vec::with_capacity(n);
     let mut global = None;
     let mut global_bytes = u64::MAX;
+    let mut candidate_bytes = vec![0u64; configs.len()];
+    let mut candidate_wins = vec![0usize; configs.len()];
     for (p, &(a, _)) in parts.into_iter().zip(ranges.iter()) {
         let p = p?;
         ids.extend(p.ids.iter().map(|&i| i + a));
         best.extend(p.best);
+        for (total, add) in candidate_bytes.iter_mut().zip(&p.candidate_bytes) {
+            *total += *add;
+        }
+        for (total, add) in candidate_wins.iter_mut().zip(&p.candidate_wins) {
+            *total += *add;
+        }
         if p.global_bytes < global_bytes {
             global_bytes = p.global_bytes;
             global = Some(p.global);
@@ -758,6 +842,8 @@ fn search_multi(
         best,
         global: global.unwrap_or_default(),
         global_bytes,
+        candidate_bytes,
+        candidate_wins,
         queue: None,
     })
 }
@@ -1339,6 +1425,17 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 stats.search_configs = configs.len() as u32;
                 stats.search_units = search.units;
                 stats.search_ms = search_ms;
+                stats.search_candidates = configs
+                    .iter()
+                    .enumerate()
+                    .map(|(id, &params)| CandidateStat {
+                        id,
+                        params,
+                        bytes: search.candidate_bytes.get(id).copied().unwrap_or(0),
+                        wins: search.candidate_wins.get(id).copied().unwrap_or(0),
+                        cpu_only: params.flags & CPU_ONLY_FLAGS != 0,
+                    })
+                    .collect();
                 if let Some(q) = search.queue.as_ref() {
                     report_queue_metrics(q, search_ms / 1000.0);
                 }
@@ -1461,6 +1558,9 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 vpaq_streams = tuned;
             }
         }
+    }
+    if !stats.search_candidates.is_empty() && !vpaq_chunk_params.is_empty() {
+        stats.winner_distribution = summarize_winners(&vpaq_chunk_params, &stats.search_candidates);
     }
     let vpaq_archive_params = if opts.paq_scope == PaqScope::Chunk {
         if vpaq_chunk_params.is_empty() {
@@ -2237,6 +2337,8 @@ pub struct VerifyReport {
     pub search_units: usize,
     pub search_seed: u64,
     pub gpu_devices: usize,
+    pub search_candidates: Vec<CandidateStat>,
+    pub winner_distribution: Vec<WinnerStat>,
 }
 
 /// Pack the whole input, unpack it, and compare every decompressed chunk byte
@@ -2261,6 +2363,8 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
         search_units: s.search_units,
         search_seed: s.search_seed,
         gpu_devices: s.gpu_devices,
+        search_candidates: s.search_candidates.clone(),
+        winner_distribution: s.winner_distribution.clone(),
         files: cmp.files,
         chunks: cmp.chunks,
         mismatches: cmp.mismatches,
@@ -2316,4 +2420,245 @@ pub fn compare(input: &Path, decoded_dir: &Path) -> io::Result<CompareReport> {
         }
     }
     Ok(rep)
+}
+
+/// One section's decoded inputs, shared by every candidate in a CPU search.
+#[derive(Clone)]
+struct SectionPlan {
+    indices: Section,
+    palette_len: usize,
+    classes: Vec<u8>,
+    below: Option<Layer>,
+}
+
+/// A chunk decoded once so a CPU search can re-encode it under many models
+/// without re-parsing the NBT for every candidate.
+#[derive(Clone, Default)]
+struct ChunkPlan {
+    sections: Vec<SectionPlan>,
+}
+
+/// Decode one section exactly the way `plan_vpaq` would, but without coding it.
+fn plan_section_inputs(section: &Tag, below: Option<&Layer>) -> Option<(SectionPlan, Layer)> {
+    let bc = section.get("block_states")?;
+    let Tag::Compound(items) = bc else {
+        return None;
+    };
+    let palette_list = items
+        .iter()
+        .find(|(k, _)| k == "palette")
+        .map(|(_, v)| v)
+        .and_then(Tag::as_list)?;
+    if palette_list.len() < 2 || palette_list.len() > 256 {
+        return None;
+    }
+    let data = items
+        .iter()
+        .find(|(k, t)| k == "data" && matches!(t, Tag::LongArray(_)))
+        .map(|(_, t)| t)?;
+    let Tag::LongArray(data) = data else {
+        return None;
+    };
+    let palette_len = palette_list.len();
+    let bits = packed_bits(palette_len);
+    if data.len() != longs_for(bits) {
+        return None;
+    }
+    let mut indices = [0u8; VOL];
+    if !unpack_indices(data, bits, &mut indices) {
+        return None;
+    }
+    if indices.iter().any(|&i| i as usize >= palette_len) {
+        return None;
+    }
+    if pack_indices(&indices, bits) != *data {
+        return None;
+    }
+    let classes = palette_classes(palette_list);
+    let top = crate::vpaq::top_layer(&indices);
+    Some((
+        SectionPlan {
+            indices,
+            palette_len,
+            classes,
+            below: below.copied(),
+        },
+        top,
+    ))
+}
+
+/// Parse one raw chunk into the per-section inputs a voxel model needs. A
+/// chunk that cannot be parsed byte-exactly yields an empty plan, matching the
+/// GPU path, where it contributes no coded sections.
+fn collect_chunk_plan(chunk: &region::RawChunk) -> ChunkPlan {
+    let Some(doc) = nbt::parse(&chunk.nbt)
+        .ok()
+        .filter(|doc| nbt::write(doc) == chunk.nbt)
+    else {
+        return ChunkPlan::default();
+    };
+    let mut plan = ChunkPlan::default();
+    if let Some(sections) = doc.root.get("sections").and_then(Tag::as_list) {
+        let mut below = BelowTracker::default();
+        for section in sections {
+            let y = section_y(section);
+            let layer = below.layer(y);
+            let (sec, top) = match plan_section_inputs(section, layer) {
+                Some((sec, top)) => (Some(sec), Some(top)),
+                None => (None, None),
+            };
+            if let Some(sec) = sec {
+                plan.sections.push(sec);
+            }
+            below.advance(y, top);
+        }
+    }
+    plan
+}
+
+/// Coded voxel-stream length for one chunk under one model. The skeleton is
+/// not part of this stream, so this is directly comparable to the CUDA
+/// search's per-(config, chunk) size.
+fn encode_plan(plan: &ChunkPlan, params: VpaqParams) -> u64 {
+    let mut model = crate::vpaq::VoxelModel::with_params(params);
+    let mut enc = RangeEncoder::new();
+    for section in &plan.sections {
+        model.encode_section(
+            &section.indices,
+            section.palette_len,
+            &section.classes,
+            section.below.as_ref(),
+            &mut enc,
+        );
+    }
+    enc.finish().len() as u64
+}
+
+/// Run the same candidate set as the CUDA search on the CPU. This is the
+/// measurement path for hosts without CUDA; it never writes an archive and
+/// never changes the fixed default model.
+pub fn cpu_search(input: &Path, opts: Options) -> io::Result<SearchReport> {
+    let started = Instant::now();
+    let paths = if input.is_file() {
+        vec![input.to_path_buf()]
+    } else {
+        region_paths(&region_dir(input)?)?
+    };
+    if paths.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no .mca files found",
+        ));
+    }
+
+    // The GPU sampler walks the flattened chunk list and picks evenly spaced
+    // units. Reproduce that here so the two search modes report the same ids.
+    let mut region_chunks = Vec::with_capacity(paths.len());
+    let mut total = 0usize;
+    for path in &paths {
+        let n = region::chunk_count(path)?;
+        region_chunks.push(n);
+        total += n;
+    }
+    let max_units = opts.vpaq_search_chunks as usize;
+    let units = if max_units == 0 {
+        total
+    } else {
+        max_units.min(total)
+    };
+    let sample_ids: Vec<usize> = if units == 0 {
+        Vec::new()
+    } else {
+        (0..units).map(|i| i * total / units).collect()
+    };
+
+    let seed = env_seed("VOXC_VPAQ_SEED", DEFAULT_VPAQ_SEED);
+    let want = opts.vpaq_search.max(1) as usize;
+    let configs = crate::vpaq::search_configs(want, seed);
+    let baseline = opts.vpaq_params;
+    let ncfg = configs.len();
+    let n_all = ncfg + 1;
+
+    let mut candidate_bytes = vec![0u64; ncfg];
+    let mut candidate_wins = vec![0usize; ncfg];
+    let mut chosen_params: Vec<VpaqParams> = Vec::new();
+    let mut searched = 0usize;
+    let mut base = 0usize;
+    let mut sample_pos = 0usize;
+
+    for (path, &region_n) in paths.iter().zip(&region_chunks) {
+        if region_n == 0 {
+            continue;
+        }
+        let raw = region::read_region(path)?;
+        let mut local_samples = Vec::new();
+        while sample_pos < sample_ids.len() && sample_ids[sample_pos] < base + region_n {
+            local_samples.push(sample_ids[sample_pos] - base);
+            sample_pos += 1;
+        }
+        if local_samples.is_empty() {
+            base += region_n;
+            continue;
+        }
+        let plans: Vec<ChunkPlan> =
+            crate::parallel::map_indexed(local_samples.len(), opts.threads, |i| {
+                collect_chunk_plan(&raw.chunks[local_samples[i]])
+            });
+        let jobs = plans.len() * n_all;
+        let sizes = crate::parallel::map_indexed(jobs, opts.threads, |job| {
+            let u = job / n_all;
+            let c = job % n_all;
+            let params = if c == ncfg { baseline } else { configs[c] };
+            encode_plan(&plans[u], params)
+        });
+        searched += plans.len();
+        for u in 0..plans.len() {
+            let row = &sizes[u * n_all..(u + 1) * n_all];
+            let mut best = 0usize;
+            for c in 1..ncfg {
+                if row[c] < row[best] {
+                    best = c;
+                }
+            }
+            for c in 0..ncfg {
+                candidate_bytes[c] += row[c];
+            }
+            candidate_wins[best] += 1;
+            // The pack path keeps the tuned stream unless the fixed baseline
+            // is strictly smaller. Record that final choice, not just the
+            // search winner.
+            let chosen = if row[ncfg] < row[best] {
+                baseline
+            } else {
+                configs[best]
+            };
+            chosen_params.push(chosen);
+        }
+        base += region_n;
+    }
+
+    let candidates: Vec<CandidateStat> = configs
+        .iter()
+        .enumerate()
+        .map(|(id, &params)| CandidateStat {
+            id,
+            params,
+            bytes: candidate_bytes[id],
+            wins: candidate_wins[id],
+            cpu_only: params.flags & CPU_ONLY_FLAGS != 0,
+        })
+        .collect();
+    let winner_distribution = summarize_winners(&chosen_params, &candidates);
+
+    Ok(SearchReport {
+        units: total,
+        searched,
+        configs,
+        candidates,
+        winner_distribution,
+        seed,
+        search_ms: started.elapsed().as_secs_f64() * 1000.0,
+        config_chunk_tests: (ncfg * searched) as u64,
+        baseline,
+    })
 }

@@ -1,0 +1,43 @@
+configs           32
+chunks            794 (794 searched)
+seed              0x5eed1234
+search            92151 ms
+baseline          flags=60 table=2^17 ctx=0xffff table_shift=1 weight_shift=13 init=8192
+ id      kind        bytes     wins  params
+  0       gpu       859292      792  flags=60 table=2^14 ctx=0xffff table_shift=1 weight_shift=13 init=8192
+  1  cpu-only      1118116        0  flags=1880 table=2^15 ctx=0x2010 table_shift=5 weight_shift=12 init=8192
+  2  cpu-only      1021864        0  flags=910 table=2^14 ctx=0x3998 table_shift=3 weight_shift=15 init=1024
+  3  cpu-only      1086104        0  flags=1984 table=2^15 ctx=0xdada table_shift=3 weight_shift=10 init=512
+  4  cpu-only       896544        0  flags=321 table=2^15 ctx=0xffff table_shift=2 weight_shift=13 init=1024
+  5  cpu-only      1141576        0  flags=1546 table=2^13 ctx=0x008e table_shift=1 weight_shift=12 init=24576
+  6  cpu-only      1172641        0  flags=760 table=2^15 ctx=0xc714 table_shift=2 weight_shift=9 init=24576
+  7  cpu-only      1508625        0  flags=2047 table=2^14 ctx=0xfbfe table_shift=6 weight_shift=16 init=8192
+  8  cpu-only      1524154        0  flags=626 table=2^14 ctx=0x2000 table_shift=7 weight_shift=15 init=16384
+  9  cpu-only      1010466        0  flags=201 table=2^15 ctx=0xd891 table_shift=4 weight_shift=10 init=512
+ 10  cpu-only      1311969        0  flags=619 table=2^15 ctx=0x0f57 table_shift=6 weight_shift=16 init=4096
+ 11  cpu-only      1248461        0  flags=89 table=2^13 ctx=0xffff table_shift=2 weight_shift=9 init=4096
+ 12  cpu-only       996673        0  flags=1129 table=2^15 ctx=0x379d table_shift=3 weight_shift=16 init=2048
+ 13  cpu-only      1696138        0  flags=1062 table=2^14 ctx=0x0480 table_shift=4 weight_shift=14 init=49152
+ 14  cpu-only      2109016        0  flags=1054 table=2^15 ctx=0xffbf table_shift=4 weight_shift=14 init=32768
+ 15  cpu-only       881761        2  flags=205 table=2^13 ctx=0x8ce2 table_shift=2 weight_shift=12 init=16384
+ 16  cpu-only      1013449        0  flags=821 table=2^13 ctx=0xddfe table_shift=4 weight_shift=15 init=8192
+ 17       gpu      1954785        0  flags=33 table=2^15 ctx=0x4c04 table_shift=7 weight_shift=16 init=49152
+ 18  cpu-only      1338932        0  flags=1018 table=2^15 ctx=0x4004 table_shift=5 weight_shift=16 init=8192
+ 19  cpu-only      1193729        0  flags=1922 table=2^14 ctx=0xff3f table_shift=2 weight_shift=15 init=12288
+ 20       gpu      1132422        0  flags=63 table=2^15 ctx=0x7ffe table_shift=7 weight_shift=10 init=12288
+ 21  cpu-only      1254464        0  flags=1242 table=2^15 ctx=0xffff table_shift=1 weight_shift=13 init=49152
+ 22  cpu-only      2996156        0  flags=1926 table=2^13 ctx=0x4023 table_shift=7 weight_shift=16 init=32768
+ 23  cpu-only      1210684        0  flags=470 table=2^14 ctx=0xabea table_shift=7 weight_shift=12 init=16384
+ 24  cpu-only      1292671        0  flags=1134 table=2^13 ctx=0x18e4 table_shift=6 weight_shift=12 init=2048
+ 25  cpu-only      1365558        0  flags=1896 table=2^15 ctx=0x186b table_shift=1 weight_shift=14 init=49152
+ 26  cpu-only      1975425        0  flags=1678 table=2^15 ctx=0x50c7 table_shift=6 weight_shift=16 init=512
+ 27  cpu-only      1063546        0  flags=1316 table=2^14 ctx=0x500c table_shift=2 weight_shift=10 init=512
+ 28  cpu-only      1141125        0  flags=1166 table=2^15 ctx=0xffdf table_shift=6 weight_shift=10 init=32768
+ 29  cpu-only      1430345        0  flags=1121 table=2^15 ctx=0xb41e table_shift=5 weight_shift=16 init=32768
+ 30  cpu-only      1484333        0  flags=1607 table=2^14 ctx=0x8bfc table_shift=5 weight_shift=13 init=32768
+ 31  cpu-only      1048380        0  flags=1253 table=2^15 ctx=0x9d7f table_shift=5 weight_shift=13 init=4096
+never won         30/32 candidates
+winners (final per-chunk choice)
+     694 chunks  id=0  flags=60 table=2^14 ctx=0xffff table_shift=1 weight_shift=13 init=8192
+      98 chunks  id=baseline  flags=60 table=2^17 ctx=0xffff table_shift=1 weight_shift=13 init=8192
+       2 chunks  id=15  flags=205 table=2^13 ctx=0x8ce2 table_shift=2 weight_shift=12 init=16384

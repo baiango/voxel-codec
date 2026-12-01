@@ -99,6 +99,108 @@ fn write_csv(path: &Option<PathBuf>, rec: &voxel_codec::csv::Record<'_>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn write_search_csv(
+    path: &Option<PathBuf>,
+    command: &str,
+    input: &Path,
+    candidates: &[codec::CandidateStat],
+    winners: &[codec::WinnerStat],
+    searched: usize,
+    configs: usize,
+    seed: u64,
+) {
+    let Some(path) = path else {
+        return;
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let mut rows = Vec::with_capacity(candidates.len() + winners.len());
+    for c in candidates {
+        rows.push(voxel_codec::csv::SearchRecord {
+            command,
+            input,
+            row_type: "candidate",
+            candidate_id: Some(c.id),
+            params: c.params,
+            coded_bytes: Some(c.bytes),
+            chunks: c.wins,
+            cpu_only: c.cpu_only,
+            searched_chunks: searched,
+            search_configs: configs,
+            search_seed: seed,
+        });
+    }
+    for w in winners {
+        rows.push(voxel_codec::csv::SearchRecord {
+            command,
+            input,
+            row_type: "winner",
+            candidate_id: w.candidate_id,
+            params: w.params,
+            coded_bytes: None,
+            chunks: w.chunks,
+            cpu_only: w.params.flags & voxel_codec::vpaq::CPU_ONLY_FLAGS != 0,
+            searched_chunks: searched,
+            search_configs: configs,
+            search_seed: seed,
+        });
+    }
+    if let Err(e) = voxel_codec::csv::append_search(path, &rows) {
+        eprintln!("warning: cannot append {}: {e}", path.display());
+    }
+}
+
+fn params_line(p: voxel_codec::vpaq::VpaqParams) -> String {
+    format!(
+        "flags={} table=2^{} ctx=0x{:04x} table_shift={} weight_shift={} init={}",
+        p.flags, p.table_bits, p.ctx_mask, p.table_shift, p.weight_shift, p.weight_init
+    )
+}
+
+fn report_search(r: &codec::SearchReport) {
+    println!("configs           {}", r.configs.len());
+    println!("chunks            {} ({} searched)", r.units, r.searched);
+    println!("seed              0x{:x}", r.seed);
+    println!("search            {:.0} ms", r.search_ms);
+    println!("baseline          {}", params_line(r.baseline));
+    println!(
+        "{:>3} {:>9} {:>12} {:>8}  params",
+        "id", "kind", "bytes", "wins"
+    );
+    let mut never = 0usize;
+    for c in &r.candidates {
+        if c.wins == 0 {
+            never += 1;
+        }
+        println!(
+            "{:>3} {:>9} {:>12} {:>8}  {}",
+            c.id,
+            if c.cpu_only { "cpu-only" } else { "gpu" },
+            c.bytes,
+            c.wins,
+            params_line(c.params)
+        );
+    }
+    println!(
+        "never won         {}/{} candidates",
+        never,
+        r.candidates.len()
+    );
+    println!("winners (final per-chunk choice)");
+    for w in &r.winner_distribution {
+        println!(
+            "  {:>6} chunks  id={}  {}",
+            w.chunks,
+            w.candidate_id
+                .map(|id| id.to_string())
+                .unwrap_or_else(|| "baseline".into()),
+            params_line(w.params)
+        );
+    }
+}
+
 fn usage() {
     eprintln!(
         "voxel-codec -- structure-aware lossless codec for Minecraft Java worlds\n\
@@ -113,6 +215,7 @@ fn usage() {
          \x20 voxel-codec verify <region-dir|file.mca> [options]\n\
          \x20 voxel-codec compare <region-dir> <decoded-dir>\n\
          \x20 voxel-codec stat   <region-dir|file.mca>\n\
+         \x20 voxel-codec search <region-dir|file.mca> [options]\n\
          \x20 voxel-codec dump   <region-dir|file.mca> <boxes.bin>\n\
          \x20 voxel-codec dump-nbt <region-dir|file.mca> <nbt.bin>\n\
          \x20 voxel-codec vpaq-stat <region-dir|file.mca>\n\
@@ -138,7 +241,9 @@ fn usage() {
          \x20                            bits 64..1024 are CPU-only until ported to CUDA\n\
          \x20 --threads <n>             CPU workers for pack/unpack (default cores, 0 serial)\n\
          \x20 --csv <path>              append one CSV row per pack/unpack/verify run\n\
-         \x20                            (or set VOXC_CSV)"
+         \x20                            (or set VOXC_CSV)\n\
+         \x20 --search-csv <path>       append per-candidate and final-winner search rows\n\
+         \x20                            (or set VOXC_SEARCH_CSV)"
     );
 }
 
@@ -167,9 +272,12 @@ fn parse_vpaq_params(
     Ok(p)
 }
 
-fn parse_options(args: &[String]) -> Result<(Options, Option<PathBuf>, Vec<String>), String> {
+fn parse_options(
+    args: &[String],
+) -> Result<(Options, Option<PathBuf>, Option<PathBuf>, Vec<String>), String> {
     let mut opts = Options::default();
     let mut csv = None;
+    let mut search_csv = None;
     let mut pos = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -178,6 +286,11 @@ fn parse_options(args: &[String]) -> Result<(Options, Option<PathBuf>, Vec<Strin
                 i += 1;
                 let v = args.get(i).ok_or("--csv needs a path")?;
                 csv = Some(PathBuf::from(v));
+            }
+            "--search-csv" => {
+                i += 1;
+                let v = args.get(i).ok_or("--search-csv needs a path")?;
+                search_csv = Some(PathBuf::from(v));
             }
             "--coder" => {
                 i += 1;
@@ -253,7 +366,7 @@ fn parse_options(args: &[String]) -> Result<(Options, Option<PathBuf>, Vec<Strin
         }
         i += 1;
     }
-    Ok((opts, csv, pos))
+    Ok((opts, csv, search_csv, pos))
 }
 
 fn main() -> ExitCode {
@@ -277,7 +390,7 @@ fn main() -> ExitCode {
         eprintln!("gpu-search needs a build with --features cuda");
         return ExitCode::FAILURE;
     }
-    let (opts, csv, pos) = match parse_options(&args[1..]) {
+    let (opts, csv, search_csv, pos) = match parse_options(&args[1..]) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -287,6 +400,8 @@ fn main() -> ExitCode {
     };
     // A path from --csv wins; otherwise benchmark scripts can export VOXC_CSV.
     let csv_path = csv.or_else(|| std::env::var_os("VOXC_CSV").map(PathBuf::from));
+    let search_csv_path =
+        search_csv.or_else(|| std::env::var_os("VOXC_SEARCH_CSV").map(PathBuf::from));
 
     let result = match cmd.as_str() {
         "pack" => {
@@ -301,6 +416,16 @@ fn main() -> ExitCode {
                 write_csv(
                     &csv_path,
                     &voxel_codec::csv::Record::from_stats("pack", &input, Some(&out), opts, &s, 0),
+                );
+                write_search_csv(
+                    &search_csv_path,
+                    "pack",
+                    &input,
+                    &s.search_candidates,
+                    &s.winner_distribution,
+                    s.search_units,
+                    s.search_configs as usize,
+                    s.search_seed,
                 );
             })
         }
@@ -385,6 +510,16 @@ fn main() -> ExitCode {
                     &csv_path,
                     &voxel_codec::csv::Record::from_verify("verify", &input, opts, &r),
                 );
+                write_search_csv(
+                    &search_csv_path,
+                    "verify",
+                    &input,
+                    &r.search_candidates,
+                    &r.winner_distribution,
+                    r.search_units,
+                    r.search_configs as usize,
+                    r.search_seed,
+                );
                 if r.mismatches != 0 {
                     std::process::exit(1);
                 }
@@ -403,6 +538,34 @@ fn main() -> ExitCode {
                 println!(
                     "bits/voxel        {:.3}",
                     8.0 * bytes as f64 / raw.max(1) as f64
+                );
+            })
+        }
+        "search" => {
+            if pos.len() != 1 {
+                usage();
+                return ExitCode::FAILURE;
+            }
+            if opts.vpaq_search == 0 {
+                eprintln!("error: search needs --vpaq-search > 0");
+                return ExitCode::FAILURE;
+            }
+            if opts.paq_scope != PaqScope::Chunk {
+                eprintln!("error: search supports chunk scope only");
+                return ExitCode::FAILURE;
+            }
+            let input = PathBuf::from(&pos[0]);
+            codec::cpu_search(&input, opts).map(|r| {
+                report_search(&r);
+                write_search_csv(
+                    &search_csv_path,
+                    "search",
+                    &input,
+                    &r.candidates,
+                    &r.winner_distribution,
+                    r.searched,
+                    r.configs.len(),
+                    r.seed,
                 );
             })
         }
