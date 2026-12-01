@@ -26,6 +26,15 @@ fn pct(a: usize, b: usize) -> String {
     }
 }
 
+fn meta_coder_name(coder: u8) -> &'static str {
+    match coder {
+        0 => "raw",
+        1 => "zlib -9",
+        2 => "xz -9e",
+        _ => "unknown",
+    }
+}
+
 fn coder_name(o: Options) -> String {
     let scope = match o.paq_scope {
         PaqScope::Chunk => "voxel-aware PAQ, one model per Minecraft chunk",
@@ -70,6 +79,14 @@ fn report(stats: &Stats, opts: Options) {
         println!(
             "vs zlib payload   {:.2}x smaller",
             stats.on_disk_payload as f64 / stats.archive_bytes as f64
+        );
+    }
+    if stats.metadata_bytes > 0 {
+        println!(
+            "metadata          {} raw -> {} coded ({})",
+            human(stats.metadata_raw_bytes),
+            human(stats.metadata_bytes),
+            meta_coder_name(stats.metadata_coder)
         );
     }
     if stats.chunks > 0 {
@@ -578,6 +595,14 @@ fn main() -> ExitCode {
                 println!("regions           {}", s.regions);
                 println!("chunks            {}", s.chunks);
                 println!("archive           {}", human(s.archive_bytes));
+                if s.metadata_bytes > 0 {
+                    println!(
+                        "metadata          {} raw -> {} coded ({})",
+                        human(s.metadata_raw_bytes),
+                        human(s.metadata_bytes),
+                        meta_coder_name(s.metadata_coder)
+                    );
+                }
                 println!("NBT decompressed  {}", human(s.nbt_bytes));
                 println!("decode            {:.0} ms", s.decode_ms);
                 write_csv(
@@ -636,6 +661,14 @@ fn main() -> ExitCode {
                 println!("chunks            {}", r.chunks);
                 println!("NBT bytes         {}", human(r.nbt_bytes));
                 println!("archive           {}", human(r.archive_bytes));
+                if r.metadata_bytes > 0 {
+                    println!(
+                        "metadata          {} raw -> {} coded ({})",
+                        human(r.metadata_raw_bytes),
+                        human(r.metadata_bytes),
+                        meta_coder_name(r.metadata_coder)
+                    );
+                }
                 println!("skeleton (NBT)    {}", human(r.skeleton_bytes));
                 println!("skeleton (coded)  {}", human(r.skeleton_zlib_bytes));
                 if r.skeleton_token_bytes > 0 {

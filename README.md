@@ -133,7 +133,7 @@ values that never won, is in
 
 Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
 241.50 MB of decompressed chunk NBT. The external baselines and the current default were measured on an Apple M4.
-The current default is the fixed v23 model with 10 CPU threads; GPU search is a separate mode.
+The current default is the fixed v24 model with 10 CPU threads; GPU search is a separate mode.
 
 | | bytes | device | encode | decode | vs region files | vs zlib payload |
 |---|---:|---|---:|---:|---:|---:|
@@ -141,7 +141,7 @@ The current default is the fixed v23 model with 10 CPU threads; GPU search is a 
 | Minecraft zlib payloads | 32.49 MB | — | — | — | 1.62x | 1.00x |
 | Linear V1, zstd 6 (default) | 28.03 MB | Apple M4 | 1.31 s | 1.62 s | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | Apple M4 | 15.94 s | 1.79 s | 2.34x | 1.45x |
-| **default (v23): voxel PAQ + PPMd palette/biomes + residual models** | **11.01 MB** | **Apple M4 (CPU, 10 threads)** | **56.6 s** | **36.2 s** | **4.78x** | **2.95x** |
+| **default (v24): voxel PAQ + PPMd palette/biomes + residual models** | **10.83 MB** | **Apple M4 (CPU, 10 threads)** | **63.7 s** | **40.5 s** | **4.85x** | **3.00x** |
 
 ### Previous model (v11, `flags=0`)
 
@@ -547,6 +547,70 @@ current-order streams. Those variants are documented and not integrated.
 cargo run --release --bin fieldxz -- nbt DUMP/all__other__stored.bin
 ```
 
+#### Compressed archive header metadata (archive v24)
+
+v23 still stored the archive header tables verbatim: the voxel-PAQ parameters,
+the region table including all 1,024 timestamps per region, the chunk table, the
+voxel stream length table, and a standalone zlib heightmap mask table. On the
+whole New World those tables add up to 211,802 B, about 1.9% of the archive,
+even though very little of that is entropy -- most timestamps are zero, chunk
+fields repeat, and stream lengths are small integers.
+
+v24 writes the tables, in archive order, into one metadata blob at the front of
+the archive: voxel-PAQ parameters, region table, chunk table, stream lengths,
+then the raw heightmap mask table. The blob is coded with whichever of raw,
+`zlib -9` and `xz -9e` is smallest; the coder byte and the raw/coded lengths are
+stored, so decode is deterministic and independent of the zlib/liblzma build.
+Stream lengths move into the blob (they used to sit next to the streams); every
+other stream keeps its v23 position.
+
+Per-table sizes, measured on the packed archives:
+
+| input | block | raw | zlib -9 | xz -9e |
+|---|---|---:|---:|---:|
+| `r.0.0` | voxel-PAQ params | 13 | 21 | 72 |
+| | region table (1 x timestamps) | 4,116 | 358 | 364 |
+| | chunk table (794) | 11,120 | 4,131 | 2,984 |
+| | stream lengths (794) | 6,356 | 1,064 | 880 |
+| | heightmap mask table | 6,461 | 1,127 | 1,132 |
+| | **combined blob** | **28,066** | **7,046** | **5,156** |
+| New World | voxel-PAQ params | 13 | 21 | 72 |
+| | region table (12 x timestamps) | 49,348 | 2,734 | 2,120 |
+| | chunk table (7,314) | 102,400 | 36,205 | 23,316 |
+| | stream lengths (7,314) | 58,516 | 9,531 | 6,832 |
+| | heightmap mask table | 8,832 | 1,519 | 1,480 |
+| | **combined blob** | **219,109** | **51,511** | **33,176** |
+
+The combined blob beats coding each table separately on both inputs (sum of the
+per-table minima: 5,362 B for `r.0.0`, 33,761 B for the world). The light
+manifest already stored a coder byte and picked the smallest of raw/zlib/xz in
+v21; on these archives xz wins for it too (raw 6,012 -> zlib 1,525 / xz **1,468**
+B on `r.0.0`; raw 59,014 -> zlib 13,456 / xz **11,928** B on the world), so its
+format is unchanged. The heightmap mask table alone would pick zlib on `r.0.0`
+(1,127 vs 1,132 B) and xz on the world (1,480 vs 1,519 B); joining it to the
+metadata blob is 40 B smaller than a separate table on `r.0.0` and 19 B larger
+on the world, while saving the extra coder byte and length field.
+
+End-to-end archives (CPU, `--vpaq-search 0 --threads 10`, v24 against v23):
+
+| input | v23 archive | v24 archive | margin |
+|---|---:|---:|---:|
+| `r.0.0.mca` | 1,120,751 B | **1,103,188 B** | **17,563 B (1.57%)** |
+| New World (12 regions) | 11,011,083 B | **10,832,474 B** | **178,609 B (1.62%)** |
+
+Both archives were unpacked and compared with the source with **0 mismatches**;
+metadata is 28,066 -> 5,173 B on `r.0.0` and 219,109 -> 33,193 B on the world
+(the stored section includes the 1-byte coder and two 8-byte lengths). A repeat
+pack with 3 threads instead of 10 produced the same archive bytes.
+
+Decode still accepts v23 archives: the old header positions, the standalone
+zlib heightmap table and the trailing stream lengths are parsed branch for
+branch, so existing archives need no migration. Corrupt metadata coders,
+damaged coded payloads and truncations at every header/stream boundary return
+an error instead of panicking. Tests cover empty, single-region and
+multi-region metadata tables, all-zero and sparse timestamp tables, the v23
+fixture (`tests/fixtures/v23_min`), and exact region-file round-trips.
+
 #### One CPU thread vs one CUDA thread (voxel-PAQ)
 
 `thrbench` encodes the same chunks with one pinned CPU thread and one CUDA thread
@@ -736,18 +800,24 @@ rows from the actual CUDA search. The 32-candidate measurement on
 ## Archive format
 
 ```
-VOXC, version 23
+VOXC, version 24 (decoder also accepts version 23)
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  2 = xz, 3 = xz over the NBT token stream
                     (`src/ntok.rs`); 0 (zlib) and 1 (generic PAQ) are
                     decode-only for older archives
-vpaq params         count, then per model: table_bits, table_shift,
-                    weight_shift, flags u16, ctx_mask u16, weight_init u16
-regions             x, z, 1024 timestamps, first chunk, chunk count
-chunks              local index, original compression, flags u8
-                    (bit 0 raw, bits 1..6 removed heightmap types,
-                    bit 7 light residual present),
-                    NBT length, skeleton length, palette entry count u16
+metadata            coder u8 (0 = raw, 1 = zlib -9, 2 = xz -9e),
+                    raw length, coded length, bytes. In order:
+                      vpaq params: count, then per model table_bits,
+                        table_shift, weight_shift, flags u16, ctx_mask u16,
+                        weight_init u16
+                      regions: x, z, 1024 timestamps, first chunk, count
+                      chunks: local index, original compression, flags u8
+                        (bit 0 raw, bits 1..6 removed heightmap types,
+                        bit 7 light residual present), NBT length,
+                        skeleton length, palette entry count u16
+                      stream lengths: count, then one u64 per stream
+                      heightmap table: key count, then per key u16 length,
+                        bytes, u8 type mask
 skeleton            non-palette, non-biome skeleton: raw length, coded
                     length, bytes (raw xz for coder 2, xz of the NBT
                     token stream for coder 3)
@@ -761,16 +831,20 @@ biomes              coder u8 (2 = PPMd7 over the biome-aware token
                     order u32, memory u32,
                     raw length, token length (0 for coders 0/1),
                     coded length, bytes
-heightmaps          zlib-compressed table: key count, then per key
-                    u16 length, bytes, u8 type mask
 heightmap residual  coded length, dedicated heightmap-PAQ bytes (`src/hres.rs`)
 light manifest      coder u8 (0 = raw, 1 = zlib, 2 = xz), raw length,
                     coded length, bytes; per chunk with bit 7: mask and
                     compact section/position layout
 light block         coded length, dedicated light-PAQ bytes
 light sky           coded length, dedicated light-PAQ bytes
-streams             count, lengths, bytes
+streams             bytes (their lengths are in the metadata blob)
 ```
+
+v23 used the same layout except that the voxel-PAQ parameters, region table and
+chunk table were uncompressed directly after the skeleton coder, the stream
+lengths were a count and length list right before the streams, and the
+heightmap mask table was a standalone zlib block after the biome stream.
+`unpack` parses both layouts.
 
 The chunk table's palette entry count splits the concatenated palette stream
 into per-chunk slices. Each slice is a sequence of complete named `block_states`

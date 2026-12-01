@@ -24,7 +24,7 @@ skel_sky_light_raw,skel_block_entities_raw,skel_entities_raw,skel_other_raw,\
 skel_palette_coded,skel_biomes_coded,skel_heightmaps_coded,skel_block_light_coded,\
 skel_sky_light_coded,skel_block_entities_coded,skel_entities_coded,skel_other_coded,\
 heightmap_omitted_chunks,heightmap_kept_chunks,heightmap_saved_bytes,\
-heightmap_map_bytes";
+heightmap_map_bytes,metadata_raw_bytes,metadata_bytes,metadata_coder";
 
 /// Scalar measurements shared by the three instrumented commands.
 #[derive(Clone, Debug, Default)]
@@ -48,6 +48,9 @@ pub struct Metrics {
     pub heightmap_kept_chunks: usize,
     pub heightmap_saved_bytes: usize,
     pub heightmap_map_bytes: usize,
+    pub metadata_raw_bytes: usize,
+    pub metadata_bytes: usize,
+    pub metadata_coder: u8,
 }
 
 impl Metrics {
@@ -72,6 +75,9 @@ impl Metrics {
             heightmap_kept_chunks: s.heightmap_kept_chunks,
             heightmap_saved_bytes: s.heightmap_saved_bytes,
             heightmap_map_bytes: s.heightmap_map_bytes,
+            metadata_raw_bytes: s.metadata_raw_bytes,
+            metadata_bytes: s.metadata_bytes,
+            metadata_coder: s.metadata_coder,
         }
     }
 
@@ -96,6 +102,9 @@ impl Metrics {
             heightmap_kept_chunks: r.heightmap_kept_chunks,
             heightmap_saved_bytes: r.heightmap_saved_bytes,
             heightmap_map_bytes: r.heightmap_map_bytes,
+            metadata_raw_bytes: r.metadata_raw_bytes,
+            metadata_bytes: r.metadata_bytes,
+            metadata_coder: r.metadata_coder,
         }
     }
 }
@@ -229,8 +238,11 @@ pub fn format_row(rec: &Record<'_>) -> String {
     field_num(&mut s, m.heightmap_omitted_chunks);
     field_num(&mut s, m.heightmap_kept_chunks);
     field_num(&mut s, m.heightmap_saved_bytes);
+    field_num(&mut s, m.heightmap_map_bytes);
+    field_num(&mut s, m.metadata_raw_bytes);
+    field_num(&mut s, m.metadata_bytes);
     // The last field intentionally has no trailing comma.
-    s.push_str(&m.heightmap_map_bytes.to_string());
+    s.push_str(&m.metadata_coder.to_string());
     s
 }
 

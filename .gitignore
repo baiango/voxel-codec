@@ -7,6 +7,9 @@
 *.boxes
 *.so
 *.mca
+# Tiny fixtures used by tests (not sample worlds)
+!tests/fixtures/**/*.mca
+!tests/fixtures/**/*.voxc
 
 # Generated GPU search output
 /gpu/results/

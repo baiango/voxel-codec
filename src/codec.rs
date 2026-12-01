@@ -50,7 +50,14 @@ use crate::region::{self, Header, OutChunk};
 use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS, FLAG_BLOCK_CLASS};
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 23;
+/// v24 compresses the archive header tables (voxel-PAQ parameters, region
+/// table, chunk table, stream lengths and the heightmap mask table) as one
+/// metadata blob, and moves the stream lengths next to those tables.
+const VERSION: u8 = 24;
+/// v23 is still decoded for compatibility. Its header tables are stored
+/// uncompressed in the old positions and the heightmap mask table is a
+/// standalone zlib block. See `unpack`.
+const VERSION_V23: u8 = 23;
 const VPAQ: &str = "__data_vpaq";
 
 /// 7-Zip's PPMd ultra preset uses order 32. Its `CEncProps::Normalize`
@@ -293,6 +300,13 @@ pub struct Stats {
     /// Bytes in the coded voxel-PAQ streams, or in the `dump` experiment.
     pub vpaq_stream_bytes: usize,
     pub archive_bytes: usize,
+    /// Raw size of the combined v24 metadata blob (voxel-PAQ parameters, region
+    /// table, chunk table, stream lengths, heightmap mask table).
+    pub metadata_raw_bytes: usize,
+    /// Stored metadata section: coder byte, raw/coded lengths and payload.
+    pub metadata_bytes: usize,
+    /// Metadata coder: 0 raw, 1 zlib -9, 2 xz -9e.
+    pub metadata_coder: u8,
     pub vpaq_variants: usize,
     pub vpaq_params: Option<VpaqParams>,
     pub encode_ms: f64,
@@ -2898,9 +2912,10 @@ const MANIFEST_RAW: u8 = 0;
 const MANIFEST_ZLIB: u8 = 1;
 const MANIFEST_XZ: u8 = 2;
 
-/// Pick the smallest of raw, zlib -9 and xz -9e for the light manifest. The
-/// choice is stored so decode is deterministic; all three are exact.
-fn compress_manifest(raw: &[u8]) -> io::Result<(u8, Vec<u8>)> {
+/// Pick the smallest of raw, zlib -9 and xz -9e. Used for the light manifest
+/// and the v24 combined metadata blob (header tables + heightmap mask table).
+/// The choice is stored so decode is deterministic; all three are exact.
+fn compress_small(raw: &[u8]) -> io::Result<(u8, Vec<u8>)> {
     if raw.is_empty() {
         return Ok((MANIFEST_RAW, Vec::new()));
     }
@@ -2921,7 +2936,7 @@ fn compress_manifest(raw: &[u8]) -> io::Result<(u8, Vec<u8>)> {
     Ok(best)
 }
 
-fn decompress_manifest(coder: u8, raw_len: usize, coded: &[u8]) -> io::Result<Vec<u8>> {
+fn decompress_small(coder: u8, raw_len: usize, coded: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity(raw_len);
     match coder {
         MANIFEST_RAW => out.extend_from_slice(coded),
@@ -3926,7 +3941,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     stats.skeleton_cat_coded[CAT_BIOMES] = biome_z.len();
 
     let heightmap_entries = model.sorted_entries();
-    let heightmap_table = {
+    let heightmap_table_raw = {
         let mut raw = Vec::new();
         raw.extend_from_slice(&(heightmap_entries.len() as u32).to_le_bytes());
         for (key, mask) in &heightmap_entries {
@@ -3934,11 +3949,12 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
             raw.extend_from_slice(key.as_bytes());
             raw.push(*mask);
         }
-        let mut z = ZlibEncoder::new(Vec::new(), Compression::new(9));
-        z.write_all(&raw)?;
-        z.finish()?
+        raw
     };
-    stats.heightmap_map_bytes = 4 + heightmap_table.len();
+    // The table travels inside the v24 metadata blob. Keep the reported map
+    // size comparable to earlier versions by measuring its standalone coder.
+    let heightmap_map_coded = compress_small(&heightmap_table_raw)?;
+    stats.heightmap_map_bytes = 1 + 8 + heightmap_map_coded.1.len();
 
     // Chunks with no residual collapse into one zero run, so an exact region
     // costs a few bits. Mismatching chunks are coded column by column with the
@@ -3961,7 +3977,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
 
     stats.light_residual_raw_bytes = light_residual_blob.len();
     stats.light_manifest_raw_bytes = light_meta_blob.len();
-    let (light_manifest_coder, light_manifest_z) = compress_manifest(&light_meta_blob)?;
+    let (light_manifest_coder, light_manifest_z) = compress_small(&light_meta_blob)?;
     stats.light_manifest_bytes = light_manifest_z.len();
     // Separate block- and sky-light models. Array order is archive order, type
     // by type, matching the metadata stream.
@@ -3995,6 +4011,42 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let (light_block_z, light_sky_z) = (light_block_enc.finish(), light_sky_enc.finish());
     stats.light_residual_bytes = light_manifest_z.len() + light_block_z.len() + light_sky_z.len();
 
+    // v24 header tables travel as one metadata blob: voxel-PAQ parameters,
+    // the region table (including all 1024 timestamps per region), the chunk
+    // table, the voxel stream lengths and the heightmap mask table. The blob
+    // is coded with whichever of raw, zlib -9 and xz -9e is smallest.
+    let mut meta_raw: Vec<u8> = Vec::new();
+    write_vpaq_params(&mut meta_raw, &vpaq_archive_params)?;
+    put_u32(&mut meta_raw, regions.len() as u32)?;
+    for r in &regions {
+        meta_raw.extend_from_slice(&r.x.to_le_bytes());
+        meta_raw.extend_from_slice(&r.z.to_le_bytes());
+        for &ts in &r.timestamps {
+            meta_raw.extend_from_slice(&ts.to_le_bytes());
+        }
+        put_u32(&mut meta_raw, r.first_chunk)?;
+        put_u32(&mut meta_raw, r.n_chunks)?;
+    }
+    put_u32(&mut meta_raw, chunks.len() as u32)?;
+    for c in &chunks {
+        meta_raw.extend_from_slice(&c.index.to_le_bytes());
+        let flags =
+            (c.raw as u8) | (c.heightmap_mask << 1) | if c.light_mask != 0 { 0x80 } else { 0 };
+        meta_raw.extend_from_slice(&[c.compression, flags]);
+        put_u32(&mut meta_raw, c.nbt_len)?;
+        put_u32(&mut meta_raw, c.skel_len)?;
+        meta_raw.extend_from_slice(&c.palette_entries.to_le_bytes());
+    }
+    put_u32(&mut meta_raw, vpaq_streams.len() as u32)?;
+    for s in &vpaq_streams {
+        put_u64(&mut meta_raw, s.len() as u64)?;
+    }
+    meta_raw.extend_from_slice(&heightmap_table_raw);
+    let (meta_coder, meta_z) = compress_small(&meta_raw)?;
+    stats.metadata_raw_bytes = meta_raw.len();
+    stats.metadata_bytes = 1 + 8 + 8 + meta_z.len();
+    stats.metadata_coder = meta_coder;
+
     let mut w = BufWriter::new(File::create(archive)?);
     w.write_all(MAGIC)?;
     w.write_all(&[VERSION])?;
@@ -4003,29 +4055,10 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         PaqScope::Region => 1,
     }])?;
     w.write_all(&[skeleton_coder])?;
-    write_vpaq_params(&mut w, &vpaq_archive_params)?;
-
-    put_u32(&mut w, regions.len() as u32)?;
-    for r in &regions {
-        w.write_all(&r.x.to_le_bytes())?;
-        w.write_all(&r.z.to_le_bytes())?;
-        for &ts in &r.timestamps {
-            w.write_all(&ts.to_le_bytes())?;
-        }
-        put_u32(&mut w, r.first_chunk)?;
-        put_u32(&mut w, r.n_chunks)?;
-    }
-
-    put_u32(&mut w, chunks.len() as u32)?;
-    for c in &chunks {
-        w.write_all(&c.index.to_le_bytes())?;
-        let flags =
-            (c.raw as u8) | (c.heightmap_mask << 1) | if c.light_mask != 0 { 0x80 } else { 0 };
-        w.write_all(&[c.compression, flags])?;
-        put_u32(&mut w, c.nbt_len)?;
-        put_u32(&mut w, c.skel_len)?;
-        w.write_all(&c.palette_entries.to_le_bytes())?;
-    }
+    w.write_all(&[meta_coder])?;
+    put_u64(&mut w, meta_raw.len() as u64)?;
+    put_u64(&mut w, meta_z.len() as u64)?;
+    w.write_all(&meta_z)?;
 
     put_u64(&mut w, skeleton_raw_len as u64)?;
     put_u64(&mut w, skeleton_z.len() as u64)?;
@@ -4057,9 +4090,6 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     put_u64(&mut w, biome_z.len() as u64)?;
     w.write_all(&biome_z)?;
 
-    put_u32(&mut w, heightmap_table.len() as u32)?;
-    w.write_all(&heightmap_table)?;
-
     put_u64(&mut w, heightmap_residual_z.len() as u64)?;
     w.write_all(&heightmap_residual_z)?;
 
@@ -4073,10 +4103,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     put_u64(&mut w, light_sky_z.len() as u64)?;
     w.write_all(&light_sky_z)?;
 
-    put_u32(&mut w, vpaq_streams.len() as u32)?;
-    for s in &vpaq_streams {
-        put_u64(&mut w, s.len() as u64)?;
-    }
+    // Stream lengths live in the metadata blob.
     for s in &vpaq_streams {
         w.write_all(s)?;
     }
@@ -4312,6 +4339,88 @@ struct ArchiveChunk {
     palette_entries: u16,
 }
 
+fn read_archive_chunk(r: &mut Rd<'_>) -> io::Result<ArchiveChunk> {
+    let index = r.u16()?;
+    let compression = r.u8()?;
+    let flags = r.u8()?;
+    let raw = flags & 1 != 0;
+    let heightmap_mask = (flags >> 1) & 0x3f;
+    let has_light = flags & 0x80 != 0;
+    let nbt_len = r.u32()?;
+    let skel_len = r.u32()?;
+    let palette_entries = r.u16()?;
+    Ok(ArchiveChunk {
+        index,
+        compression,
+        raw,
+        heightmap_mask,
+        has_light,
+        nbt_len,
+        skel_len,
+        palette_entries,
+    })
+}
+
+fn read_regions(r: &mut Rd<'_>) -> io::Result<Vec<ArchiveRegion>> {
+    let n = r.u32()? as usize;
+    if n > 1_000_000 {
+        return Err(bad());
+    }
+    let mut regions = Vec::with_capacity(n);
+    for _ in 0..n {
+        let x = r.i32()?;
+        let z = r.i32()?;
+        let mut timestamps = [0u32; region::CHUNKS_PER_REGION];
+        for slot in &mut timestamps {
+            *slot = r.u32()?;
+        }
+        let first = r.u32()? as usize;
+        let n_chunks = r.u32()? as usize;
+        regions.push(ArchiveRegion {
+            x,
+            z,
+            timestamps,
+            first,
+            n: n_chunks,
+        });
+    }
+    Ok(regions)
+}
+
+fn read_chunks(r: &mut Rd<'_>) -> io::Result<Vec<ArchiveChunk>> {
+    let n = r.u32()? as usize;
+    if n > 16_000_000 {
+        return Err(bad());
+    }
+    let mut chunks = Vec::with_capacity(n);
+    for _ in 0..n {
+        chunks.push(read_archive_chunk(r)?);
+    }
+    Ok(chunks)
+}
+
+/// Decode the block-state -> heightmap mask table (v24 metadata blob and the
+/// v23 standalone zlib table share this format).
+fn parse_heightmap_table(r: &mut Rd<'_>) -> io::Result<HeightmapModel> {
+    let n_keys = r.u32()? as usize;
+    if n_keys > 1_000_000 {
+        return Err(bad());
+    }
+    let mut masks = HashMap::with_capacity(n_keys);
+    for _ in 0..n_keys {
+        let len = r.u16()? as usize;
+        let bytes = r.take(len)?;
+        let key = String::from_utf8(bytes.to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad heightmap key"))?;
+        let mask = r.u8()?;
+        if mask == 0 || mask & !((1 << HEIGHTMAP_COUNT) - 1) != 0 {
+            return Err(bad());
+        }
+        masks.insert(key, mask);
+    }
+    Ok(HeightmapModel { masks })
+}
+
 #[derive(Default)]
 struct LightMeta {
     mask: u8,
@@ -4474,7 +4583,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             "not a voxel-codec archive",
         ));
     }
-    if r.u8()? != VERSION {
+    let version = r.u8()?;
+    if version != VERSION && version != VERSION_V23 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unsupported archive version",
@@ -4489,51 +4599,60 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     if skeleton_coder > 3 {
         return Err(bad());
     }
-    let vpaq_params = read_vpaq_params(&mut r)?;
 
-    let n_regions = r.u32()? as usize;
-    let mut regions = Vec::with_capacity(n_regions);
-    for _ in 0..n_regions {
-        let x = r.i32()?;
-        let z = r.i32()?;
-        let mut ts = [0u32; region::CHUNKS_PER_REGION];
-        for slot in &mut ts {
-            *slot = r.u32()?;
+    // v24 keeps the voxel-PAQ parameters, region table, chunk table, voxel
+    // stream lengths and heightmap mask table in one coded metadata blob.
+    // v23 stores the same tables uncompressed in their old positions, with the
+    // stream lengths next to the streams and the heightmap table after the
+    // biome stream, so the old layout is parsed branch for branch.
+    let vpaq_params: Vec<VpaqParams>;
+    let regions: Vec<ArchiveRegion>;
+    let chunks: Vec<ArchiveChunk>;
+    let mut n_streams: usize = 0;
+    let mut lens: Vec<usize> = Vec::new();
+    let mut heightmap_model: Option<HeightmapModel> = None;
+    let mut metadata_raw_len = 0usize;
+    let mut metadata_bytes = 0usize;
+    let mut metadata_coder = 0u8;
+    if version == VERSION {
+        let meta_coder = r.u8()?;
+        let meta_raw_len = r.u64()? as usize;
+        let meta_z_len = r.u64()? as usize;
+        // Reject absurd raw lengths before allocating; the tables compress to
+        // a few percent, so even a 0.1% ratio stays far below this bound.
+        if meta_raw_len > buf.len().saturating_mul(4096).max(1 << 20) {
+            return Err(bad());
         }
-        let first = r.u32()? as usize;
-        let n = r.u32()? as usize;
-        regions.push(ArchiveRegion {
-            x,
-            z,
-            timestamps: ts,
-            first,
-            n,
-        });
-    }
+        let meta_z = r.take(meta_z_len)?;
+        metadata_raw_len = meta_raw_len;
+        metadata_bytes = 1 + 8 + 8 + meta_z_len;
+        metadata_coder = meta_coder;
+        let meta_raw = decompress_small(meta_coder, meta_raw_len, meta_z)?;
+        let mut m = Rd::new(&meta_raw);
+        vpaq_params = read_vpaq_params(&mut m)?;
+        regions = read_regions(&mut m)?;
+        chunks = read_chunks(&mut m)?;
 
-    let n_chunks = r.u32()? as usize;
-    let mut chunks = Vec::with_capacity(n_chunks);
-    for _ in 0..n_chunks {
-        let index = r.u16()?;
-        let compression = r.u8()?;
-        let flags = r.u8()?;
-        let raw = flags & 1 != 0;
-        let heightmap_mask = (flags >> 1) & 0x3f;
-        let has_light = flags & 0x80 != 0;
-        let nbt_len = r.u32()?;
-        let skel_len = r.u32()?;
-        let palette_entries = r.u16()?;
-        chunks.push(ArchiveChunk {
-            index,
-            compression,
-            raw,
-            heightmap_mask,
-            has_light,
-            nbt_len,
-            skel_len,
-            palette_entries,
-        });
+        n_streams = m.u32()? as usize;
+        if n_streams > 1_000_000 {
+            return Err(bad());
+        }
+        lens = Vec::with_capacity(n_streams);
+        for _ in 0..n_streams {
+            lens.push(m.u64()? as usize);
+        }
+
+        heightmap_model = Some(parse_heightmap_table(&mut m)?);
+        if m.p != meta_raw.len() {
+            return Err(bad());
+        }
+    } else {
+        vpaq_params = read_vpaq_params(&mut r)?;
+        regions = read_regions(&mut r)?;
+        chunks = read_chunks(&mut r)?;
     }
+    let n_chunks = chunks.len();
+    let n_regions = regions.len();
 
     let skel_raw_len = r.u64()? as usize;
     let skel_z_len = r.u64()? as usize;
@@ -4620,30 +4739,19 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         return Err(bad());
     }
 
-    let heightmap_table_len = r.u32()? as usize;
-    let heightmap_table_z = r.take(heightmap_table_len)?;
-    let mut heightmap_table_raw = Vec::new();
-    ZlibDecoder::new(heightmap_table_z).read_to_end(&mut heightmap_table_raw)?;
-    let mut hr = Rd::new(&heightmap_table_raw);
-    let n_heightmap_keys = hr.u32()? as usize;
-    if n_heightmap_keys > 1_000_000 {
-        return Err(bad());
-    }
-    let mut heightmap_masks = HashMap::with_capacity(n_heightmap_keys);
-    for _ in 0..n_heightmap_keys {
-        let len = hr.u16()? as usize;
-        let bytes = hr.take(len)?;
-        let key = String::from_utf8(bytes.to_vec())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad heightmap key"))?;
-        let mask = hr.u8()?;
-        if mask == 0 || mask & !((1 << HEIGHTMAP_COUNT) - 1) != 0 {
+    if version == VERSION_V23 {
+        let heightmap_table_len = r.u32()? as usize;
+        let heightmap_table_z = r.take(heightmap_table_len)?;
+        let mut heightmap_table_raw = Vec::new();
+        ZlibDecoder::new(heightmap_table_z).read_to_end(&mut heightmap_table_raw)?;
+        let mut hr = Rd::new(&heightmap_table_raw);
+        let model = parse_heightmap_table(&mut hr)?;
+        if hr.p != heightmap_table_raw.len() {
             return Err(bad());
         }
-        heightmap_masks.insert(key, mask);
+        heightmap_model = Some(model);
     }
-    let model = HeightmapModel {
-        masks: heightmap_masks,
-    };
+    let model = heightmap_model.ok_or_else(bad)?;
 
     let heightmap_residual_z_len = r.u64()? as usize;
     let heightmap_residual_z = r.take(heightmap_residual_z_len)?;
@@ -4652,7 +4760,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let light_manifest_raw_len = r.u64()? as usize;
     let light_manifest_z_len = r.u64()? as usize;
     let light_manifest_z = r.take(light_manifest_z_len)?;
-    let light_manifest_raw = decompress_manifest(
+    let light_manifest_raw = decompress_small(
         light_manifest_coder,
         light_manifest_raw_len,
         light_manifest_z,
@@ -4765,7 +4873,15 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let light_sky_z_len = r.u64()? as usize;
     let light_sky_z = r.take(light_sky_z_len)?;
 
-    let n_streams = r.u32()? as usize;
+    // v23 stores the stream count and lengths here; v24 already read them
+    // from the metadata blob.
+    if version == VERSION_V23 {
+        n_streams = r.u32()? as usize;
+        lens = vec![0usize; n_streams];
+        for l in &mut lens {
+            *l = r.u64()? as usize;
+        }
+    }
     let want = match scope {
         PaqScope::Region => n_regions,
         PaqScope::Chunk => n_chunks,
@@ -4775,10 +4891,6 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     }
     if vpaq_params.len() != want && vpaq_params.len() != 1 {
         return Err(bad());
-    }
-    let mut lens = vec![0usize; n_streams];
-    for l in &mut lens {
-        *l = r.u64()? as usize;
     }
     let rest_len = r.b.len() - r.p;
     let mut rest = r.take(rest_len)?;
@@ -4809,6 +4921,9 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         biome_ppmd_order: biome_order,
         biome_ppmd_mem: biome_mem,
         vpaq_params: vpaq_params.first().copied(),
+        metadata_raw_bytes: metadata_raw_len,
+        metadata_bytes,
+        metadata_coder,
         search_seed: env_seed("VOXC_VPAQ_SEED", DEFAULT_VPAQ_SEED),
         ..Stats::default()
     };
@@ -5330,6 +5445,9 @@ pub struct VerifyReport {
     pub search_units: usize,
     pub search_seed: u64,
     pub gpu_devices: usize,
+    pub metadata_raw_bytes: usize,
+    pub metadata_bytes: usize,
+    pub metadata_coder: u8,
     pub search_candidates: Vec<CandidateStat>,
     pub winner_distribution: Vec<WinnerStat>,
 }
@@ -5390,6 +5508,9 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
         search_units: s.search_units,
         search_seed: s.search_seed,
         gpu_devices: s.gpu_devices,
+        metadata_raw_bytes: s.metadata_raw_bytes,
+        metadata_bytes: s.metadata_bytes,
+        metadata_coder: s.metadata_coder,
         search_candidates: s.search_candidates.clone(),
         winner_distribution: s.winner_distribution.clone(),
         files: cmp.files,
@@ -5833,5 +5954,114 @@ mod tests {
 
         assert!(decode_skeleton(4, raw.len(), &zlib).is_err());
         assert!(decode_skeleton(0, raw.len() + 1, &zlib).is_err());
+    }
+
+    /// Build the v24 metadata blob the way `pack` does, for table round-trip
+    /// tests with zero, one and several regions.
+    fn meta_blob(n_regions: usize, n_chunks: usize) -> Vec<u8> {
+        let mut raw = Vec::new();
+        write_vpaq_params(&mut raw, &[VpaqParams::default()]).unwrap();
+        put_u32(&mut raw, n_regions as u32).unwrap();
+        for i in 0..n_regions {
+            raw.extend_from_slice(&(i as i32).to_le_bytes());
+            raw.extend_from_slice(&(-(i as i32)).to_le_bytes());
+            for slot in 0..region::CHUNKS_PER_REGION {
+                let ts = if slot % 257 == 0 {
+                    i as u32 * 1000 + slot as u32
+                } else {
+                    0
+                };
+                raw.extend_from_slice(&ts.to_le_bytes());
+            }
+            put_u32(&mut raw, (i * n_chunks) as u32).unwrap();
+            put_u32(&mut raw, n_chunks as u32).unwrap();
+        }
+        put_u32(&mut raw, n_chunks as u32).unwrap();
+        for c in 0..n_chunks {
+            raw.extend_from_slice(&(c as u16).to_le_bytes());
+            raw.extend_from_slice(&[2, 0]);
+            put_u32(&mut raw, 10 + c as u32).unwrap();
+            put_u32(&mut raw, 20 + c as u32).unwrap();
+            raw.extend_from_slice(&1u16.to_le_bytes());
+        }
+        put_u32(&mut raw, 2).unwrap();
+        put_u64(&mut raw, 5).unwrap();
+        put_u64(&mut raw, 7).unwrap();
+        put_u32(&mut raw, 1).unwrap();
+        raw.extend_from_slice(&(15u16).to_le_bytes());
+        raw.extend_from_slice(b"MOTION_BLOCKING");
+        raw.push(0b101);
+        raw
+    }
+
+    fn check_meta_blob(raw: &[u8], n_regions: usize, n_chunks: usize) {
+        let mut r = Rd::new(raw);
+        assert_eq!(read_vpaq_params(&mut r).unwrap(), vec![VpaqParams::default()]);
+        let regions = read_regions(&mut r).unwrap();
+        assert_eq!(regions.len(), n_regions);
+        for (i, reg) in regions.iter().enumerate() {
+            assert_eq!((reg.x, reg.z), (i as i32, -(i as i32)));
+            for (slot, &ts) in reg.timestamps.iter().enumerate() {
+                let want = if slot % 257 == 0 {
+                    i as u32 * 1000 + slot as u32
+                } else {
+                    0
+                };
+                assert_eq!(ts, want);
+            }
+            assert_eq!(reg.first, i * n_chunks);
+            assert_eq!(reg.n, n_chunks);
+        }
+        let chunks = read_chunks(&mut r).unwrap();
+        assert_eq!(chunks.len(), n_chunks);
+        for (c, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.index, c as u16);
+            assert_eq!((chunk.compression, chunk.raw), (2, false));
+            assert_eq!(chunk.nbt_len, 10 + c as u32);
+            assert_eq!(chunk.skel_len, 20 + c as u32);
+            assert_eq!(chunk.palette_entries, 1);
+        }
+        assert_eq!(r.u32().unwrap(), 2);
+        assert_eq!(r.u64().unwrap(), 5);
+        assert_eq!(r.u64().unwrap(), 7);
+        let hm = parse_heightmap_table(&mut r).unwrap();
+        assert_eq!(hm.masks.len(), 1);
+        assert_eq!(hm.mask("MOTION_BLOCKING"), 0b101);
+        assert_eq!(r.p, raw.len());
+    }
+
+    #[test]
+    fn metadata_blob_round_trips_empty_single_and_multi_region_tables() {
+        for (n_regions, n_chunks) in [(0, 0), (1, 1), (1, 4), (3, 2)] {
+            let raw = meta_blob(n_regions, n_chunks);
+            check_meta_blob(&raw, n_regions, n_chunks);
+
+            let (coder, coded) = compress_small(&raw).unwrap();
+            let decoded = decompress_small(coder, raw.len(), &coded).unwrap();
+            assert_eq!(decoded, raw, "metadata coder {coder}");
+
+            // Every coder stays decodable, even when it did not win.
+            let mut z = ZlibEncoder::new(Vec::new(), Compression::new(9));
+            z.write_all(&raw).unwrap();
+            let z = z.finish().unwrap();
+            assert_eq!(decompress_small(MANIFEST_ZLIB, raw.len(), &z).unwrap(), raw);
+            let xz = encode_palette_xz(&raw).unwrap();
+            assert_eq!(decompress_small(MANIFEST_XZ, raw.len(), &xz).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn empty_metadata_blob_is_raw_and_truncated_coded_blobs_fail() {
+        let (coder, coded) = compress_small(&[]).unwrap();
+        assert_eq!(coder, MANIFEST_RAW);
+        assert!(coded.is_empty());
+        assert!(decompress_small(coder, 0, &coded).unwrap().is_empty());
+
+        let raw = meta_blob(2, 3);
+        let xz = encode_palette_xz(&raw).unwrap();
+        assert!(decompress_small(MANIFEST_XZ, raw.len() + 1, &xz).is_err());
+        assert!(decompress_small(MANIFEST_XZ, raw.len(), &xz[..xz.len() / 2]).is_err());
+        assert!(decompress_small(MANIFEST_XZ, raw.len(), &xz[..xz.len() - 1]).is_err());
+        assert!(decompress_small(3, raw.len(), &xz).is_err());
     }
 }

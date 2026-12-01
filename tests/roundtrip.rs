@@ -1069,3 +1069,175 @@ fn nbt_token_skeleton_archive_round_trips() {
         assert_eq!(c.nbt, nbt);
     }
 }
+
+// ------------------------------------------------------------ v24 metadata
+
+/// Pack a region with an explicit timestamp table and chunk set.
+fn write_region_header(
+    path: &PathBuf,
+    header: &Header,
+    indices: &[u16],
+    nbt: &[u8],
+) -> Vec<u8> {
+    let chunks: Vec<OutChunk<'_>> = indices
+        .iter()
+        .map(|&index| OutChunk {
+            index,
+            compression: region::COMPRESSION_ZLIB,
+            nbt,
+        })
+        .collect();
+    region::write_region(path, header, &chunks).unwrap();
+    fs::read(path).unwrap()
+}
+
+#[test]
+fn metadata_header_tables_round_trip_single_and_multi_region() {
+    let nbt = chunk_nbt();
+    let opts = heightmap_opts();
+
+    // "single" exercises one all-zero timestamp table and one region; "multi"
+    // mixes all-zero and sparse timestamp tables across three regions.
+    for (label, n_regions) in [("single", 1i32), ("multi", 3i32)] {
+        let dir = tmp(&format!("metadata-{label}-in"));
+        let mut expected = Vec::new();
+        for i in 0..n_regions {
+            let mut header = Header::default();
+            if i % 2 == 1 {
+                header.timestamps[0] = 1000 + i as u32;
+                header.timestamps[511] = 0xdead_0000 + i as u32;
+                header.timestamps[1023] = u32::MAX - i as u32;
+            }
+            let base = (i * 4) as u16;
+            let indices = [base, base + 1, 1023 - base];
+            let name = region::region_filename(i, -i);
+            let original = write_region_header(&dir.join(&name), &header, &indices, &nbt);
+            expected.push((name, header.timestamps, indices, original));
+        }
+
+        let archive = dir.join(format!("metadata-{label}.voxc"));
+        let stats = codec::pack(&dir, &archive, opts).unwrap();
+        assert!(stats.metadata_raw_bytes > 0);
+        assert!(stats.metadata_bytes > 0);
+        assert!(
+            stats.metadata_bytes < stats.metadata_raw_bytes,
+            "metadata blob should be smaller than raw ({} vs {})",
+            stats.metadata_bytes,
+            stats.metadata_raw_bytes
+        );
+        assert!(stats.metadata_coder <= 2);
+        assert_eq!(
+            fs::metadata(&archive).unwrap().len() as usize,
+            stats.archive_bytes
+        );
+
+        let out = tmp(&format!("metadata-{label}-out"));
+        let decoded = codec::unpack(&archive, &out, opts).unwrap();
+        assert_eq!(decoded.metadata_raw_bytes, stats.metadata_raw_bytes);
+        assert_eq!(decoded.metadata_bytes, stats.metadata_bytes);
+        assert_eq!(decoded.metadata_coder, stats.metadata_coder);
+
+        for (name, timestamps, indices, original) in expected {
+            let back = region::read_region(&out.join(&name)).unwrap();
+            assert_eq!(back.header.timestamps, timestamps, "timestamps {name}");
+            let got: Vec<u16> = back.chunks.iter().map(|c| c.index).collect();
+            assert_eq!(got, indices.to_vec(), "chunk set {name}");
+            for c in &back.chunks {
+                assert_eq!(c.nbt, nbt, "chunk NBT {name}");
+            }
+            // Every decoded region is byte-identical to the source file.
+            assert_eq!(fs::read(out.join(&name)).unwrap(), original, "{name}");
+        }
+    }
+}
+
+#[test]
+fn v23_archive_still_decodes() {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v23_min");
+    let archive = base.join("archive.voxc");
+    let bytes = fs::read(&archive).unwrap();
+    assert_eq!(&bytes[..4], b"VOXC");
+    assert_eq!(bytes[4], 23, "fixture must stay a v23 archive");
+
+    let out = tmp("v23-decode-out");
+    codec::unpack(&archive, &out, heightmap_opts()).unwrap();
+
+    let orig = region::read_region(&base.join("r.3.-2.mca")).unwrap();
+    let back = region::read_region(&out.join("r.3.-2.mca")).unwrap();
+    assert_eq!(back.header.timestamps, orig.header.timestamps);
+    assert_eq!(back.chunks.len(), orig.chunks.len());
+    for (a, b) in orig.chunks.iter().zip(&back.chunks) {
+        assert_eq!(a.index, b.index);
+        assert_eq!(a.nbt, b.nbt);
+    }
+}
+
+#[test]
+fn corrupt_and_truncated_archives_are_rejected() {
+    let dir = tmp("metadata-corrupt-in");
+    let nbt = chunk_nbt();
+    for (i, name) in ["r.0.0.mca", "r.1.0.mca", "r.0.1.mca"].iter().enumerate() {
+        let mut header = Header::default();
+        header.timestamps[0] = 7 + i as u32;
+        write_region_header(&dir.join(name), &header, &[0, 3, 9], &nbt);
+    }
+    let opts = heightmap_opts();
+    let archive = dir.join("valid.voxc");
+    codec::pack(&dir, &archive, opts).unwrap();
+    let bytes = fs::read(&archive).unwrap();
+    let out = tmp("metadata-corrupt-out");
+    codec::unpack(&archive, &out, opts).unwrap();
+
+    let bad_path = dir.join("bad.voxc");
+
+    // Unknown metadata coder.
+    let mut bad = bytes.clone();
+    let meta_coder = bad[7];
+    assert!(meta_coder <= 2);
+    bad[7] = 0xff;
+    fs::write(&bad_path, &bad).unwrap();
+    assert!(codec::unpack(&bad_path, &out, opts).is_err());
+
+    // Absurd metadata raw length must be rejected before allocation.
+    let mut bad = bytes.clone();
+    bad[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+    fs::write(&bad_path, &bad).unwrap();
+    assert!(codec::unpack(&bad_path, &out, opts).is_err());
+
+    // Corrupt payload inside the coded metadata blob (checksum detects it).
+    let coded_len = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+    if meta_coder != 0 {
+        assert!(coded_len > 0);
+        let mut bad = bytes.clone();
+        let pos = 24 + coded_len / 2;
+        bad[pos] ^= 0xff;
+        fs::write(&bad_path, &bad).unwrap();
+        assert!(codec::unpack(&bad_path, &out, opts).is_err());
+    }
+
+    // Truncations at every structural boundary and in the middle of streams.
+    let cuts = [
+        0usize,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        12,
+        16,
+        23,
+        24,
+        24 + coded_len,
+        24 + coded_len + 8,
+        bytes.len() / 2,
+        bytes.len() - 1,
+    ];
+    for cut in cuts {
+        fs::write(&bad_path, &bytes[..cut]).unwrap();
+        assert!(
+            codec::unpack(&bad_path, &out, opts).is_err(),
+            "truncated archive of {cut} bytes was accepted"
+        );
+    }
+}
