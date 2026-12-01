@@ -1,0 +1,20 @@
+region r.0.0.mca: 1024 chunks, 1024 codable, selected 12 (585728 voxels)
+model table_bits=17 ctx_mask=0xffff table_shift=1 weight_shift=13 weight_init=8192 flags=60
+CPU: warmup 1 + 5 timed iterations ...
+GPU: one CUDA thread <<<1,1>>>, warmup 1 + 5 timed ...
+input             r.0.0.mca
+selected chunks   12 of 1024 codable (1024 in region)
+voxels            585728 (4685824 bits)
+params            table_bits=17 table_shift=1 flags=60
+CPU               Intel(R) Xeon(R) CPU E5-2650 v4 @ 2.20GHz (24 threads, max 2900.0000 MHz)
+CPU steady        2634.89 ns/voxel  329.361 ns/bit
+CPU incl. setup   2635.30 ns/voxel (alloc 0.53 ms/chunk)
+GPU               NVIDIA GeForce RTX 3070, 46 SMs, cc 8.6, max SM 1905 MHz, mem 7001 MHz
+GPU observed clk  1905..1965 MHz (median 1965)
+GPU steady        30492.18 ns/voxel  3811.523 ns/bit (median 17860.12 ms/iter)
+GPU incl. setup   30493.35 ns/voxel (setup 0.69 ms for 12 chunks)
+GPU/CPU ratio     11.572x
+CPU/GPU ratio     0.086x
+parity            CPU == GPU streams (byte-identical, 12 chunks)
+csv               results/THREAD_BENCH.csv
+md                results/THREAD_BENCH.md

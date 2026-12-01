@@ -592,14 +592,19 @@ struct Prediction {
 }
 
 #[inline]
-fn init_apm(len: usize) -> Vec<u16> {
-    let mut v = vec![0u16; len];
+fn init_apm_into(v: &mut [u16]) {
     for chunk in v.chunks_mut(APM_NODES) {
         for (j, slot) in chunk.iter_mut().enumerate() {
             let x = -2048 + (j as i32) * 128;
             *slot = (squash(x) as u16) << 4;
         }
     }
+}
+
+#[inline]
+fn init_apm(len: usize) -> Vec<u16> {
+    let mut v = vec![0u16; len];
+    init_apm_into(&mut v);
     v
 }
 
@@ -684,6 +689,50 @@ impl VoxelModel {
 
     pub fn params(&self) -> VpaqParams {
         self.params
+    }
+
+    /// Rewind every model table to the state of a freshly allocated
+    /// `with_params` model, without reallocating. The chunk-scope archive path
+    /// builds a new model per chunk; this is the same state with the allocation
+    /// hoisted out, so a benchmark can time per-chunk model use separately from
+    /// setup. The CUDA `vpaq_reset` does the same per chunk.
+    pub fn reset(&mut self) {
+        for (k, table) in self.tables.iter_mut().enumerate() {
+            if table.is_empty() {
+                continue;
+            }
+            table.fill(if k == IND_IN {
+                FRESH_STATE as u32
+            } else {
+                PROB_INIT
+            });
+        }
+        self.iprob.fill(PROB_INIT as u16);
+        let init = self.params.weight_init;
+        for w in &mut self.weights {
+            for x in w.iter_mut() {
+                *x = init;
+            }
+            w[NIN - 1] = 0;
+        }
+        if !self.apm.is_empty() {
+            init_apm_into(&mut self.apm);
+        }
+        if !self.sse1.is_empty() {
+            init_apm_into(&mut self.sse1);
+        }
+        if !self.sse2.is_empty() {
+            init_apm_into(&mut self.sse2);
+        }
+        if !self.match_table.is_empty() {
+            self.match_table.fill(0);
+        }
+        if !self.match_prob.is_empty() {
+            self.match_prob.fill(PROB_INIT as u16);
+        }
+        if !self.hist_meta.is_empty() {
+            self.hist_meta.fill(PROB_INIT as u16);
+        }
     }
 
     fn reset_weights(&mut self) {
@@ -1773,5 +1822,38 @@ mod tests {
         plain.encode_section(&lower, 5, &classes, None, &mut plain_enc);
         plain.encode_section(&upper, 5, &classes, None, &mut plain_enc);
         assert_ne!(plain_enc.finish(), bytes);
+    }
+
+    #[test]
+    fn reset_matches_a_fresh_model() {
+        let params = VpaqParams {
+            table_bits: 10,
+            ..VpaqParams::default()
+        };
+        let indices = sample();
+        let classes = [
+            CLASS_AIR,
+            CLASS_SOLID,
+            CLASS_FOLIAGE,
+            CLASS_LIQUID,
+            CLASS_ORE,
+        ];
+        let encode = |m: &mut VoxelModel| {
+            let mut enc = RangeEncoder::new();
+            m.encode_section(&indices, 5, &classes, None, &mut enc);
+            enc.finish()
+        };
+
+        let mut reused = VoxelModel::with_params(params);
+        let first = encode(&mut reused);
+        // Train the model well past a fresh state, then rewind it.
+        let second = encode(&mut reused);
+        assert_ne!(first, second, "the second encode must see trained tables");
+        reused.reset();
+        let after_reset = encode(&mut reused);
+        let mut fresh = VoxelModel::with_params(params);
+        let fresh_bytes = encode(&mut fresh);
+        assert_eq!(after_reset, first);
+        assert_eq!(fresh_bytes, first);
     }
 }

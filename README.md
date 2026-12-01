@@ -341,6 +341,21 @@ The palette stream is 37,837 B smaller than its xz-coded v18 form, and the whole
 archive is **45,912 B smaller (3.88%)**. `verify` reported **0 mismatches**.
 The full/large-world v19 benchmark is not claimed here.
 
+#### One CPU thread vs one CUDA thread (voxel-PAQ)
+
+`thrbench` encodes the same chunks with one pinned CPU thread and one CUDA thread
+(`vpaq_bench_kernel<<<1,1>>>`) using the v18 default voxel model
+(`table_bits=17`, `flags=60`) and the identical per-section arrays from
+`codec::collect_vpaq_chunk`. Twelve chunks spread over `r.0.0.mca` (585,728
+voxels) were timed for 1 warmup + 5 iterations after excluding allocation and
+copies. On an RTX 3070 one CUDA thread is **11.57x slower per voxel** than one
+Xeon E5-2650 v4 core: 30,492 vs 2,635 ns/voxel and 3,811.5 vs 329.4 ns/bit
+(steady; setup is <0.1% of the time). Three runs gave 11.57--11.78x, and the CPU
+and GPU streams were byte-identical for all 12 chunks. The one thread occupies
+1 of 46 SMs and 1 of 5,888 lanes at 1,905--1,965 MHz; the GPU's strength is many
+independent chunks, not single-thread latency. See
+[`results/THREAD_BENCH.md`](results/THREAD_BENCH.md) and `src/bin/thrbench.rs`.
+
 #### Skeleton coder benchmark (small regions)
 
 `skelbench` compares `xz -9e`, `zlib -9`, generic PAQ, PackBits RLE and

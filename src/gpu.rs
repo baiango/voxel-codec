@@ -524,6 +524,176 @@ pub fn vpaq_encode_chunks(
     Ok(streams)
 }
 
+/// One-thread CUDA voxel-PAQ benchmark result.
+pub struct ThreadBench {
+    /// Allocation + host-to-device copy time, measured once before the kernel
+    /// loop. Per-chunk work does not include this.
+    pub setup_ms: f64,
+    /// CUDA-event wall time of each timed iteration (all chunks on one thread).
+    pub iter_ms: Vec<f64>,
+    /// `iters * n_chunks` device clock64 cycles, iteration-major.
+    pub cycles: Vec<u64>,
+    /// Device max SM clock in kHz (cudaDevAttrClockRate).
+    pub clock_khz: u64,
+    /// Device memory clock in kHz (cudaDevAttrMemoryClockRate).
+    pub mem_clock_khz: u64,
+    pub sms: u32,
+    pub cc_major: i32,
+    pub cc_minor: i32,
+    /// Encoded length per chunk from the last timed iteration.
+    pub lens: Vec<u64>,
+    /// Encoded stream per chunk from the last timed iteration.
+    pub streams: Vec<Vec<u8>>,
+}
+
+type VpaqBench1tFn = unsafe extern "C" fn(
+    *const u8,
+    u64,
+    *const u16,
+    *const u8,
+    *const u8,
+    *const u32,
+    i32,
+    i32,
+    *const VpaqParamsC,
+    *mut u8,
+    *const u64,
+    u64,
+    *mut u64,
+    i32,
+    i32,
+    *mut f64,
+    *mut f64,
+    *mut u64,
+    *mut i32,
+    *mut i32,
+    *mut i32,
+    *mut i32,
+    *mut i32,
+    *mut c_char,
+    i32,
+) -> i32;
+
+/// Benchmark voxel-PAQ encode with exactly one active CUDA thread. The CUDA
+/// entry point allocates and copies its inputs once, then launches its kernel
+/// as `<<<1,1>>>` for `warmup` untimed and `iters` timed iterations. Every chunk
+/// is encoded on the same thread with a per-chunk model reset, matching the
+/// chunk-scope CPU model. Setup and kernel time are returned separately.
+pub fn vpaq_bench_single_thread(
+    lib_path: &Path,
+    indices: &[u8],
+    palettes: &[u16],
+    classes: &[u8],
+    below: &[u8],
+    chunk_sections: &[u32],
+    params: crate::vpaq::VpaqParams,
+    device: i32,
+    warmup: usize,
+    iters: usize,
+) -> io::Result<ThreadBench> {
+    vpaq_check(indices, palettes, classes, below, chunk_sections)?;
+    validate_vpaq_gpu(&params)?;
+    if chunk_sections.len() < 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no chunks to benchmark",
+        ));
+    }
+    if iters == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "benchmark needs at least one timed iteration",
+        ));
+    }
+    let n_chunks = chunk_sections.len() - 1;
+    let mut out_offsets = Vec::with_capacity(n_chunks);
+    let mut total = 0u64;
+    for i in 0..n_chunks {
+        let secs = chunk_sections[i + 1] - chunk_sections[i];
+        out_offsets.push(total);
+        // Generous cap: production allocates 1 byte per voxel; 2x plus a
+        // padding window leaves the range coder room without changing timing.
+        total = total
+            .checked_add((secs as u64) * 4096 * 2 + 64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "output size overflow"))?;
+    }
+    let mut out = vec![0u8; total as usize];
+    let mut lens = vec![0u64; n_chunks];
+    let params_c: VpaqParamsC = params.into();
+    let mut setup_ms = 0f64;
+    let mut iter_ms = vec![0f64; iters];
+    let mut cycles = vec![0u64; iters * n_chunks];
+    let mut clock_khz = 0i32;
+    let mut mem_clock_khz = 0i32;
+    let mut sms = 0i32;
+    let mut cc_major = 0i32;
+    let mut cc_minor = 0i32;
+    let lib = vpaq_lib(lib_path)?;
+    let func: Symbol<VpaqBench1tFn> = unsafe { lib.get(b"vpaq_bench_1t_cuda\0") }.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("vpaq_bench_1t_cuda missing: {e}"),
+        )
+    })?;
+    let mut err = [0i8; 512];
+    let rc = unsafe {
+        func(
+            indices.as_ptr(),
+            indices.len() as u64,
+            palettes.as_ptr(),
+            classes.as_ptr(),
+            below.as_ptr(),
+            chunk_sections.as_ptr(),
+            n_chunks as i32,
+            device,
+            &params_c,
+            out.as_mut_ptr(),
+            out_offsets.as_ptr(),
+            total,
+            lens.as_mut_ptr(),
+            warmup as i32,
+            iters as i32,
+            &mut setup_ms,
+            iter_ms.as_mut_ptr(),
+            cycles.as_mut_ptr(),
+            &mut clock_khz,
+            &mut sms,
+            &mut cc_major,
+            &mut cc_minor,
+            &mut mem_clock_khz,
+            err.as_mut_ptr() as *mut c_char,
+            err.len() as i32,
+        )
+    };
+    if rc != 0 {
+        return Err(vpaq_err(&err, rc));
+    }
+    let mut streams = Vec::with_capacity(n_chunks);
+    for (i, &len) in lens.iter().enumerate() {
+        let a = out_offsets[i] as usize;
+        let b = a + len as usize;
+        if b > out.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CUDA single-thread bench returned a bad length",
+            ));
+        }
+        streams.push(out[a..b].to_vec());
+    }
+    Ok(ThreadBench {
+        setup_ms,
+        iter_ms,
+        cycles,
+        clock_khz: clock_khz.max(0) as u64,
+        mem_clock_khz: mem_clock_khz.max(0) as u64,
+        sms: sms.max(0) as u32,
+        cc_major,
+        cc_minor,
+        lens,
+        streams,
+    })
+}
+
 /// Result of spreading one configuration per GPU core. Every config is tested
 /// on every sampled unit (chunk or region), so each unit sees N configs.
 pub struct VpaqSearch {

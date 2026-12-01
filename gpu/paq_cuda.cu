@@ -1198,6 +1198,40 @@ __device__ uint64_t vpaq_encode_chunk(const uint8_t* idx, uint32_t sec_start,
     return rc.bytes;
 }
 
+// Single-thread benchmark kernel. Launched as <<<1,1>>> so exactly one CUDA
+// thread encodes every chunk sequentially: no other lane is active, and the
+// per-chunk clock64 deltas are one core's voxel-PAQ work. The model is reset by
+// `vpaq_encode_chunk` at the start of each chunk, exactly like the real kernel.
+__global__ void vpaq_bench_kernel(const uint8_t* idx, const uint16_t* palettes,
+                                  const uint8_t* below, const uint8_t* classes,
+                                  const uint32_t* chunk_sec, int n_chunks,
+                                  const VpaqParamsC* params, uint8_t* out,
+                                  const uint64_t* out_offsets, uint64_t* out_lens,
+                                  uint64_t* chunk_cycles,
+                                  uint32_t* tables, int* weights, uint16_t* apms,
+                                  uint16_t* iprobs, uint32_t* match_tables, uint16_t* exts,
+                                  const int16_t* stretch, const int16_t* squash,
+                                  int ctx_stride) {
+    VpaqParamsC p = params[0];
+    uint32_t tsize = 1u << p.table_bits;
+    uint32_t tmask = tsize - 1;
+    uint32_t* tbase = tables;
+    int* wslot = weights;
+    uint16_t* apm = apms;
+    uint16_t* iprob = iprobs;
+    uint32_t* match_table = match_tables;
+    uint16_t* ext = exts;
+    for (int job = 0; job < n_chunks; job++) {
+        unsigned long long t0 = clock64();
+        uint32_t a = chunk_sec[job], b = chunk_sec[job + 1];
+        out_lens[job] = vpaq_encode_chunk(idx, a, b, palettes, below, classes, p,
+                                         tbase, ctx_stride, tsize, tmask, wslot, apm,
+                                         iprob, match_table, ext, stretch, squash,
+                                         out + out_offsets[job]);
+        chunk_cycles[job] = clock64() - t0;
+    }
+}
+
 // Decoder side. Mirrors RangeDecoder in src/paq.rs byte for byte.
 struct RangeDecoderC {
     const uint8_t* buf;
@@ -1617,6 +1651,125 @@ extern "C" int vpaq_encode_chunks_cuda(
     cudaFree(d_w); cudaFree(d_apm); cudaFree(d_iprob); cudaFree(d_match); cudaFree(d_ext);
     cudaFree(d_st); cudaFree(d_sq);
     cudaFree(d_params);
+    return 0;
+}
+
+// One-thread voxel-PAQ benchmark. Allocates and copies all inputs once (setup),
+// then launches vpaq_bench_kernel<<<1,1>>> for `warmup` untimed iterations and
+// `iters` timed iterations. The per-chunk clock64 cycles are written to
+// cycles[iter*n_chunks + chunk]. iter_ms[iter] is the CUDA-event wall time of
+// that iteration, so a caller can convert cycles to ns (the SM clock can boost
+// or drop during the run). The encoded streams remain in `out` from the last
+// timed iteration for a byte-for-byte CPU/GPU comparison.
+extern "C" int vpaq_bench_1t_cuda(
+    const uint8_t* idx, uint64_t idx_bytes,
+    const uint16_t* palettes, const uint8_t* classes, const uint8_t* below,
+    const uint32_t* chunk_sec, int n_chunks, int device,
+    const VpaqParamsC* params, uint8_t* out, const uint64_t* out_offsets,
+    uint64_t out_bytes, uint64_t* out_lens,
+    int warmup, int iters, double* setup_ms, double* iter_ms,
+    uint64_t* cycles, int* clock_khz, int* sms, int* cc_major,
+    int* cc_minor, int* mem_clock_khz, char* err, int err_len) {
+    auto fail = [&](const char* msg, cudaError_t e) {
+        if (err && err_len > 0) snprintf(err, err_len, "%s: %s", msg, cudaGetErrorString(e));
+        return 1;
+    };
+    if (n_chunks <= 0 || iters <= 0) return fail("nothing to bench", cudaSuccess);
+    cudaError_t e;
+    uint64_t free_bytes = 0;
+    if (vpaq_alloc_common(device, &free_bytes, &e)) return fail("device", e);
+    auto setup_start = std::chrono::steady_clock::now();
+
+    uint8_t* d_idx = nullptr;
+    uint16_t* d_pal = nullptr;
+    uint8_t* d_cls = nullptr;
+    uint8_t* d_below = nullptr;
+    uint32_t* d_sec = nullptr;
+    uint8_t* d_out = nullptr;
+    uint64_t* d_off = nullptr;
+    uint64_t* d_lens = nullptr;
+    uint64_t* d_cycles = nullptr;
+    uint32_t* d_tables = nullptr;
+    int* d_w = nullptr;
+    uint16_t* d_iprob = nullptr;
+    uint32_t* d_match = nullptr;
+    uint16_t* d_ext = nullptr;
+    uint16_t* d_apm = nullptr;
+    VpaqParamsC* d_params = nullptr;
+    auto* d_st = (int16_t*)nullptr;
+    auto* d_sq = (int16_t*)nullptr;
+    if ((e = cudaMalloc(&d_idx, idx_bytes ? idx_bytes : 1)) != cudaSuccess) return fail("malloc idx", e);
+    if ((e = cudaMemcpy(d_idx, idx, idx_bytes, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy idx", e);
+    uint64_t n_sections = idx_bytes / 4096;
+    if ((e = cudaMalloc(&d_pal, (n_sections ? n_sections : 1) * sizeof(uint16_t))) != cudaSuccess) return fail("malloc pal", e);
+    if ((e = cudaMemcpy(d_pal, palettes, n_sections * sizeof(uint16_t), cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy pal", e);
+    if ((e = cudaMalloc(&d_cls, (n_sections ? n_sections : 1) * VPAQ_CLASS_STRIDE)) != cudaSuccess) return fail("malloc cls", e);
+    if ((e = cudaMemcpy(d_cls, classes, n_sections * VPAQ_CLASS_STRIDE, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy cls", e);
+    if ((e = cudaMalloc(&d_below, n_sections ? n_sections : 1)) != cudaSuccess) return fail("malloc below", e);
+    if ((e = cudaMemcpy(d_below, below, n_sections, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy below", e);
+    if ((e = cudaMalloc(&d_sec, sizeof(uint32_t) * (n_chunks + 1))) != cudaSuccess) return fail("malloc sec", e);
+    if ((e = cudaMemcpy(d_sec, chunk_sec, sizeof(uint32_t) * (n_chunks + 1), cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy sec", e);
+    if ((e = cudaMalloc(&d_params, sizeof(VpaqParamsC))) != cudaSuccess) return fail("malloc params", e);
+    if ((e = cudaMemcpy(d_params, params, sizeof(VpaqParamsC), cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy params", e);
+    if ((e = cudaMalloc(&d_off, sizeof(uint64_t) * n_chunks)) != cudaSuccess) return fail("malloc off", e);
+    if ((e = cudaMemcpy(d_off, out_offsets, sizeof(uint64_t) * n_chunks, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy off", e);
+    if ((e = cudaMalloc(&d_lens, sizeof(uint64_t) * n_chunks)) != cudaSuccess) return fail("malloc lens", e);
+    if ((e = cudaMalloc(&d_cycles, sizeof(uint64_t) * (size_t)n_chunks * (size_t)iters)) != cudaSuccess) return fail("malloc cycles", e);
+    if ((e = cudaMalloc(&d_out, out_bytes ? out_bytes : 1)) != cudaSuccess) return fail("malloc out", e);
+    auto stretch = make_stretch();
+    auto squash = make_squash();
+    if ((e = cudaMalloc(&d_st, sizeof(int16_t) * 4096)) != cudaSuccess) return fail("malloc stretch", e);
+    if ((e = cudaMalloc(&d_sq, sizeof(int16_t) * 4096)) != cudaSuccess) return fail("malloc squash", e);
+    if ((e = cudaMemcpy(d_st, stretch.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy stretch", e);
+    if ((e = cudaMemcpy(d_sq, squash.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy squash", e);
+    int ctx_stride = 1 << params[0].table_bits;
+    // One GPU thread uses one slot's tables.
+    if ((e = cudaMalloc(&d_tables, (size_t)(VPAQ_NIN - 1) * (size_t)ctx_stride * sizeof(uint32_t))) != cudaSuccess) return fail("malloc tables", e);
+    if ((e = cudaMalloc(&d_w, (size_t)8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int))) != cudaSuccess) return fail("malloc weights", e);
+    if ((e = cudaMalloc(&d_iprob, (size_t)VPAQ_IPROB_N * sizeof(uint16_t))) != cudaSuccess) return fail("malloc iprob", e);
+    if ((e = cudaMalloc(&d_apm, (size_t)VPAQ_APM_TOTAL * sizeof(uint16_t))) != cudaSuccess) return fail("malloc apm", e);
+    if ((e = cudaMalloc(&d_match, (size_t)ctx_stride * sizeof(uint32_t))) != cudaSuccess) return fail("malloc match", e);
+    if ((e = cudaMalloc(&d_ext, (size_t)VPAQ_EXT_N * sizeof(uint16_t))) != cudaSuccess) return fail("malloc ext", e);
+    cudaEvent_t ev0, ev1;
+    if ((e = cudaEventCreate(&ev0)) != cudaSuccess) return fail("event", e);
+    if ((e = cudaEventCreate(&ev1)) != cudaSuccess) return fail("event", e);
+    *setup_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - setup_start).count();
+
+    // Device attributes describe the core the single thread runs on and the
+    // layout around it (SM count, max SM and memory clocks).
+    cudaDeviceGetAttribute(clock_khz, cudaDevAttrClockRate, device);
+    cudaDeviceGetAttribute(sms, cudaDevAttrMultiProcessorCount, device);
+    cudaDeviceGetAttribute(cc_major, cudaDevAttrComputeCapabilityMajor, device);
+    cudaDeviceGetAttribute(cc_minor, cudaDevAttrComputeCapabilityMinor, device);
+    cudaDeviceGetAttribute(mem_clock_khz, cudaDevAttrMemoryClockRate, device);
+
+    for (int it = -warmup; it < iters; it++) {
+        uint64_t* cyc = d_cycles + (it < 0 ? 0 : (size_t)it * (size_t)n_chunks);
+        cudaEventRecord(ev0);
+        vpaq_bench_kernel<<<1, 1>>>(d_idx, d_pal, d_below, d_cls, d_sec, n_chunks,
+                                    d_params, d_out, d_off, d_lens, cyc, d_tables,
+                                    d_w, d_apm, d_iprob, d_match, d_ext, d_st, d_sq,
+                                    ctx_stride);
+        cudaEventRecord(ev1);
+        if ((e = cudaGetLastError()) != cudaSuccess) return fail("launch", e);
+        if ((e = cudaEventSynchronize(ev1)) != cudaSuccess) return fail("sync", e);
+        if (it >= 0) {
+            float ms = 0.0f;
+            if ((e = cudaEventElapsedTime(&ms, ev0, ev1)) != cudaSuccess)
+                return fail("elapsed", e);
+            iter_ms[it] = (double)ms;
+        }
+    }
+    if ((e = cudaMemcpy(out, d_out, out_bytes ? out_bytes : 1, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("copy out", e);
+    if ((e = cudaMemcpy(out_lens, d_lens, sizeof(uint64_t) * n_chunks, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("copy lens", e);
+    if ((e = cudaMemcpy(cycles, d_cycles, sizeof(uint64_t) * (size_t)n_chunks * (size_t)iters, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("copy cycles", e);
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cudaFree(d_idx); cudaFree(d_pal); cudaFree(d_cls); cudaFree(d_below); cudaFree(d_sec);
+    cudaFree(d_params); cudaFree(d_off); cudaFree(d_lens); cudaFree(d_cycles); cudaFree(d_out);
+    cudaFree(d_tables); cudaFree(d_w); cudaFree(d_apm); cudaFree(d_iprob);
+    cudaFree(d_match); cudaFree(d_ext); cudaFree(d_st); cudaFree(d_sq);
     return 0;
 }
 
