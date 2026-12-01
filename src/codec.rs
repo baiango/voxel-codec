@@ -42,9 +42,8 @@ use xz2::read::XzDecoder;
 use xz2::stream::{Check, MtStreamBuilder, Stream};
 use xz2::write::XzEncoder;
 
-use crate::greedy::{self, Box3, VOL};
+use crate::greedy::VOL;
 use crate::hres;
-use crate::huff;
 use crate::lres;
 use crate::nbt::{self, Tag};
 use crate::paq::{RangeDecoder, RangeEncoder};
@@ -323,9 +322,7 @@ pub struct Stats {
     pub light_manifest_bytes: usize,
     /// Coded size of all light data: manifest plus both nibble streams.
     pub light_residual_bytes: usize,
-    /// Box count, used by the explicit `dump` experiment.
-    pub boxes: usize,
-    /// Bytes in the coded voxel-PAQ streams, or in the `dump` experiment.
+    /// Bytes in the coded voxel-PAQ streams.
     pub vpaq_stream_bytes: usize,
     pub archive_bytes: usize,
     /// Raw size of the combined v24 metadata blob (voxel-PAQ parameters, region
@@ -426,31 +423,6 @@ fn summarize_winners(params: &[VpaqParams], candidates: &[CandidateStat]) -> Vec
             .then_with(|| a.candidate_id.cmp(&b.candidate_id))
     });
     out
-}
-
-struct Interner {
-    map: HashMap<String, u16>,
-    names: Vec<String>,
-}
-
-impl Interner {
-    fn new() -> Self {
-        let mut it = Interner {
-            map: HashMap::new(),
-            names: Vec::new(),
-        };
-        it.id("minecraft:air");
-        it
-    }
-    fn id(&mut self, name: &str) -> u16 {
-        if let Some(&id) = self.map.get(name) {
-            return id;
-        }
-        let id = self.names.len() as u16;
-        self.map.insert(name.to_string(), id);
-        self.names.push(name.to_string());
-        id
-    }
 }
 
 #[derive(Clone)]
@@ -610,89 +582,6 @@ fn palette_classes(palette: &[Tag]) -> Vec<u8> {
                 .map_or(crate::vpaq::CLASS_OTHER, |k| crate::vpaq::block_class(&k))
         })
         .collect()
-}
-
-fn palette_ids(palette: &[Tag], interner: &mut Interner) -> Option<Vec<u16>> {
-    let mut ids = Vec::with_capacity(palette.len());
-    for entry in palette {
-        ids.push(interner.id(&nbt::block_state_key(entry)?));
-    }
-    Some(ids)
-}
-
-fn plan_section(section: &mut Tag, interner: &mut Interner) -> Option<Vec<Box3>> {
-    let bc = section.get_mut("block_states")?;
-    let Tag::Compound(items) = bc else {
-        return None;
-    };
-
-    let palette_len = match items
-        .iter()
-        .find(|(k, _)| k == "palette")
-        .map(|(_, v)| v)
-        .and_then(Tag::as_list)
-    {
-        Some(p) if p.len() >= 2 => p.len(),
-        _ => return None,
-    };
-    let data_idx = items
-        .iter()
-        .position(|(k, t)| k == "data" && matches!(t, Tag::LongArray(_)))?;
-
-    let bits = packed_bits(palette_len);
-    let data = match &items[data_idx].1 {
-        Tag::LongArray(v) => v,
-        _ => unreachable!(),
-    };
-    if data.len() != longs_for(bits) {
-        return None;
-    }
-
-    let palette: Vec<u16> = items
-        .iter()
-        .find(|(k, _)| k == "palette")
-        .map(|(_, v)| v)
-        .and_then(Tag::as_list)
-        .and_then(|p| palette_ids(p, interner))?;
-
-    let mut indices = [0u16; VOL];
-    if !unpack_indices(data, bits, &mut indices) {
-        return None;
-    }
-    if indices.iter().any(|&i| i as usize >= palette_len) {
-        return None;
-    }
-    if pack_indices(&indices, bits) != *data {
-        return None;
-    }
-    // The decoder maps each global id back to the *first* palette slot with
-    // that id. If a malformed palette has duplicates and the data uses a later
-    // slot, restoring would not reproduce the original array: leave it raw.
-    let mut first_local = vec![u16::MAX; interner.names.len()];
-    for (local, &gid) in palette.iter().enumerate() {
-        if first_local[gid as usize] == u16::MAX {
-            first_local[gid as usize] = local as u16;
-        }
-    }
-    if indices
-        .iter()
-        .any(|&i| first_local[palette[i as usize] as usize] != i)
-    {
-        return None;
-    }
-
-    let mut blocks = [0u16; VOL];
-    for (b, &i) in blocks.iter_mut().zip(indices.iter()) {
-        *b = palette[i as usize];
-    }
-
-    let boxes = greedy::encode(&blocks);
-    let mut back = [0u16; VOL];
-    greedy::decode(&boxes, &mut back);
-    if back != blocks {
-        return None;
-    }
-    Some(boxes)
 }
 
 /// Decide whether a section's `block_states.data` long array can be moved to the
@@ -1405,9 +1294,8 @@ fn encode_skeleton_stream(raw: &[u8], threads: usize) -> io::Result<(u8, Vec<u8>
     Ok((2, xz, 0))
 }
 
-/// Decode the legacy skeleton coders kept for older archives: code 0 is zlib,
-/// code 1 is the generic byte PAQ, code 2 is raw xz and code 3 is xz over the
-/// NBT token stream.
+/// Decode skeleton coders kept for older archives: code 0 is zlib, code 2 is
+/// raw xz and code 3 is xz over the NBT token stream.
 fn decode_skeleton(coder: u8, raw_len: usize, z: &[u8]) -> io::Result<Vec<u8>> {
     let out = match coder {
         0 => {
@@ -1415,7 +1303,6 @@ fn decode_skeleton(coder: u8, raw_len: usize, z: &[u8]) -> io::Result<Vec<u8>> {
             ZlibDecoder::new(z).read_to_end(&mut v)?;
             v
         }
-        1 => crate::paq::decode_stream(z, raw_len),
         2 => {
             let mut v = Vec::new();
             XzDecoder::new(z).read_to_end(&mut v)?;
@@ -3933,8 +3820,8 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     // Compress the non-palette skeleton as one stream so chunks and regions
     // share context. Always try the NBT token transform (`src/ntok.rs`) and
     // keep whichever xz stream is smaller. The archive stores which one was
-    // used, so raw xz remains a decode fallback. The legacy zlib (0) and
-    // generic-PAQ (1) skeleton coders are decode-only for older archives.
+    // used, so raw xz remains a decode fallback. The legacy zlib (0)
+    // skeleton coder is decode-only for older archives.
     let skeleton_raw_len = skeleton_blob.len();
     let (skeleton_coder, skeleton_z, skeleton_token_len) =
         encode_skeleton_stream(&skeleton_blob, opts.threads)?;
@@ -4243,171 +4130,6 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     stats.encode_ms = t0.elapsed().as_secs_f64() * 1000.0;
     stages.region_write_ms = lap.elapsed().as_secs_f64() * 1000.0;
     stats.stages = stages;
-    Ok(stats)
-}
-
-/// Encode all eligible section indices with the voxel-aware PAQ model, one
-/// model/stream per region. Returns (coded bytes, sections, index bytes).
-pub fn vpaq_stat(input: &Path) -> io::Result<(usize, usize, usize)> {
-    let paths = if input.is_file() {
-        vec![input.to_path_buf()]
-    } else {
-        region_paths(&region_dir(input)?)?
-    };
-    let mut total = 0usize;
-    let mut sections = 0usize;
-    let mut raw = 0usize;
-    for path in &paths {
-        let region = region::read_region(path)?;
-        let mut model = crate::vpaq::VoxelModel::new();
-        let mut enc = crate::paq::RangeEncoder::new();
-        for chunk in region.chunks {
-            let Ok(doc) = nbt::parse(&chunk.nbt) else {
-                continue;
-            };
-            let Some(secs) = doc.root.get("sections").and_then(Tag::as_list) else {
-                continue;
-            };
-            let mut below = BelowTracker::default();
-            for sec in secs {
-                let y = section_y(sec);
-                let layer = below.layer(y);
-                let mut top = None;
-                'sec: {
-                    let Some(bc) = sec.get("block_states") else {
-                        break 'sec;
-                    };
-                    let Some(palette) = bc
-                        .get("palette")
-                        .and_then(Tag::as_list)
-                        .filter(|p| (2..=256).contains(&p.len()))
-                    else {
-                        break 'sec;
-                    };
-                    let Some(data) = bc.get("data").and_then(Tag::as_long_array) else {
-                        break 'sec;
-                    };
-                    let bits = packed_bits(palette.len());
-                    if data.len() != longs_for(bits) {
-                        break 'sec;
-                    }
-                    let mut indices = [0u8; VOL];
-                    if !unpack_indices(data, bits, &mut indices) {
-                        break 'sec;
-                    }
-                    if indices.iter().any(|&i| i as usize >= palette.len()) {
-                        break 'sec;
-                    }
-                    let classes = if model.params().flags & FLAG_BLOCK_CLASS != 0 {
-                        palette_classes(palette)
-                    } else {
-                        Vec::new()
-                    };
-                    model.encode_section(&indices, palette.len(), &classes, layer, &mut enc);
-                    top = Some(crate::vpaq::top_layer(&indices));
-                    sections += 1;
-                    raw += VOL;
-                }
-                below.advance(y, top);
-            }
-        }
-        total += enc.finish().len();
-    }
-    Ok((total, sections, raw))
-}
-
-/// Write all decompressed chunk NBT back to back (the "uncompressed"
-/// experiment input). Also writes `<out>.chunks` and `<out>.regions` (u64 LE
-/// byte offsets) for chunk- or region-scope experiments. These are NBT chunk
-/// boundaries, not 16^3 sections.
-pub fn dump_nbt(input: &Path, out: &Path) -> io::Result<Stats> {
-    let paths = if input.is_file() {
-        vec![input.to_path_buf()]
-    } else {
-        region_paths(&region_dir(input)?)?
-    };
-    let mut stats = Stats::default();
-    let mut chunk_offsets = vec![0u64];
-    let mut region_offsets = vec![0u64];
-    let mut pos = 0u64;
-    let mut w = BufWriter::with_capacity(1 << 20, File::create(out)?);
-    for path in &paths {
-        let raw = region::read_region(path)?;
-        stats.region_files += raw.file_bytes;
-        stats.regions += 1;
-        for chunk in raw.chunks {
-            stats.chunks += 1;
-            stats.nbt_bytes += chunk.nbt.len();
-            w.write_all(&chunk.nbt)?;
-            pos += chunk.nbt.len() as u64;
-            chunk_offsets.push(pos);
-        }
-        region_offsets.push(pos);
-    }
-    w.flush()?;
-    write_offsets(&with_suffix(out, "chunks"), &chunk_offsets)?;
-    write_offsets(&with_suffix(out, "regions"), &region_offsets)?;
-    stats.archive_bytes = fs::metadata(out)?.len() as usize;
-    Ok(stats)
-}
-
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(".");
-    s.push(suffix);
-    PathBuf::from(s)
-}
-
-fn write_offsets(path: &Path, offsets: &[u64]) -> io::Result<()> {
-    let mut w = BufWriter::new(File::create(path)?);
-    for &o in offsets {
-        w.write_all(&o.to_le_bytes())?;
-    }
-    w.flush()
-}
-
-/// Write the greedy box decomposition as an 8-bytes-per-box symbol stream, in
-/// section order. This backs the Huffman/box experiment; the archive itself
-/// uses voxel indices.
-pub fn dump_boxes(input: &Path, out: &Path) -> io::Result<Stats> {
-    let paths = if input.is_file() {
-        vec![input.to_path_buf()]
-    } else {
-        region_paths(&region_dir(input)?)?
-    };
-    let mut interner = Interner::new();
-    let mut stats = Stats::default();
-    let mut w = BufWriter::with_capacity(1 << 20, File::create(out)?);
-
-    for path in &paths {
-        let raw = region::read_region(path)?;
-        stats.region_files += raw.file_bytes;
-        stats.regions += 1;
-        for chunk in raw.chunks {
-            stats.chunks += 1;
-            stats.nbt_bytes += chunk.nbt.len();
-            let Ok(doc) = nbt::parse(&chunk.nbt) else {
-                continue;
-            };
-            let Some(sections) = doc.root.get("sections").and_then(Tag::as_list) else {
-                continue;
-            };
-            for section in sections {
-                let mut section = section.clone();
-                let Some(boxes) = plan_section(&mut section, &mut interner) else {
-                    continue;
-                };
-                let mut prev = Box3::default();
-                for b in &boxes {
-                    w.write_all(&huff::symbols(b, &prev))?;
-                    prev = *b;
-                }
-                stats.boxes += boxes.len();
-            }
-        }
-    }
-    w.flush()?;
-    stats.archive_bytes = fs::metadata(out)?.len() as usize;
     Ok(stats)
 }
 
@@ -6143,18 +5865,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_zlib_and_paq_skeletons_still_decode() {
-        // Skeleton coders 0 (zlib) and 1 (generic PAQ) are decode-only. The
-        // encoders are gone, but the decode fallbacks must keep working.
+    fn legacy_zlib_skeleton_still_decodes() {
+        // Skeleton coder 0 (zlib) is decode-only. The encoder is gone, but the
+        // decode fallback must keep working.
         let raw = b"legacy skeleton bytes that must round-trip exactly".repeat(20);
         let mut z = ZlibEncoder::new(Vec::new(), Compression::new(9));
         z.write_all(&raw).unwrap();
         let zlib = z.finish().unwrap();
         assert_eq!(decode_skeleton(0, raw.len(), &zlib).unwrap(), raw);
 
-        let paq = crate::paq::encode_stream(&raw);
-        assert_eq!(decode_skeleton(1, raw.len(), &paq).unwrap(), raw);
-
+        assert!(decode_skeleton(1, raw.len(), &zlib).is_err());
         assert!(decode_skeleton(4, raw.len(), &zlib).is_err());
         assert!(decode_skeleton(0, raw.len() + 1, &zlib).is_err());
     }

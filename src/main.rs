@@ -391,9 +391,6 @@ fn usage() {
          \x20 voxel-codec compare <region-dir> <decoded-dir>\n\
          \x20 voxel-codec stat   <region-dir|file.mca>\n\
          \x20 voxel-codec search <region-dir|file.mca> [options]\n\
-         \x20 voxel-codec dump   <region-dir|file.mca> <boxes.bin>\n\
-         \x20 voxel-codec dump-nbt <region-dir|file.mca> <nbt.bin>\n\
-         \x20 voxel-codec vpaq-stat <region-dir|file.mca>\n\
          \n\
          OPTIONS:\n\
          \x20 --paq-scope chunk|region   PAQ model reset per chunk or per region\n\
@@ -833,22 +830,6 @@ fn main() -> ExitCode {
                 }
             })
         }
-        "vpaq-stat" => {
-            if pos.len() != 1 {
-                usage();
-                return ExitCode::FAILURE;
-            }
-            let input = PathBuf::from(&pos[0]);
-            codec::vpaq_stat(&input).map(|(bytes, sections, raw)| {
-                println!("sections          {sections}");
-                println!("index bytes       {}", human(raw));
-                println!("voxel-PAQ coded   {}", human(bytes));
-                println!(
-                    "bits/voxel        {:.3}",
-                    8.0 * bytes as f64 / raw.max(1) as f64
-                );
-            })
-        }
         "search" => {
             if pos.len() != 1 {
                 usage();
@@ -892,31 +873,6 @@ fn main() -> ExitCode {
                     r.configs.len(),
                     r.seed,
                 );
-            })
-        }
-        "dump-nbt" => {
-            if pos.len() != 2 {
-                usage();
-                return ExitCode::FAILURE;
-            }
-            let input = PathBuf::from(&pos[0]);
-            let out = PathBuf::from(&pos[1]);
-            codec::dump_nbt(&input, &out).map(|s| {
-                println!("chunks            {}", s.chunks);
-                println!("NBT bytes         {}", human(s.nbt_bytes));
-            })
-        }
-        "dump" => {
-            if pos.len() != 2 {
-                usage();
-                return ExitCode::FAILURE;
-            }
-            let input = PathBuf::from(&pos[0]);
-            let out = PathBuf::from(&pos[1]);
-            codec::dump_boxes(&input, &out).map(|s| {
-                println!("chunks            {}", s.chunks);
-                println!("boxes             {}", s.boxes);
-                println!("symbol bytes      {}", human(s.archive_bytes));
             })
         }
         "stat" => {

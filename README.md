@@ -19,9 +19,8 @@ on the CPU after heightmap residual coding, down from 13.55 MB, against
 heightmaps and section light arrays are recomputed from decoded blocks; only a
 coded residual is kept.
 
-The archive path is voxel-PAQ only. The Huffman/box code remains in the tree as
-an explicit CPU experiment (`dump`), but it is not an archive transform, and
-CUDA is used only for voxel-PAQ encode/decode/search.
+The archive path is voxel-PAQ only. CUDA is used only for voxel-PAQ
+encode/decode/search.
 
 A **chunk** below means one Minecraft chunk (a 16 x height x 16 NBT column),
 not a 16^3 section. The voxel model operates per section; PAQ scopes and GPU
@@ -57,9 +56,6 @@ cargo run --release --features cuda -- pack <region-dir> out.voxc \
 # CPU-only search measurement (no CUDA): one CSV row per used model
 voxel-codec search <region-dir|file.mca> \
   --vpaq-search 32 --search-csv results/search.csv
-
-# Dump raw decompressed NBT with Minecraft-chunk offsets for PAQ experiments
-voxel-codec dump-nbt <region-dir> world.nbt
 ```
 
 Options:
@@ -133,7 +129,7 @@ values that never won, is in
 
 Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
 241.50 MB of decompressed chunk NBT. The external baselines and the current default were measured on an Apple M4.
-The current default is the fixed v24 model with 10 CPU threads; GPU search is a separate mode.
+The current default is the fixed v25 archive model with 10 CPU threads; GPU search is a separate mode.
 
 | | bytes | device | encode | decode | vs region files | vs zlib payload |
 |---|---:|---|---:|---:|---:|---:|
@@ -141,7 +137,7 @@ The current default is the fixed v24 model with 10 CPU threads; GPU search is a 
 | Minecraft zlib payloads | 32.49 MB | — | — | — | 1.62x | 1.00x |
 | Linear V1, zstd 6 (default) | 28.03 MB | Apple M4 | 1.31 s | 1.62 s | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | Apple M4 | 15.94 s | 1.79 s | 2.34x | 1.45x |
-| **default (v24): voxel PAQ + PPMd palette/biomes + residual models** | **10.83 MB** | **Apple M4 (CPU, 10 threads)** | **63.7 s** | **40.5 s** | **4.85x** | **3.00x** |
+| **default (v25): voxel PAQ + PPMd palette/biomes + residual models** | **10.83 MB** | **Apple M4 (CPU, 10 threads)** | **63.7 s** | **40.5 s** | **4.85x** | **3.00x** |
 
 ### Previous model (v11, `flags=0`)
 
@@ -603,7 +599,7 @@ metadata is 28,066 -> 5,173 B on `r.0.0` and 219,109 -> 33,193 B on the world
 (the stored section includes the 1-byte coder and two 8-byte lengths). A repeat
 pack with 3 threads instead of 10 produced the same archive bytes.
 
-Only v24 archives are accepted: any other version byte is rejected with
+Only v25 archives are accepted: any other version byte is rejected with
 `unsupported archive version`, so an archive written before the metadata change
 must be re-packed from its source region files. Corrupt metadata coders,
 damaged coded payloads and truncations at every header/stream boundary return
@@ -625,24 +621,6 @@ and GPU streams were byte-identical for all 12 chunks. The one thread occupies
 1 of 46 SMs and 1 of 5,888 lanes at 1,905--1,965 MHz; the GPU's strength is many
 independent chunks, not single-thread latency. See
 [`results/THREAD_BENCH.md`](results/THREAD_BENCH.md) and `src/bin/thrbench.rs`.
-
-#### Skeleton coder benchmark (small regions)
-
-`skelbench` compares `xz -9e`, `zlib -9`, generic PAQ, PackBits RLE and
-sparse-exception coding on each skeleton category and on the recomputed
-heightmap/light residuals. Every stream is decoded again before its size is
-reported. On three region files (`r.0.0`, `r.-1.0`, `r.-1.-1`; 1,893 chunks,
-46.83 MB NBT), xz wins 7 of 8 stored categories; PAQ is only competitive on the
-residuals, where the aggregate difference is 0.1%. The heightmap and light
-recomputation cuts the archive-equivalent skeleton from 813.4 KB to 594.9 KB
-xz-coded. Full tables, CSV and the 0-mismatch cross-checks are in
-[`results/SKELETON_CODERS.md`](results/SKELETON_CODERS.md).
-
-```sh
-cargo run --release --bin skelbench -- --threads 10 \
-  --csv results/SKELETON_CODERS.csv \
-  "worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca" ...
-```
 
 ### Voxel-aware PAQ (default)
 
@@ -800,11 +778,11 @@ rows from the actual CUDA search. The 32-candidate measurement on
 ## Archive format
 
 ```
-VOXC, version 24
+VOXC, version 25
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  2 = xz, 3 = xz over the NBT token stream
-                    (`src/ntok.rs`); 0 (zlib) and 1 (generic PAQ) are
-                    decode-only and never written
+                    (`src/ntok.rs`); 0 (zlib) is decode-only and never
+                    written
 metadata            coder u8 (0 = raw, 1 = zlib -9, 2 = xz -9e),
                     raw length, coded length, bytes. In order:
                       vpaq params: count, then per model table_bits,
@@ -840,7 +818,7 @@ light sky           coded length, dedicated light-PAQ bytes
 streams             bytes (their lengths are in the metadata blob)
 ```
 
-Only version 24 is accepted; an archive with any other version byte is
+Only version 25 is accepted; an archive with any other version byte is
 rejected.
 
 The chunk table's palette entry count splits the concatenated palette stream
@@ -889,9 +867,8 @@ set. The reported `mismatches` must be 0.
 | `src/hres.rs` | dedicated heightmap-residual PAQ model |
 | `src/nbt.rs` | byte-exact NBT reader/writer and block-state keys |
 | `src/region.rs` | `.mca` container reader/writer |
-| `src/greedy.rs` | 16^3 constants and greedy box experiment |
-| `src/huff.rs` | canonical Huffman streams |
-| `src/paq.rs` | range coder, probability tables, PAQ experiments |
+| `src/greedy.rs` | 16^3 section constants |
+| `src/paq.rs` | range coder and logistic probability helpers |
 | `src/gpu.rs` | CUDA voxel-PAQ FFI, device filter, multi-GPU queue (`--features cuda`) |
 | `gpu/paq_cuda.cu` | CUDA voxel-PAQ encode/decode/search kernels and C ABI |
 

@@ -1,6 +1,6 @@
 //! Data-aware xz preprocessing benchmark for the dedicated skeleton streams.
 //!
-//! For an already-dumped raw field stream (see `skelbench --dump-dir`, or the
+//! For an already-dumped raw field stream (for example from the
 //! `VOXC_DUMP_SKEL` debug hook) this compares four coders on the same bytes:
 //!
 //! * `raw+xz`   - `xz -9e` over the raw stream (the baseline skeleton coder),
