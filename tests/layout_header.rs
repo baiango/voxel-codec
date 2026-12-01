@@ -12,7 +12,7 @@ mod layout_header;
 
 #[test]
 fn checked_in_layout_header_matches_generator() {
-    let expected = layout_header::header();
+    let expected = layout_header::full_header();
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/gpu/vpaq_layout.h");
     let actual = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
     assert_eq!(

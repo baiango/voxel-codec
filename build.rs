@@ -28,12 +28,17 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=gpu/vpaq_layout.h");
 
-    let out = layout_header::header();
+    let out = layout_header::full_header();
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
     let generated = out_dir.join("vpaq_layout.h");
     std::fs::write(&generated, &out).unwrap_or_else(|e| {
         panic!("cannot write generated layout header {}: {e}", generated.display())
     });
+
+    println!(
+        "cargo:rustc-env=VOXC_LAYOUT_HASH={}",
+        layout_header::layout_hash()
+    );
 
     let committed = Path::new("gpu/vpaq_layout.h");
     match std::fs::read_to_string(committed) {
@@ -61,4 +66,61 @@ fn main() {
             generated.display()
         ),
     }
+
+    if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
+        build_cuda(&out_dir);
+    }
+}
+
+/// Compile `gpu/paq_cuda.cu` with `nvcc` so the shared library can never be
+/// stale relative to the source. A failed compile fails the build; a missing
+/// toolkit only warns, because the library is loaded at runtime and machines
+/// without CUDA still need to build the codec.
+fn find_nvcc() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(v) = std::env::var_os("NVCC") {
+        candidates.push(v.into());
+    }
+    candidates.push("nvcc".into());
+    candidates.push("/usr/local/cuda/bin/nvcc".into());
+    candidates.push("/usr/local/bin/nvcc".into());
+    candidates.into_iter().find(|c| {
+        std::process::Command::new(c)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    })
+}
+
+fn build_cuda(out_dir: &Path) {
+    let Some(nvcc) = find_nvcc() else {
+        println!(
+            "cargo:warning=nvcc not found (tried $NVCC, nvcc, /usr/local/cuda/bin/nvcc, \
+             /usr/local/bin/nvcc); pass --gpu-lib with a library you build yourself"
+        );
+        return;
+    };
+    let arch = std::env::var("VOXC_CUDA_ARCH").unwrap_or_else(|_| "native".to_string());
+    let lib = out_dir.join("libpaq_cuda.so");
+    println!("cargo:rerun-if-changed=gpu/paq_cuda.cu");
+    println!("cargo:rerun-if-changed=gpu/vpaq_layout.h");
+    let output = std::process::Command::new(&nvcc)
+        .args(["-O3", "-shared", "-Xcompiler", "-fPIC", "-arch"])
+        .arg(&arch)
+        .arg("-I")
+        .arg(out_dir)
+        .arg("-o")
+        .arg(&lib)
+        .arg("gpu/paq_cuda.cu")
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run nvcc: {e}"));
+    if !output.status.success() {
+        panic!(
+            "nvcc failed ({}). stderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    println!("cargo:rustc-env=VOXC_CUDA_LIB={}", lib.display());
 }

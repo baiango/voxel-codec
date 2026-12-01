@@ -32,8 +32,6 @@ pub const LAYER: usize = SEC * SEC;
 pub type Section = [u8; VOL];
 pub type Layer = [u8; LAYER];
 const CTX_BITS: u16 = 0xFFFF;
-/// Palette bucket (4) x run bucket (4) for the first SSE stage.
-/// Height bucket (4) x neighbour class (32) for the second SSE stage.
 
 /// `flags` bits. Bits 0..5 are the original APM, class-mixer, adaptive-rate,
 /// hash-tag, indirect and occupancy switches. Bits 6..8 add the match model,
@@ -67,11 +65,7 @@ pub const CPU_ONLY_FLAGS: u16 = 0;
 
 /// Number of section-histogram rank buckets: top-1, top-2, top-4, top-8, other.
 const HIST_BUCKETS: u8 = 5;
-/// Longest prefix of the section frequency ranking that the histogram context
-/// needs. The rank buckets only distinguish ranks 0, 1, 2--3, 4--7 and the
-/// rest, so the eight most frequent local indices are enough.
-/// Flattened block-class stride of one section. The GPU path passes one of
-/// these per section, matching the 256-entry local palette limit.
+
 /// Model switches used by the default archive and as the search baseline. The
 /// APM stage, class-mixer weights, gradient contexts, block-class contexts and
 /// section-histogram contexts measured worse or never won a search chunk, so
@@ -88,11 +82,9 @@ pub const ENCODE_FLAGS: u16 = DEFAULT_FLAGS;
 /// bits. The count lets a rarely seen context adapt faster and a well-observed
 /// one move more slowly; the tag detects two different contexts that hash to
 /// the same table index, so they reset the slot instead of sharing statistics.
-/// Indirect model: the per-context table stores a (level, count) bit-history
-/// state in the low byte; the state indexes a shared, per-bit learned
-/// probability map. One level is 128 units of the 12-bit probability scale.
+
+/// Indirect model state levels: one level is 128 units of the 12-bit scale.
 const IND_LEVELS: usize = 32;
-/// Rate of the shared state -> probability map.
 
 #[inline]
 fn entry_prob(e: u32) -> i32 {

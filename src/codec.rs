@@ -3433,11 +3433,12 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         }
         #[cfg(feature = "cuda")]
         {
-            let lib = std::env::var_os("VOXC_PAQ_LIB")
-                .map(PathBuf::from)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::NotFound, "VOXC_PAQ_LIB is not set")
-                })?;
+            let lib = gpu_lib_path().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no CUDA library: pass --gpu-lib or build with --features cuda and nvcc",
+                )
+            })?;
             let gpus: usize = std::env::var("VOXC_GPUS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -4621,7 +4622,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let mut gpu_vpaq: Option<(Vec<u8>, Vec<u32>)> = None;
     #[cfg(feature = "cuda")]
     if scope == PaqScope::Chunk && std::env::var("VOXC_GPU_DECODE").as_deref() != Ok("0") {
-        if let Some(lib) = std::env::var_os("VOXC_PAQ_LIB").map(PathBuf::from) {
+        if let Some(lib) = gpu_lib_path() {
             let need_classes = vpaq_params.iter().any(|p| p.flags & FLAG_BLOCK_CLASS != 0);
             let mut palettes: Vec<u16> = Vec::new();
             let mut classes: Vec<u8> = Vec::new();
@@ -5166,6 +5167,15 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
 }
 
 const DEFAULT_VPAQ_SEED: u64 = 0x5EED_1234;
+
+/// Library path for the CUDA voxel-PAQ kernels: `VOXC_PAQ_LIB` first, then the
+/// library `build.rs` compiled for the `cuda` feature.
+fn gpu_lib_path() -> Option<PathBuf> {
+    std::env::var_os("VOXC_PAQ_LIB")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| option_env!("VOXC_CUDA_LIB").filter(|v| !v.is_empty()).map(PathBuf::from))
+}
 
 fn env_seed(name: &str, default: u64) -> u64 {
     std::env::var(name)

@@ -39,12 +39,49 @@ impl From<crate::vpaq::VpaqParams> for VpaqParamsC {
 }
 
 fn vpaq_lib(lib_path: &Path) -> io::Result<Library> {
-    unsafe { Library::new(lib_path) }.map_err(|e| {
+    let lib = unsafe { Library::new(lib_path) }.map_err(|e| {
         io::Error::new(
             io::ErrorKind::NotFound,
             format!("cannot load {}: {e}", lib_path.display()),
         )
+    })?;
+    check_layout(lib_path, &lib)?;
+    Ok(lib)
+}
+
+/// The layout hash compiled into `src/layout.rs` / `gpu/vpaq_layout.h`.
+fn layout_hash() -> io::Result<u64> {
+    env!("VOXC_LAYOUT_HASH").parse().map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "bad VOXC_LAYOUT_HASH")
     })
+}
+
+/// Reject a library built from a different layout instead of letting it emit
+/// silently wrong streams. The hash is exported by `gpu/paq_cuda.cu` and comes
+/// from the generated header, so a stale `.so` cannot pass.
+fn check_layout(lib_path: &Path, lib: &Library) -> io::Result<()> {
+    type HashFn = unsafe extern "C" fn() -> u64;
+    let func: Symbol<HashFn> = unsafe { lib.get(b"vpaq_layout_hash_cuda\0") }.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} does not export a layout hash ({e}); rebuild it from the current gpu/paq_cuda.cu",
+                lib_path.display()
+            ),
+        )
+    })?;
+    let built = unsafe { func() };
+    let expected = layout_hash()?;
+    if built != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} was built from a different layout (library {built:016x}, codec {expected:016x}); rebuild the library",
+                lib_path.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 const SECTION_BYTES: usize = 4096;

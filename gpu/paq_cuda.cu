@@ -115,14 +115,21 @@ __device__ __forceinline__ int dclamp(int x, int lo, int hi) {
 // header, so the Rust model and these kernels cannot drift apart.
 #include "vpaq_layout.h"
 
-// CUDA-side tuning only. These describe the kernel's own scheduling, not the
-// model layout, so they are not shared with Rust. Plain constants, not macros.
+// CUDA-side tuning. These describe this kernel's scheduling, not the model
+// layout, so Rust does not need them.
 static constexpr int VPAQ_PACKING_WARP = 32;
 static constexpr int VPAQ_QUEUE_BATCH = 2;
 static constexpr int VPAQ_CLASS_STRIDE = VPAQ_SECTION_CLASSES;
 static constexpr int VPAQ_FLAG_MIX = VPAQ_FLAG_CLASS_MIX;
 static constexpr int VPAQ_SEARCH_FLAGS =
     VPAQ_FLAG_COUNT | VPAQ_FLAG_TAG | VPAQ_FLAG_INDIRECT | VPAQ_FLAG_OCC;
+
+// Layout hash of the generated header. Rust compares it at load time so a
+// library built from a different `src/layout.rs` is rejected instead of
+// producing wrong streams.
+extern "C" unsigned long long vpaq_layout_hash_cuda(void) {
+    return VPAQ_LAYOUT_HASH;
+}
 
 // Parameter block shared with `VpaqParams` in src/vpaq.rs.
 struct VpaqParamsC {

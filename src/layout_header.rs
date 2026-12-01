@@ -36,3 +36,23 @@ pub fn header() -> String {
 
     out
 }
+
+/// FNV-1a of the header text, excluding the hash line itself. The CUDA library
+/// exports this value and Rust checks it at load time, so a library built from
+/// a different layout can never be used silently.
+pub fn layout_hash() -> u64 {
+    let text = header();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Header text plus the layout hash line.
+pub fn full_header() -> String {
+    let mut out = header();
+    let _ = writeln!(out, "#define VPAQ_LAYOUT_HASH 0x{:016x}ULL", layout_hash());
+    out
+}

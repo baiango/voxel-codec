@@ -39,17 +39,24 @@ pub const FLAG_HIST: u16 = 1024;
 
 pub const IPROB_N: usize = 8 * 256;
 pub const FRESH_STATE: u8 = 16 << 3;
+/// Rate of the shared state -> probability map.
 pub const IND_SHIFT: i32 = 4;
 
+/// Flattened block-class stride of one section, matching the 256-entry local
+/// palette limit.
 pub const SECTION_CLASSES: usize = 256;
 
 pub const MIX_SETS: usize = 8;
 pub const APM_CTX: usize = 8;
+/// Palette bucket (4) x run bucket (4) for the first SSE stage.
 pub const SSE1_CTX: usize = 16;
+/// Height bucket (4) x neighbour class (32) for the second SSE stage.
 pub const SSE2_CTX: usize = 128;
 pub const APM_NODES: usize = 33;
 pub const MATCH_BUCKETS: usize = 4;
 pub const MATCH_PROB_N: usize = 8 * 2 * MATCH_BUCKETS;
+/// Longest prefix of the section frequency ranking the histogram context needs:
+/// the rank buckets only distinguish 0, 1, 2-3, 4-7 and the rest.
 pub const HIST_TOP: usize = 8;
 pub const HIST_META_N: usize = HIST_TOP * 8;
 pub const EXT_N: usize = MATCH_PROB_N + HIST_META_N;
