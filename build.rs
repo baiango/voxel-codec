@@ -1,51 +1,64 @@
-//! Generates `gpu/vpaq_layout.h` from `src/layout.rs`.
+//! Generates the CUDA layout header from `src/layout.rs`.
 //!
 //! The Rust model and the CUDA kernels must agree on every context slot index,
 //! table packing constant and flag bit. Rather than maintaining a parallel
 //! `#define` block in `gpu/paq_cuda.cu`, the CUDA source includes a header
 //! generated from the Rust constants, so drift is impossible.
 //!
-//! The file is written into the source tree because the CUDA library is also
-//! compiled by hand with `nvcc gpu/paq_cuda.cu`, where an `#include` next to
-//! the source is the only reliable path.
+//! The canonical generated file is written to `$OUT_DIR/vpaq_layout.h`. The
+//! checked-in `gpu/vpaq_layout.h` is a copy for hand builds (`nvcc -I gpu
+//! gpu/paq_cuda.cu`) and for reviewers. It is *not* rewritten silently: if it
+//! differs from the generated text the build fails with the expected path and
+//! the stale/actual difference. Set `VOXC_UPDATE_LAYOUT=1` to refresh the
+//! checked-in copy explicitly.
 
-use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 mod layout {
     include!("src/layout.rs");
 }
 
+mod layout_header {
+    include!("src/layout_header.rs");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=src/layout.rs");
+    println!("cargo:rerun-if-changed=src/layout_header.rs");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=gpu/vpaq_layout.h");
 
-    let mut out = String::new();
-    out.push_str("// Generated from src/layout.rs by build.rs. Do not edit.\n");
-    out.push_str("// Every value here must match the Rust voxel-PAQ model.\n\n");
+    let out = layout_header::header();
+    let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
+    let generated = out_dir.join("vpaq_layout.h");
+    std::fs::write(&generated, &out).unwrap_or_else(|e| {
+        panic!("cannot write generated layout header {}: {e}", generated.display())
+    });
 
-    macro_rules! emit {
-        ($($name:ident),* $(,)?) => {
-            $(
-                writeln!(out, "#define VPAQ_{} {}", stringify!($name), layout::$name).unwrap();
-            )*
-        };
-    }
-
-    emit!(
-        NIN, NCTX, OCC_IN, IND_IN, GRAD_IN, GRAD_N, MATCH_IN, BC_IN, BC_N, HIST_IN,
-        HIST_CLS_IN, IPROB_N, FRESH_STATE, IND_SHIFT, SECTION_CLASSES, MIX_SETS,
-        APM_CTX, SSE1_CTX, SSE2_CTX, APM_NODES, APM_TOTAL, SSE1_OFF, SSE2_OFF,
-        MATCH_PROB_N, MATCH_BUCKETS, HIST_TOP, HIST_META_N, EXT_N, COUNT_MAX,
-        TAG_MASK, TAG_SHIFT, PROB_INIT, CLASS_AIR, CLASS_SOLID, CLASS_LIQUID,
-        CLASS_TRANSPARENT, CLASS_FOLIAGE, CLASS_ORE, CLASS_OTHER, MATCH_COUNT_MAX,
-        FLAG_APM, FLAG_CLASS_MIX, FLAG_COUNT, FLAG_TAG, FLAG_INDIRECT, FLAG_OCC,
-        FLAG_MATCH, FLAG_SSE2, FLAG_GRAD, FLAG_BLOCK_CLASS, FLAG_HIST,
-    );
-
-    let path = Path::new("gpu/vpaq_layout.h");
-    let changed = std::fs::read_to_string(path).map(|old| old != out).unwrap_or(true);
-    if changed {
-        std::fs::write(path, &out).expect("write gpu/vpaq_layout.h");
+    let committed = Path::new("gpu/vpaq_layout.h");
+    match std::fs::read_to_string(committed) {
+        Ok(old) if old == out => {}
+        Ok(old) => {
+            if std::env::var_os("VOXC_UPDATE_LAYOUT").is_some() {
+                std::fs::write(committed, &out).unwrap_or_else(|e| {
+                    panic!("cannot update {}: {e}", committed.display())
+                });
+            } else {
+                panic!(
+                    "{} is stale ({} bytes, expected {} bytes at {}). \
+                     Copy the generated header or re-run with VOXC_UPDATE_LAYOUT=1.",
+                    committed.display(),
+                    old.len(),
+                    out.len(),
+                    generated.display()
+                );
+            }
+        }
+        Err(e) => panic!(
+            "cannot read {}: {e}. The generated header is at {}; set \
+             VOXC_UPDATE_LAYOUT=1 to create the checked-in copy.",
+            committed.display(),
+            generated.display()
+        ),
     }
 }

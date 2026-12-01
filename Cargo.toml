@@ -16,7 +16,7 @@ xz2 = "0.1"
 cuda = ["dep:libloading"]
 
 [profile.release]
-opt-level = 3
+opt-level = 2
 lto = "thin"
 codegen-units = 1
 panic = "abort"

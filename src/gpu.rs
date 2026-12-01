@@ -47,6 +47,95 @@ fn vpaq_lib(lib_path: &Path) -> io::Result<Library> {
     })
 }
 
+const SECTION_BYTES: usize = 4096;
+const SECTION_CLASS_STRIDE: usize = crate::vpaq::SECTION_CLASSES;
+
+fn invalid_input(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+fn to_i32(value: usize, what: &str) -> io::Result<i32> {
+    i32::try_from(value).map_err(|_| {
+        invalid_input(format!(
+            "{what}: actual {value}, allowed at most {}",
+            i32::MAX
+        ))
+    })
+}
+
+fn validate_chunk_sections(chunk_sections: &[u32], n_sections: usize) -> io::Result<()> {
+    if chunk_sections.is_empty() {
+        return Err(invalid_input(
+            "chunk_sections buffer: actual 0 entries, expected at least 1 (n_chunks + 1)",
+        ));
+    }
+    let n_chunks = chunk_sections.len() - 1;
+    to_i32(n_chunks, "chunk_sections length (chunk count)")?;
+    if n_sections > i32::MAX as usize {
+        return Err(invalid_input(format!(
+            "section count: actual {n_sections}, allowed at most {}",
+            i32::MAX
+        )));
+    }
+    if chunk_sections[0] != 0 {
+        return Err(invalid_input(format!(
+            "chunk_sections[0]: actual {}, allowed 0",
+            chunk_sections[0]
+        )));
+    }
+    for (i, pair) in chunk_sections.windows(2).enumerate() {
+        if pair[1] < pair[0] {
+            return Err(invalid_input(format!(
+                "chunk_sections[{}]: actual {}, allowed at least chunk_sections[{}]={}",
+                i + 1,
+                pair[1],
+                i,
+                pair[0]
+            )));
+        }
+    }
+    let last = *chunk_sections.last().unwrap();
+    if last as usize != n_sections {
+        return Err(invalid_input(format!(
+            "chunk_sections last offset: actual {last}, allowed exactly the section count {n_sections}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_section_arrays(
+    palettes: &[u16],
+    classes: &[u8],
+    below: &[u8],
+    n_sections: usize,
+) -> io::Result<()> {
+    if palettes.len() != n_sections {
+        return Err(invalid_input(format!(
+            "palettes buffer: actual {} entries, allowed exactly {} (one per section)",
+            palettes.len(),
+            n_sections
+        )));
+    }
+    let class_len = n_sections.checked_mul(SECTION_CLASS_STRIDE).ok_or_else(|| {
+        invalid_input(format!(
+            "classes buffer length: {n_sections} sections x {SECTION_CLASS_STRIDE} bytes overflows usize"
+        ))
+    })?;
+    if classes.len() != class_len {
+        return Err(invalid_input(format!(
+            "classes buffer: actual {} bytes, allowed exactly {class_len} ({n_sections} sections x {SECTION_CLASS_STRIDE})",
+            classes.len()
+        )));
+    }
+    if below.len() != n_sections {
+        return Err(invalid_input(format!(
+            "below buffer: actual {} entries, allowed exactly {n_sections} (one per section)",
+            below.len()
+        )));
+    }
+    Ok(())
+}
+
 fn vpaq_check(
     indices: &[u8],
     palettes: &[u16],
@@ -54,38 +143,38 @@ fn vpaq_check(
     below: &[u8],
     chunk_sections: &[u32],
 ) -> io::Result<()> {
-    if indices.len() % 4096 != 0 || palettes.len() != indices.len() / 4096 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "bad section arrays",
-        ));
+    if indices.len() % SECTION_BYTES != 0 {
+        return Err(invalid_input(format!(
+            "indices buffer: actual {} bytes, allowed a multiple of {SECTION_BYTES} bytes per section",
+            indices.len()
+        )));
     }
-    if classes.len() != palettes.len() * crate::vpaq::SECTION_CLASSES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "block-class array does not match the section count",
-        ));
-    }
-    if below.len() != palettes.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "below flags do not match the section count",
-        ));
-    }
-    if chunk_sections.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no chunk offsets",
-        ));
-    }
-    if *chunk_sections.last().unwrap() as usize != palettes.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "chunk offsets do not cover the sections",
-        ));
+    let n_sections = indices.len() / SECTION_BYTES;
+    validate_section_arrays(palettes, classes, below, n_sections)?;
+    validate_chunk_sections(chunk_sections, n_sections)?;
+    Ok(())
+}
+
+fn validate_params(params: &[crate::vpaq::VpaqParams], what: &str) -> io::Result<()> {
+    for (i, p) in params.iter().enumerate() {
+        if !p.validate() {
+            return Err(invalid_input(format!(
+                "{what}[{i}]: invalid VpaqParams {{ table_bits: {}, allowed 8..={}; ctx_mask: 0x{:04x}, allowed 0x0001..=0xffff; table_shift: {}, allowed 1..=12; weight_shift: {}, allowed 1..=20; weight_init: {}, allowed 1..={}; flags: 0x{:04x}, allowed subset of 0x{:04x} }}",
+                p.table_bits,
+                crate::vpaq::MAX_TBITS,
+                p.ctx_mask,
+                p.table_shift,
+                p.weight_shift,
+                p.weight_init,
+                1 << 22,
+                p.flags,
+                crate::vpaq::ALL_FLAGS,
+            )));
+        }
     }
     Ok(())
 }
+
 
 type DevCountFn = unsafe extern "C" fn(*mut i32, *mut c_char, i32) -> i32;
 
@@ -106,7 +195,13 @@ pub fn vpaq_device_warp_size(lib_path: &Path, device: i32) -> io::Result<usize> 
     if rc != 0 {
         return Err(vpaq_err(&err, rc));
     }
-    Ok(w.max(1) as usize)
+    if w <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("vpaq_device_warp_size_cuda: actual warp size {w}, allowed at least 1"),
+        ));
+    }
+    Ok(w as usize)
 }
 
 pub fn vpaq_device_count(lib_path: &Path) -> io::Result<usize> {
@@ -124,7 +219,13 @@ pub fn vpaq_device_count(lib_path: &Path) -> io::Result<usize> {
     if rc != 0 {
         return Err(vpaq_err(&err, rc));
     }
-    Ok(n.max(1) as usize)
+    if n <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("vpaq_device_count_cuda: actual usable device count {n}, allowed at least 1"),
+        ));
+    }
+    Ok(n as usize)
 }
 
 type SmCountFn = unsafe extern "C" fn(i32, *mut i32, *mut c_char, i32) -> i32;
@@ -151,7 +252,13 @@ pub fn vpaq_device_sms(lib_path: &Path, device: i32) -> io::Result<usize> {
     if rc != 0 {
         return Err(vpaq_err(&err, rc));
     }
-    Ok(sms.max(1) as usize)
+    if sms <= 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("vpaq_device_sms_cuda: actual SM count {sms}, allowed at least 1"),
+        ));
+    }
+    Ok(sms as usize)
 }
 
 type VpaqEncodeFn = unsafe extern "C" fn(
@@ -217,34 +324,52 @@ fn vpaq_err(err: &[i8], rc: i32) -> io::Error {
     )
 }
 
-/// The CUDA kernels implement every voxel-PAQ model switch. Only structural
-/// parameter validation remains here.
-/// Table stride every search slot is allocated with: the largest `table_bits`
-/// among the candidates, so a 2^13 search never pays for 2^15 tables.
+/// The CUDA search allocates one table stride for every candidate, so the
+/// stride is the largest candidate's `table_bits`. It must be at least 8 (the
+/// model's minimum) and at most 15 on the search path.
 const SEARCH_MAX_TBITS: u8 = 15;
+const SEARCH_MIN_TBITS: u8 = 8;
 
-fn search_slot_bits(configs: &[crate::vpaq::VpaqParams]) -> io::Result<i32> {
-    let bits = configs.iter().map(|c| c.table_bits).max().unwrap_or(8);
-    if bits > SEARCH_MAX_TBITS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "search configs use table_bits={bits}, above the CUDA limit of {SEARCH_MAX_TBITS}"
-            ),
-        ));
+fn validate_search_stride(
+    configs: &[crate::vpaq::VpaqParams],
+    slot_bits: u8,
+) -> io::Result<()> {
+    if !(SEARCH_MIN_TBITS..=SEARCH_MAX_TBITS).contains(&slot_bits) {
+        return Err(invalid_input(format!(
+            "search slot_bits: actual {slot_bits}, allowed {}..={SEARCH_MAX_TBITS}",
+            SEARCH_MIN_TBITS
+        )));
     }
-    Ok(bits.max(8) as i32)
-}
-
-fn validate_vpaq_gpu(p: &crate::vpaq::VpaqParams) -> io::Result<()> {
-    if !p.validate() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid voxel-PAQ params",
-        ));
+    for (i, c) in configs.iter().enumerate() {
+        if c.table_bits > slot_bits {
+            return Err(invalid_input(format!(
+                "search config {i}: table_bits={} exceeds the allocated slot stride table_bits={slot_bits} (allowed at most {slot_bits})",
+                c.table_bits
+            )));
+        }
     }
     Ok(())
 }
+
+fn search_slot_bits(configs: &[crate::vpaq::VpaqParams]) -> io::Result<i32> {
+    let mut bits = SEARCH_MIN_TBITS;
+    for (i, c) in configs.iter().enumerate() {
+        if c.table_bits > SEARCH_MAX_TBITS {
+            return Err(invalid_input(format!(
+                "search config {i}: table_bits={}, allowed {}..={SEARCH_MAX_TBITS}",
+                c.table_bits, SEARCH_MIN_TBITS
+            )));
+        }
+        bits = bits.max(c.table_bits);
+    }
+    validate_search_stride(configs, bits)?;
+    Ok(bits as i32)
+}
+
+fn validate_vpaq_gpu(p: &crate::vpaq::VpaqParams, what: &str) -> io::Result<()> {
+    validate_params(std::slice::from_ref(p), what)
+}
+
 
 /// GPU voxel-PAQ: one thread per Minecraft chunk, model reset per chunk.
 /// `indices` is 4096 bytes per section; `palettes` one length per section;
@@ -266,25 +391,39 @@ pub fn vpaq_encode_chunks(
     }
     let n_chunks = chunk_sections.len() - 1;
     if params.len() != n_chunks {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "params per unit mismatch",
-        ));
+        return Err(invalid_input(format!(
+            "params buffer: actual {} entries, allowed exactly {n_chunks} (one per chunk)",
+            params.len()
+        )));
     }
-    for p in params {
-        validate_vpaq_gpu(p)?;
-    }
+    validate_params(params, "params")?;
+    let n_chunks_i32 = to_i32(n_chunks, "chunk count")?;
     let params_c: Vec<VpaqParamsC> = params.iter().copied().map(Into::into).collect();
     let mut out_offsets = Vec::with_capacity(n_chunks);
     let mut total = 0u64;
     for i in 0..n_chunks {
         let secs = chunk_sections[i + 1] - chunk_sections[i];
         out_offsets.push(total);
-        total = total
-            .checked_add((secs as u64) * 4096 + 64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "output size overflow"))?;
+        let bytes = (secs as u64)
+            .checked_mul(SECTION_BYTES as u64)
+            .and_then(|v| v.checked_add(64))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("output size overflow for chunk {i}"),
+                )
+            })?;
+        total = total.checked_add(bytes).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "output size overflow")
+        })?;
     }
-    let mut out = vec![0u8; total as usize];
+    let total_usize = usize::try_from(total).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("output size {total} exceeds host usize"),
+        )
+    })?;
+    let mut out = vec![0u8; total_usize];
     let mut lens = vec![0u64; n_chunks];
     let lib = vpaq_lib(lib_path)?;
     let func: Symbol<VpaqEncodeFn> =
@@ -303,7 +442,7 @@ pub fn vpaq_encode_chunks(
             classes.as_ptr(),
             below.as_ptr(),
             chunk_sections.as_ptr(),
-            n_chunks as i32,
+            n_chunks_i32,
             device,
             params_c.as_ptr(),
             out.as_mut_ptr(),
@@ -320,11 +459,19 @@ pub fn vpaq_encode_chunks(
     let mut streams = Vec::with_capacity(n_chunks);
     for (i, &len) in lens.iter().enumerate() {
         let a = out_offsets[i] as usize;
-        let b = a + len as usize;
+        let b = a.checked_add(len as usize).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("CUDA VPAQ returned an overflowing length for chunk {i}: {len}"),
+            )
+        })?;
         if b > out.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "CUDA VPAQ returned a bad length",
+                format!(
+                    "CUDA VPAQ returned a length that exceeds the output buffer for chunk {i}: offset {a} + length {len} > {}",
+                    out.len()
+                ),
             ));
         }
         streams.push(out[a..b].to_vec());
@@ -400,7 +547,7 @@ pub fn vpaq_bench_single_thread(
     iters: usize,
 ) -> io::Result<ThreadBench> {
     vpaq_check(indices, palettes, classes, below, chunk_sections)?;
-    validate_vpaq_gpu(&params)?;
+    validate_vpaq_gpu(&params, "params")?;
     if chunk_sections.len() < 2 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -414,6 +561,9 @@ pub fn vpaq_bench_single_thread(
         ));
     }
     let n_chunks = chunk_sections.len() - 1;
+    let n_chunks_i32 = to_i32(n_chunks, "chunk count")?;
+    let warmup_i32 = to_i32(warmup, "warmup iterations")?;
+    let iters_i32 = to_i32(iters, "timed iterations")?;
     let mut out_offsets = Vec::with_capacity(n_chunks);
     let mut total = 0u64;
     for i in 0..n_chunks {
@@ -421,16 +571,37 @@ pub fn vpaq_bench_single_thread(
         out_offsets.push(total);
         // Generous cap: production allocates 1 byte per voxel; 2x plus a
         // padding window leaves the range coder room without changing timing.
-        total = total
-            .checked_add((secs as u64) * 4096 * 2 + 64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "output size overflow"))?;
+        let bytes = (secs as u64)
+            .checked_mul(SECTION_BYTES as u64 * 2)
+            .and_then(|v| v.checked_add(64))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("benchmark output size overflow for chunk {i}"),
+                )
+            })?;
+        total = total.checked_add(bytes).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "benchmark output size overflow")
+        })?;
     }
-    let mut out = vec![0u8; total as usize];
+    let total_usize = usize::try_from(total).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("benchmark output size {total} exceeds host usize"),
+        )
+    })?;
+    let mut out = vec![0u8; total_usize];
     let mut lens = vec![0u64; n_chunks];
     let params_c: VpaqParamsC = params.into();
     let mut setup_ms = 0f64;
     let mut iter_ms = vec![0f64; iters];
-    let mut cycles = vec![0u64; iters * n_chunks];
+    let cycle_len = iters.checked_mul(n_chunks).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cycle count overflow: {iters} iterations x {n_chunks} chunks"),
+        )
+    })?;
+    let mut cycles = vec![0u64; cycle_len];
     let mut clock_khz = 0i32;
     let mut mem_clock_khz = 0i32;
     let mut sms = 0i32;
@@ -452,15 +623,15 @@ pub fn vpaq_bench_single_thread(
             classes.as_ptr(),
             below.as_ptr(),
             chunk_sections.as_ptr(),
-            n_chunks as i32,
+            n_chunks_i32,
             device,
             &params_c,
             out.as_mut_ptr(),
             out_offsets.as_ptr(),
             total,
             lens.as_mut_ptr(),
-            warmup as i32,
-            iters as i32,
+            warmup_i32,
+            iters_i32,
             &mut setup_ms,
             iter_ms.as_mut_ptr(),
             cycles.as_mut_ptr(),
@@ -479,22 +650,38 @@ pub fn vpaq_bench_single_thread(
     let mut streams = Vec::with_capacity(n_chunks);
     for (i, &len) in lens.iter().enumerate() {
         let a = out_offsets[i] as usize;
-        let b = a + len as usize;
+        let b = a.checked_add(len as usize).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("CUDA single-thread bench returned an overflowing length for chunk {i}: {len}"),
+            )
+        })?;
         if b > out.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "CUDA single-thread bench returned a bad length",
+                format!(
+                    "CUDA single-thread bench returned a length that exceeds the output buffer for chunk {i}: offset {a} + length {len} > {}",
+                    out.len()
+                ),
             ));
         }
         streams.push(out[a..b].to_vec());
+    }
+    if clock_khz < 0 || mem_clock_khz < 0 || sms < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "CUDA single-thread bench returned invalid device attributes: clock_khz={clock_khz}, mem_clock_khz={mem_clock_khz}, sms={sms} (allowed >= 0)"
+            ),
+        ));
     }
     Ok(ThreadBench {
         setup_ms,
         iter_ms,
         cycles,
-        clock_khz: clock_khz.max(0) as u64,
-        mem_clock_khz: mem_clock_khz.max(0) as u64,
-        sms: sms.max(0) as u32,
+        clock_khz: clock_khz as u64,
+        mem_clock_khz: mem_clock_khz as u64,
+        sms: sms as u32,
         cc_major,
         cc_minor,
         lens,
@@ -583,15 +770,7 @@ pub fn vpaq_search(
     device: i32,
 ) -> io::Result<VpaqSearch> {
     vpaq_check(indices, palettes, classes, below, unit_sections)?;
-    for c in configs {
-        validate_vpaq_gpu(c)?;
-        if c.table_bits > 15 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "search configs need valid voxel-PAQ params with table_bits <= 15",
-            ));
-        }
-    }
+    validate_params(configs, "configs")?;
     let n_units = unit_sections.len() - 1;
     if n_units == 0 || configs.is_empty() {
         let p = configs.first().copied().unwrap_or_default();
@@ -612,6 +791,9 @@ pub fn vpaq_search(
     } else {
         max_units.min(n_units)
     };
+    let units_i32 = to_i32(units, "sampled unit count")?;
+    let cfgs_i32 = to_i32(configs.len(), "search config count")?;
+    let slot_bits = search_slot_bits(configs)?;
     let ids: Vec<usize> = (0..units).map(|i| i * n_units / units).collect();
     let mut sample_indices = Vec::new();
     let mut sample_palettes = Vec::new();
@@ -621,15 +803,30 @@ pub fn vpaq_search(
     for &unit in &ids {
         let a = unit_sections[unit] as usize;
         let b = unit_sections[unit + 1] as usize;
-        sample_indices.extend_from_slice(&indices[a * 4096..b * 4096]);
+        sample_indices.extend_from_slice(&indices[a * SECTION_BYTES..b * SECTION_BYTES]);
         sample_palettes.extend_from_slice(&palettes[a..b]);
-        let stride = crate::vpaq::SECTION_CLASSES;
-        sample_classes.extend_from_slice(&classes[a * stride..b * stride]);
+        sample_classes.extend_from_slice(&classes[a * SECTION_CLASS_STRIDE..b * SECTION_CLASS_STRIDE]);
         sample_below.extend_from_slice(&below[a..b]);
-        sample_sec.push(sample_palettes.len() as u32);
+        let end = u32::try_from(sample_palettes.len()).map_err(|_| {
+            invalid_input(format!(
+                "sampled section offsets: actual {} sections, allowed at most {}",
+                sample_palettes.len(),
+                u32::MAX
+            ))
+        })?;
+        sample_sec.push(end);
     }
     let cfgs: Vec<VpaqParamsC> = configs.iter().copied().map(Into::into).collect();
-    let mut sizes = vec![0u64; cfgs.len() * units];
+    let n_sizes = cfgs.len().checked_mul(units).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "search result size overflow: {} configs x {units} units",
+                cfgs.len()
+            ),
+        )
+    })?;
+    let mut sizes = vec![0u64; n_sizes];
     let lib = vpaq_lib(lib_path)?;
     let func: Symbol<VpaqSearchFn> =
         unsafe { lib.get(b"vpaq_search_chunks_cuda\0") }.map_err(|e| {
@@ -647,10 +844,10 @@ pub fn vpaq_search(
             sample_classes.as_ptr(),
             sample_below.as_ptr(),
             sample_sec.as_ptr(),
-            units as i32,
+            units_i32,
             cfgs.as_ptr(),
-            cfgs.len() as i32,
-            search_slot_bits(configs)?,
+            cfgs_i32,
+            slot_bits,
             SEARCH_MAX_TBITS as i32,
             device,
             sizes.as_mut_ptr(),
@@ -684,7 +881,7 @@ pub fn vpaq_search(
             gi = i;
         }
     }
-    let devices = vpaq_search_probe(&lib, device, &cfgs).into_iter().collect();
+    let devices = vpaq_search_probe(&lib, device, &cfgs)?.into_iter().collect();
     Ok(VpaqSearch {
         units,
         ids,
@@ -751,39 +948,62 @@ type VpaqSearchProbeFn = unsafe extern "C" fn(
 ) -> i32;
 
 /// Query the runtime device properties and the packing the CUDA search used.
-/// A missing probe symbol is not fatal: `None` leaves the caller's device list
-/// empty so older libraries keep working unchanged.
+/// A missing probe symbol is not fatal: `Ok(None)` leaves the caller's device
+/// list empty so older libraries keep working unchanged. A probe that exists
+/// but fails (for example a `cudaDeviceGetAttribute` error) is returned loudly.
 fn vpaq_search_probe(
     lib: &Library,
     device: i32,
     cfgs: &[VpaqParamsC],
-) -> Option<DeviceSearchInfo> {
+) -> io::Result<Option<DeviceSearchInfo>> {
     let func: Symbol<VpaqSearchProbeFn> =
-        unsafe { lib.get(b"vpaq_search_probe_cuda\0") }.ok()?;
+        match unsafe { lib.get(b"vpaq_search_probe_cuda\0") } {
+            Ok(f) => f,
+            Err(_) => return Ok(None),
+        };
     let mut probe = VpaqSearchProbeC::default();
     let mut err = [0i8; 512];
+    let cfgs_i32 = to_i32(cfgs.len(), "probe config count")?;
     let rc = unsafe {
         func(
             device,
             cfgs.as_ptr(),
-            cfgs.len() as i32,
+            cfgs_i32,
             &mut probe,
             err.as_mut_ptr() as *mut c_char,
             err.len() as i32,
         )
     };
     if rc != 0 {
-        return None;
+        return Err(vpaq_err(&err, rc));
     }
-    Some(DeviceSearchInfo {
+    if probe.warp_size <= 0
+        || probe.sms <= 0
+        || probe.max_warps_per_sm <= 0
+        || probe.configs_per_warp <= 0
+        || probe.chunks_per_warp <= 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "vpaq_search_probe_cuda returned invalid device {device} properties: warp_size={}, sms={}, max_warps_per_sm={}, configs_per_warp={}, chunks_per_warp={} (all must be > 0)",
+                probe.warp_size,
+                probe.sms,
+                probe.max_warps_per_sm,
+                probe.configs_per_warp,
+                probe.chunks_per_warp
+            ),
+        ));
+    }
+    Ok(Some(DeviceSearchInfo {
         device,
-        warp_size: probe.warp_size.max(0) as u32,
-        sms: probe.sms.max(0) as u32,
-        max_warps_per_sm: probe.max_warps_per_sm.max(0) as u32,
-        configs_per_warp: probe.configs_per_warp.max(0) as u32,
-        chunks_per_warp: probe.chunks_per_warp.max(0) as u32,
+        warp_size: probe.warp_size as u32,
+        sms: probe.sms as u32,
+        max_warps_per_sm: probe.max_warps_per_sm as u32,
+        configs_per_warp: probe.configs_per_warp as u32,
+        chunks_per_warp: probe.chunks_per_warp as u32,
         packed: probe.packed != 0,
-    })
+    }))
 }
 
 /// Run the whole config x unit search through one global atomic job queue
@@ -804,15 +1024,7 @@ pub fn vpaq_search_queue(
     devices: &[i32],
 ) -> io::Result<VpaqSearch> {
     vpaq_check(indices, palettes, classes, below, unit_sections)?;
-    for c in configs {
-        validate_vpaq_gpu(c)?;
-        if c.table_bits > 15 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "search configs need valid voxel-PAQ params with table_bits <= 15",
-            ));
-        }
-    }
+    validate_params(configs, "configs")?;
     let n_units = unit_sections.len() - 1;
     if n_units == 0 || configs.is_empty() || devices.is_empty() {
         let p = configs.first().copied().unwrap_or_default();
@@ -836,6 +1048,10 @@ pub fn vpaq_search_queue(
     } else {
         max_units.min(n_units)
     };
+    let units_i32 = to_i32(units, "sampled unit count")?;
+    let cfgs_i32 = to_i32(configs.len(), "search config count")?;
+    let devices_i32 = to_i32(devices.len(), "device count")?;
+    let slot_bits = search_slot_bits(configs)?;
     let ids: Vec<usize> = (0..units).map(|i| i * n_units / units).collect();
     let mut sample_indices = Vec::new();
     let mut sample_palettes = Vec::new();
@@ -845,15 +1061,29 @@ pub fn vpaq_search_queue(
     for &unit in &ids {
         let a = unit_sections[unit] as usize;
         let b = unit_sections[unit + 1] as usize;
-        sample_indices.extend_from_slice(&indices[a * 4096..b * 4096]);
+        sample_indices.extend_from_slice(&indices[a * SECTION_BYTES..b * SECTION_BYTES]);
         sample_palettes.extend_from_slice(&palettes[a..b]);
-        let stride = crate::vpaq::SECTION_CLASSES;
-        sample_classes.extend_from_slice(&classes[a * stride..b * stride]);
+        sample_classes.extend_from_slice(&classes[a * SECTION_CLASS_STRIDE..b * SECTION_CLASS_STRIDE]);
         sample_below.extend_from_slice(&below[a..b]);
-        sample_sec.push(sample_palettes.len() as u32);
+        let end = u32::try_from(sample_palettes.len()).map_err(|_| {
+            invalid_input(format!(
+                "sampled section offsets: actual {} sections, allowed at most {}",
+                sample_palettes.len(),
+                u32::MAX
+            ))
+        })?;
+        sample_sec.push(end);
     }
     let cfgs: Vec<VpaqParamsC> = configs.iter().copied().map(Into::into).collect();
-    let n_jobs = cfgs.len() * units;
+    let n_jobs = cfgs.len().checked_mul(units).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "search result size overflow: {} configs x {units} units",
+                cfgs.len()
+            ),
+        )
+    })?;
     let mut sizes = vec![0u64; n_jobs];
     let mut device_jobs = vec![0u64; devices.len()];
     let mut device_busy = vec![0u64; devices.len()];
@@ -883,13 +1113,13 @@ pub fn vpaq_search_queue(
             sample_classes.as_ptr(),
             sample_below.as_ptr(),
             sample_sec.as_ptr(),
-            units as i32,
+            units_i32,
             cfgs.as_ptr(),
-            cfgs.len() as i32,
-            search_slot_bits(configs)?,
+            cfgs_i32,
+            slot_bits,
             SEARCH_MAX_TBITS as i32,
             devices.as_ptr(),
-            devices.len() as i32,
+            devices_i32,
             sizes.as_mut_ptr(),
             device_jobs.as_mut_ptr(),
             device_busy.as_mut_ptr(),
@@ -934,7 +1164,10 @@ pub fn vpaq_search_queue(
     }
     let mut device_info: Vec<DeviceSearchInfo> = devices
         .iter()
-        .filter_map(|&dev| vpaq_search_probe(&lib, dev, &cfgs))
+        .map(|&dev| vpaq_search_probe(&lib, dev, &cfgs))
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
         .collect();
     // Packing is enabled only when every device reports the validated warp
     // width; otherwise the C scheduler uses the flat mapping. Recompute the
@@ -961,6 +1194,18 @@ pub fn vpaq_search_queue(
             d.chunks_per_warp = 1;
         }
     }
+    if device_slots.iter().any(|&v| v < 0)
+        || device_clock.iter().any(|&v| v < 0)
+        || device_batch.iter().any(|&v| v < 0)
+        || batch < 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "vpaq_search_queue_multi_cuda returned negative counters: slots={device_slots:?}, clock_khz={device_clock:?}, batch_jobs={device_batch:?}, batch={batch} (allowed >= 0)"
+            ),
+        ));
+    }
     Ok(VpaqSearch {
         units,
         ids,
@@ -974,17 +1219,14 @@ pub fn vpaq_search_queue(
             device_jobs,
             device_busy_cycles: device_busy,
             device_ms,
-            device_slots: device_slots
-                .into_iter()
-                .map(|v| v.max(0) as usize)
-                .collect(),
-            device_clock_khz: device_clock.into_iter().map(|v| v.max(0) as u64).collect(),
-            device_batch_jobs: device_batch.into_iter().map(|v| v.max(0) as u64).collect(),
+            device_slots: device_slots.into_iter().map(|v| v as usize).collect(),
+            device_clock_khz: device_clock.into_iter().map(|v| v as u64).collect(),
+            device_batch_jobs: device_batch.into_iter().map(|v| v as u64).collect(),
             worker_claims,
             worker_atomic_cycles,
             global_claims,
             global_atomic_ms,
-            batch: batch.max(0) as u32,
+            batch: batch as u32,
         }),
     })
 }
@@ -1002,60 +1244,59 @@ pub fn vpaq_decode_chunks(
     device: i32,
 ) -> io::Result<Vec<u8>> {
     if chunk_sections.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no chunk offsets",
+        return Err(invalid_input(
+            "chunk_sections buffer: actual 0 entries, expected at least 1 (n_chunks + 1)",
         ));
     }
     let n_chunks = chunk_sections.len() - 1;
+    let n_chunks_i32 = to_i32(n_chunks, "chunk count")?;
     if streams.len() != n_chunks {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "stream count does not match chunk count",
-        ));
+        return Err(invalid_input(format!(
+            "streams buffer: actual {} entries, allowed exactly {n_chunks} (one per chunk)",
+            streams.len()
+        )));
     }
     if params.len() != n_chunks {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "params per unit mismatch",
-        ));
+        return Err(invalid_input(format!(
+            "params buffer: actual {} entries, allowed exactly {n_chunks} (one per chunk)",
+            params.len()
+        )));
     }
-    for p in params {
-        validate_vpaq_gpu(p)?;
-    }
+    validate_params(params, "params")?;
     let params_c: Vec<VpaqParamsC> = params.iter().copied().map(Into::into).collect();
     let n_sections = *chunk_sections.last().unwrap() as usize;
-    if palettes.len() != n_sections {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "palette count does not match section count",
-        ));
-    }
-    if classes.len() != n_sections * crate::vpaq::SECTION_CLASSES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "block-class array does not match section count",
-        ));
-    }
-    if below.len() != n_sections {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "below flags do not match section count",
-        ));
-    }
+    validate_chunk_sections(chunk_sections, n_sections)?;
+    validate_section_arrays(palettes, classes, below, n_sections)?;
     let mut offs = Vec::with_capacity(n_chunks);
     let mut lens = Vec::with_capacity(n_chunks);
     let mut total = 0u64;
-    for s in streams {
+    for (i, s) in streams.iter().enumerate() {
         offs.push(total);
         lens.push(s.len() as u64);
-        total += s.len() as u64;
+        total = total.checked_add(s.len() as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("packed stream size overflow at chunk {i}"),
+            )
+        })?;
     }
-    let mut packed = Vec::with_capacity(total as usize);
+    let total_usize = usize::try_from(total).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("packed stream size {total} exceeds host usize"),
+        )
+    })?;
+    let mut packed = Vec::with_capacity(total_usize);
     for s in streams {
         packed.extend_from_slice(s);
     }
-    let mut out = vec![0u8; n_sections * 4096];
+    let out_len = n_sections.checked_mul(SECTION_BYTES).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("output size overflow: {n_sections} sections x {SECTION_BYTES} bytes"),
+        )
+    })?;
+    let mut out = vec![0u8; out_len];
     let lib = vpaq_lib(lib_path)?;
     let func: Symbol<VpaqDecodeFn> =
         unsafe { lib.get(b"vpaq_decode_chunks_cuda\0") }.map_err(|e| {
@@ -1075,7 +1316,7 @@ pub fn vpaq_decode_chunks(
             classes.as_ptr(),
             below.as_ptr(),
             chunk_sections.as_ptr(),
-            n_chunks as i32,
+            n_chunks_i32,
             device,
             params_c.as_ptr(),
             out.as_mut_ptr(),
@@ -1092,10 +1333,154 @@ pub fn vpaq_decode_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vpaq::VpaqParams;
+
+    fn one_section() -> (Vec<u8>, Vec<u16>, Vec<u8>, Vec<u8>, Vec<u32>) {
+        (
+            vec![0u8; SECTION_BYTES],
+            vec![1u16],
+            vec![0u8; SECTION_CLASS_STRIDE],
+            vec![0u8],
+            vec![0u32, 1],
+        )
+    }
 
     #[test]
     fn missing_library_is_a_clean_error() {
         let r = vpaq_device_count(Path::new("/definitely/not/libpaq_cuda.so"));
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn invalid_slot_bits_is_named_with_the_allowed_range() {
+        let err = validate_search_stride(&[], 7).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("search slot_bits: actual 7"), "{msg}");
+        assert!(msg.contains("allowed 8..=15"), "{msg}");
+
+        let err = validate_search_stride(&[], 16).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("search slot_bits: actual 16"), "{msg}");
+        assert!(msg.contains("allowed 8..=15"), "{msg}");
+    }
+
+    #[test]
+    fn config_table_bits_above_slot_stride_is_rejected() {
+        let config = VpaqParams {
+            table_bits: 13,
+            ..VpaqParams::default()
+        };
+        let err = validate_search_stride(&[config], 12).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("search config 0"), "{msg}");
+        assert!(msg.contains("table_bits=13"), "{msg}");
+        assert!(msg.contains("table_bits=12"), "{msg}");
+    }
+
+    #[test]
+    fn palette_class_and_below_lengths_are_named() {
+        let (indices, palettes, classes, below, sections) = one_section();
+
+        let err = vpaq_check(
+            &indices,
+            &palettes[..0],
+            &classes,
+            &below,
+            &sections,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("palettes buffer: actual 0 entries"), "{err}");
+
+        let err = vpaq_check(
+            &indices,
+            &palettes,
+            &classes[..0],
+            &below,
+            &sections,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("classes buffer: actual 0 bytes"), "{err}");
+
+        let err = vpaq_check(
+            &indices,
+            &palettes,
+            &classes,
+            &below[..0],
+            &sections,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("below buffer: actual 0 entries"), "{err}");
+    }
+
+    #[test]
+    fn chunk_offsets_are_validated() {
+        let indices = vec![0u8; SECTION_BYTES];
+        let palettes = vec![1u16];
+        let classes = vec![0u8; SECTION_CLASS_STRIDE];
+        let below = vec![0u8];
+
+        let err = vpaq_check(&indices, &palettes, &classes, &below, &[0, 2]).unwrap_err();
+        assert!(err.to_string().contains("chunk_sections last offset: actual 2"), "{err}");
+
+        let err = vpaq_check(&indices, &palettes, &classes, &below, &[1, 1]).unwrap_err();
+        assert!(err.to_string().contains("chunk_sections[0]: actual 1"), "{err}");
+    }
+
+    #[test]
+    fn mismatched_stream_count_is_named() {
+        let (_indices, palettes, classes, below, sections) = one_section();
+        let params = VpaqParams::default();
+        let err = vpaq_decode_chunks(
+            Path::new("/definitely/not/libpaq_cuda.so"),
+            &[],
+            &palettes,
+            &classes,
+            &below,
+            &sections,
+            &[params],
+            0,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("streams buffer: actual 0 entries"), "{msg}");
+        assert!(msg.contains("allowed exactly 1"), "{msg}");
+    }
+
+    #[test]
+    fn mismatched_decode_params_are_named() {
+        let (_indices, palettes, classes, below, sections) = one_section();
+        let stream: &[u8] = &[0u8; 8];
+        let err = vpaq_decode_chunks(
+            Path::new("/definitely/not/libpaq_cuda.so"),
+            &[stream],
+            &palettes,
+            &classes,
+            &below,
+            &sections,
+            &[],
+            0,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("params buffer: actual 0 entries"), "{msg}");
+        assert!(msg.contains("allowed exactly 1"), "{msg}");
+    }
+
+    #[test]
+    fn invalid_params_report_every_field() {
+        let config = VpaqParams {
+            table_bits: 40,
+            ctx_mask: 0,
+            table_shift: 0,
+            weight_shift: 0,
+            weight_init: 0,
+            flags: 0xFFFF,
+        };
+        let err = validate_params(&[config], "configs").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("configs[0]"), "{msg}");
+        assert!(msg.contains("table_bits: 40"), "{msg}");
+        assert!(msg.contains("table_shift: 0"), "{msg}");
+        assert!(msg.contains("flags: 0xffff"), "{msg}");
     }
 }

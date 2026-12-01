@@ -4,7 +4,8 @@
 // the CUDA kernels must agree on: context slot numbering, table entry packing,
 // APM/SSE table sizes, block classes and flag bits.
 //
-// `build.rs` includes this file and generates `gpu/vpaq_layout.h` from it, so
+// `build.rs` includes this file together with `src/layout.rs` and writes the
+// generated header to `$OUT_DIR`, then checks that the checked-in copy matches.
 // `gpu/paq_cuda.cu` compiles against exactly these values instead of keeping a
 // parallel `#define` block. `src/vpaq.rs` re-exports them, so both sides share
 // one definition.

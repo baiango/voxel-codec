@@ -4786,7 +4786,25 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                         let b = units[c + 1] as usize * 4096;
                         let na = units2[p] as usize * 4096;
                         let nb = units2[p + 1] as usize * 4096;
-                        debug_assert_eq!(b - a, nb - na);
+                        if b - a != nb - na {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "GPU decode grouping mapped chunk {c} to {na}..{nb} ({} bytes) but its original section range is {a}..{b} ({} bytes); refusing to copy mismatched lengths",
+                                    nb - na,
+                                    b - a
+                                ),
+                            ));
+                        }
+                        if nb > reordered.len() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "GPU decode grouping returned {} decoded bytes, but chunk {c} needs the range {na}..{nb}",
+                                    reordered.len()
+                                ),
+                            ));
+                        }
                         out[a..b].copy_from_slice(&reordered[na..nb]);
                     }
                     out
