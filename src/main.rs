@@ -386,7 +386,7 @@ fn usage() {
          \n\
          USAGE:\n\
          \x20 voxel-codec pack   <region-dir|file.mca> <out.voxc> [options]\n\
-         \x20 voxel-codec unpack <archive.voxc> <out-region-dir>\n\
+         \x20 voxel-codec unpack <archive.voxc> <out-region-dir> [options]\n\
          \x20 voxel-codec verify <region-dir|file.mca> [options]\n\
          \x20 voxel-codec compare <region-dir> <decoded-dir>\n\
          \x20 voxel-codec stat   <region-dir|file.mca>\n\
