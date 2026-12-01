@@ -132,9 +132,8 @@ values that never won, is in
 ## Measured on `New World`
 
 Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
-241.50 MB of decompressed chunk NBT. External baselines were measured on an Apple M4; the default PAQ row uses two
-RTX 5070s with CUDA, the fixed-model row uses one RTX 5070. Encode includes the GPU config search, tuned encode, baseline
-encode, and xz.
+241.50 MB of decompressed chunk NBT. The external baselines and the current default were measured on an Apple M4.
+The current default is the fixed v23 model with 10 CPU threads; GPU search is a separate mode.
 
 | | bytes | device | encode | decode | vs region files | vs zlib payload |
 |---|---:|---|---:|---:|---:|---:|
@@ -142,10 +141,7 @@ encode, and xz.
 | Minecraft zlib payloads | 32.49 MB | — | — | — | 1.62x | 1.00x |
 | Linear V1, zstd 6 (default) | 28.03 MB | Apple M4 | 1.31 s | 1.62 s | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | Apple M4 | 15.94 s | 1.79 s | 2.34x | 1.45x |
-| **default (v12): voxel-aware PAQ, queued GPU config search + xz** | **13.61 MB** | **RTX 4070 Ti SUPER** | **288.1 s** | **32.0 s** | **3.86x** | **2.39x** |
-| voxel-aware PAQ, fixed default model (v12, `flags=60`) | 13.55 MB | RTX 4070 Ti SUPER | 120.9 s | 32.7 s | 3.88x | 2.40x |
-| voxel-aware PAQ, fixed default model (v12, `flags=60`) | 13.55 MB | Apple M4 (CPU, threads) | 92.9 s | 35.2 s | 3.88x | 2.40x |
-| **voxel-aware PAQ, fixed default model + heightmap residual (v16)** | **12.35 MB** | **Apple M4 (CPU, threads)** | **106.2 s** | **34.1 s** | **4.26x** | **2.63x** |
+| **default (v23): voxel PAQ + PPMd palette/biomes + residual models** | **11.01 MB** | **Apple M4 (CPU, 10 threads)** | **56.6 s** | **36.2 s** | **4.78x** | **2.95x** |
 
 ### Previous model (v11, `flags=0`)
 
