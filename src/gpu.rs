@@ -463,8 +463,9 @@ pub fn vpaq_bench_single_thread(
     })
 }
 
-/// Result of spreading one configuration per GPU core. Every config is tested
-/// on every sampled unit (chunk or region), so each unit sees N configs.
+/// Result of spreading the candidate configurations over GPU warps. Every
+/// config is tested on every sampled unit (chunk or region), so each unit sees
+/// N configs and keeps its own winner.
 pub struct VpaqSearch {
     pub units: usize,
     /// Sampled unit ids in the original ordering.
@@ -484,22 +485,22 @@ pub struct VpaqSearch {
     pub queue: Option<QueueMetrics>,
 }
 
-/// Measurements from the global atomic (config, chunk) queue.
+/// Measurements from the global atomic (chunk, config-group) queue.
 #[derive(Clone, Debug, Default)]
 pub struct QueueMetrics {
-    /// Jobs completed by each device, in device-list order.
+    /// (Config, chunk) tests completed by each device, in device-list order.
     pub device_jobs: Vec<u64>,
-    /// Sum over threads of clock cycles spent actually encoding.
+    /// Sum over active lanes of clock cycles spent actually encoding.
     pub device_busy_cycles: Vec<u64>,
     /// Per-device worker wall time in milliseconds.
     pub device_ms: Vec<f64>,
-    /// Search worker slots (resident threads) per device.
+    /// Resident active lanes per device (threads in the mixed-flag fallback).
     pub device_slots: Vec<usize>,
     /// SM clock in kHz, used to turn busy cycles into seconds.
     pub device_clock_khz: Vec<u64>,
-    /// Jobs per device batch, in device-list order.
+    /// Warp jobs per device batch, in device-list order.
     pub device_batch_jobs: Vec<u64>,
-    /// Device-local per-job claims, summed over devices.
+    /// Device-local warp-job claims, summed over devices.
     pub worker_claims: u64,
     /// Device clock cycles spent inside the device-local `atomicAdd`.
     pub worker_atomic_cycles: u64,
@@ -507,11 +508,13 @@ pub struct QueueMetrics {
     pub global_claims: u64,
     /// Time spent inside the host atomic `fetch_add`, in milliseconds.
     pub global_atomic_ms: f64,
-    /// Jobs per resident thread in one device batch.
+    /// Warp jobs per resident warp in one device batch (threads in the
+    /// mixed-flag fallback).
     pub batch: u32,
 }
 
-/// Run `configs` on every sampled unit. Each config is one CUDA core.
+/// Run `configs` on every sampled unit. The CUDA side assigns one chunk to one
+/// warp; lane `l` tests config `l` (in groups of 32 when N exceeds a warp).
 pub fn vpaq_search(
     lib_path: &Path,
     indices: &[u8],
@@ -663,9 +666,11 @@ type VpaqSearchQueueFn = unsafe extern "C" fn(
 ) -> i32;
 
 /// Run the whole config x unit search through one global atomic job queue
-/// shared by every device. Each thread claims the next job with `atomicAdd`
-/// on a host-mapped counter, so faster devices and threads take more work and
-/// slower jobs do not block them. Results are returned per (config, unit).
+/// shared by every device. Each warp claims the next (chunk, config-group) job
+/// with a device-local `atomicAdd`, so faster devices and warps take more work
+/// and slower jobs do not block them. Results are returned per (config, unit).
+/// Candidates with flags other than `DEFAULT_FLAGS` make the CUDA side fall
+/// back to the original per-thread scheduler.
 pub fn vpaq_search_queue(
     lib_path: &Path,
     indices: &[u8],

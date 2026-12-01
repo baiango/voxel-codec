@@ -3115,7 +3115,7 @@ fn report_queue_metrics(q: &crate::gpu::QueueMetrics, search_s: f64) {
         .map(|(i, &n)| format!("gpu{i}={n}"))
         .collect();
     eprintln!(
-        "vpaq queue jobs    {} (batch {} jobs/thread, ranges: {}): {}",
+        "vpaq queue jobs    {} (batch {} jobs/worker, ranges: {}): {}",
         total_jobs,
         q.batch,
         batch_text.join(", "),

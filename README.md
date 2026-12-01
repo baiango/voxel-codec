@@ -681,10 +681,14 @@ same model is ported to CUDA (`src/gpu.rs` + `gpu/paq_cuda.cu`) for both
 encode and decode.
 
 The CUDA configuration search is per unit: every searched chunk is tested with
-N configurations, and the winning configuration is stored for that chunk. The
-parallel job is a (configuration, chunk) pair, so one config on ten chunks and
-ten configs on one chunk are both ten jobs. The search spans the whole world:
-every chunk is tested with 16 configs by default. Each generated config
+N configurations, and the winning configuration is stored for that chunk. One
+warp owns one chunk and lane `l` tests configuration `l`, so a warp covers up to
+32 configs with the chunk's section bytes shared across its lanes. Each lane
+keeps its own model tables, weights, indirect map, match table and APM/SSE
+tables; a full 32-lane warp needs about 123 MiB of search state (3.84 MiB per
+(config, chunk) slot). `N > 32` loops over configuration groups in the same
+warp, while `N < 32` leaves the unused lanes masked. The search spans the whole
+world: every chunk is tested with 16 configs by default. Each generated config
 independently chooses a random number of context models from 1 to 16, so the
 search covers small and large models in the same pass. The model family runs
 out of useful diversity well before 17k configs; 16 already produces only a
@@ -692,27 +696,30 @@ handful of distinct winners. Search models use up to 2^15 tables; the fixed
 baseline keeps the same model and wins per chunk whenever the tuned stream is not
 smaller. The per-chunk parameter table costs a few tens of KB, so the archive
 can still be slightly larger than the fixed-model archive even when every tuned
-stream is no worse.
+stream is no worse. Search candidates always share `flags=DEFAULT_FLAGS`; a
+caller that supplies a config with different flags is handled by the original
+per-(config, chunk) thread kernel instead of the warp kernel.
 
 ### Global atomic search queue
 
-The default scheduler is one **global (config, chunk) job queue** shared by all
-usable GPUs. It replaces the old static split in which each GPU was assigned a
-fixed contiguous range of chunks and ran every configuration on that range.
+The default scheduler is one **global (chunk, config-group) warp queue** shared
+by all usable GPUs. It replaces the old static split in which each GPU was
+assigned a fixed contiguous range of chunks and ran every configuration on that
+range.
 
 * A single host `AtomicU64` is the job counter. Each device's producer thread
   claims a contiguous range with `fetch_add` and launches one batch kernel; no
   mutex is used and no chunk or config is pre-assigned to a GPU.
-* Inside a batch, every resident thread claims its next job with a device-local
-  `atomicAdd` and exits on its own when the batch is drained. There is no
-  `__syncthreads()` in the job loop: a thread running a 16-context config cannot
-  stall a thread running a 1-context config.
+* Inside a batch, every resident warp claims its next job with a device-local
+  `atomicAdd` (lane 0 claims, then broadcasts) and exits on its own when the
+  batch is drained. There is no `__syncthreads()` in the job loop: a warp
+  running a 16-context config cannot stall a warp running a 1-context config.
 * Logical job indices are multiplied by a stride coprime with the job count
   before they are used, so a batch is spread over the whole world instead of
   being a contiguous run of chunks with similar cost.
 * Each device's worker grid is sized from its own SM count and occupancy, not
   from an even split over devices. A larger or faster GPU has more resident
-  threads and claims proportionally more work.
+  warps and claims proportionally more work.
 * The queue reports per-GPU jobs, worker busy seconds, wall time, worker idle
   (tail), the cross-GPU last-wave idle, and the measured cost of the host
   `fetch_add` and device `atomicAdd` claims. `nvidia-smi` is sampled during the
@@ -746,6 +753,24 @@ static one (`sha256 68a4f208...`), so the scheduler changes only distribution,
 not winners. Queue job split was 62,240 / 54,784 (53.2% / 46.8%) with a 7.0 s
 cross-GPU tail. Global host `fetch_add` cost 0.022 ms over 11 claims; device
 per-job `atomicAdd` averaged 0.399 us and 0.0735% of aggregate GPU wall time.
+
+### One warp per chunk on RTX 3070
+
+Same single region file (`r.0.0.mca`, 794 chunks), one RTX 3070, default queue
+scheduler and seed. Times are the search phase only; the archive is compared
+with the previous (config, chunk)-per-thread kernel.
+
+| configs | previous | one warp/chunk | speedup | tests/min (old -> new) | archive |
+|---:|---:|---:|---:|---:|---|
+| 8 | 38.9 s | 30.9 s | 1.26x | 9,804 -> 12,320 | identical |
+| 16 | 70.7 s | 60.7 s | 1.16x | 10,788 -> 12,565 | identical |
+
+For both settings the CPU `search` command and the GPU `pack --search-all-csv`
+report identical coded bytes and wins for every candidate, and the two kernels
+produce the same archive SHA-256. When `N > 32` the final configuration group
+has fewer than 32 active lanes (for example 8 of 32 at `N = 40`), so config
+counts that are not a multiple of 32 are expected to be slower than the flat
+kernel despite identical output; counts up to 32 are the target case.
 
 ### Per-candidate search statistics
 

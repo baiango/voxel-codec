@@ -1358,7 +1358,9 @@ pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
     while out.len() < n {
         // Each config independently picks a random number of voxel contexts
         // from 1 to 16. Flags stay on the encode set: the legacy model bits are
-        // decode-only and never won a search chunk.
+        // decode-only and never won a search chunk. The CUDA warp search relies
+        // on every candidate sharing DEFAULT_FLAGS; a mixed-flag set falls back
+        // to the original per-(config, chunk) kernel.
         let want_ctx = 1 + (next() % 16) as usize;
         let mut bits: [usize; 16] = std::array::from_fn(|i| i);
         for i in (1..16).rev() {
