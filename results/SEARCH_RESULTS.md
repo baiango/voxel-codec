@@ -142,8 +142,8 @@ ablation, but it motivated the cleanup: the APM (`1`), class-mixer (`2`),
 match (`64`), two-stage SSE (`128`), gradient (`256`), block-class (`512`) and
 histogram (`1024`) bits are now decode-only. `search_configs` always uses
 `flags=60`, `--vpaq-params` rejects the other bits for new archives, and `pack`
-refuses them. The model code remains only so v23 archives written with those
-bits still decode. New search configs vary table size, context subset and
+refuses them. The model code remains only so archives written with those bits
+still decode. New search configs vary table size, context subset and
 learning rates only.
 
 Raw data: [`results/search/r00_32.csv`](search/r00_32.csv) and the terminal log

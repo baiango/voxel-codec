@@ -603,13 +603,13 @@ metadata is 28,066 -> 5,173 B on `r.0.0` and 219,109 -> 33,193 B on the world
 (the stored section includes the 1-byte coder and two 8-byte lengths). A repeat
 pack with 3 threads instead of 10 produced the same archive bytes.
 
-Decode still accepts v23 archives: the old header positions, the standalone
-zlib heightmap table and the trailing stream lengths are parsed branch for
-branch, so existing archives need no migration. Corrupt metadata coders,
+Only v24 archives are accepted: any other version byte is rejected with
+`unsupported archive version`, so an archive written before the metadata change
+must be re-packed from its source region files. Corrupt metadata coders,
 damaged coded payloads and truncations at every header/stream boundary return
 an error instead of panicking. Tests cover empty, single-region and
-multi-region metadata tables, all-zero and sparse timestamp tables, the v23
-fixture (`tests/fixtures/v23_min`), and exact region-file round-trips.
+multi-region metadata tables, all-zero and sparse timestamp tables, and exact
+region-file round-trips.
 
 #### One CPU thread vs one CUDA thread (voxel-PAQ)
 
@@ -694,7 +694,7 @@ The older APM (`1`), class-mixer (`2`), match (`64`), two-stage SSE (`128`),
 gradient (`256`), block-class (`512`) and section-histogram (`1024`) bits are
 **decode-only**. All of them measured worse, and the search over 32 candidates
 on `r.0.0.mca` found no winner outside `flags=60`. The model implementation
-stays because a v23 archive can store any of those bits; `pack` and
+stays so archives written with any of those bits still decode; `pack` and
 `--vpaq-params` reject them for new archives.
 
 The default is `flags=60` and `table_shift=1`. When the count switch (`flags=4`)
@@ -800,11 +800,11 @@ rows from the actual CUDA search. The 32-candidate measurement on
 ## Archive format
 
 ```
-VOXC, version 24 (decoder also accepts version 23)
+VOXC, version 24
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  2 = xz, 3 = xz over the NBT token stream
                     (`src/ntok.rs`); 0 (zlib) and 1 (generic PAQ) are
-                    decode-only for older archives
+                    decode-only and never written
 metadata            coder u8 (0 = raw, 1 = zlib -9, 2 = xz -9e),
                     raw length, coded length, bytes. In order:
                       vpaq params: count, then per model table_bits,
@@ -840,11 +840,8 @@ light sky           coded length, dedicated light-PAQ bytes
 streams             bytes (their lengths are in the metadata blob)
 ```
 
-v23 used the same layout except that the voxel-PAQ parameters, region table and
-chunk table were uncompressed directly after the skeleton coder, the stream
-lengths were a count and length list right before the streams, and the
-heightmap mask table was a standalone zlib block after the biome stream.
-`unpack` parses both layouts.
+Only version 24 is accepted; an archive with any other version byte is
+rejected.
 
 The chunk table's palette entry count splits the concatenated palette stream
 into per-chunk slices. Each slice is a sequence of complete named `block_states`

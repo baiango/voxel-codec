@@ -117,7 +117,7 @@ pub const SECTION_CLASSES: usize = 256;
 pub const DEFAULT_FLAGS: u16 = FLAG_COUNT | FLAG_TAG | FLAG_INDIRECT | FLAG_OCC;
 
 /// Flags accepted for new archives. Everything else is decode-only: the model
-/// implementation remains so v23 archives written with hand-tuned flags still
+/// implementation remains so archives written with hand-tuned flags still
 /// decode, while `ALL_FLAGS` keeps validating those streams.
 pub const ENCODE_FLAGS: u16 = DEFAULT_FLAGS;
 

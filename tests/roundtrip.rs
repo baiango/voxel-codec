@@ -1152,27 +1152,6 @@ fn metadata_header_tables_round_trip_single_and_multi_region() {
 }
 
 #[test]
-fn v23_archive_still_decodes() {
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/v23_min");
-    let archive = base.join("archive.voxc");
-    let bytes = fs::read(&archive).unwrap();
-    assert_eq!(&bytes[..4], b"VOXC");
-    assert_eq!(bytes[4], 23, "fixture must stay a v23 archive");
-
-    let out = tmp("v23-decode-out");
-    codec::unpack(&archive, &out, heightmap_opts()).unwrap();
-
-    let orig = region::read_region(&base.join("r.3.-2.mca")).unwrap();
-    let back = region::read_region(&out.join("r.3.-2.mca")).unwrap();
-    assert_eq!(back.header.timestamps, orig.header.timestamps);
-    assert_eq!(back.chunks.len(), orig.chunks.len());
-    for (a, b) in orig.chunks.iter().zip(&back.chunks) {
-        assert_eq!(a.index, b.index);
-        assert_eq!(a.nbt, b.nbt);
-    }
-}
-
-#[test]
 fn corrupt_and_truncated_archives_are_rejected() {
     let dir = tmp("metadata-corrupt-in");
     let nbt = chunk_nbt();
@@ -1189,6 +1168,17 @@ fn corrupt_and_truncated_archives_are_rejected() {
     codec::unpack(&archive, &out, opts).unwrap();
 
     let bad_path = dir.join("bad.voxc");
+
+    // Only the current archive version is accepted.
+    for version in [22u8, 23, 25] {
+        let mut bad = bytes.clone();
+        bad[4] = version;
+        fs::write(&bad_path, &bad).unwrap();
+        assert!(
+            codec::unpack(&bad_path, &out, opts).is_err(),
+            "version {version} was accepted"
+        );
+    }
 
     // Unknown metadata coder.
     let mut bad = bytes.clone();

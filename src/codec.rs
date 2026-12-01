@@ -54,10 +54,6 @@ const MAGIC: &[u8; 4] = b"VOXC";
 /// table, chunk table, stream lengths and the heightmap mask table) as one
 /// metadata blob, and moves the stream lengths next to those tables.
 const VERSION: u8 = 24;
-/// v23 is still decoded for compatibility. Its header tables are stored
-/// uncompressed in the old positions and the heightmap mask table is a
-/// standalone zlib block. See `unpack`.
-const VERSION_V23: u8 = 23;
 const VPAQ: &str = "__data_vpaq";
 
 /// 7-Zip's PPMd ultra preset uses order 32. Its `CEncProps::Normalize`
@@ -4399,8 +4395,7 @@ fn read_chunks(r: &mut Rd<'_>) -> io::Result<Vec<ArchiveChunk>> {
     Ok(chunks)
 }
 
-/// Decode the block-state -> heightmap mask table (v24 metadata blob and the
-/// v23 standalone zlib table share this format).
+/// Decode the block-state -> heightmap mask table from the metadata blob.
 fn parse_heightmap_table(r: &mut Rd<'_>) -> io::Result<HeightmapModel> {
     let n_keys = r.u32()? as usize;
     if n_keys > 1_000_000 {
@@ -4584,7 +4579,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         ));
     }
     let version = r.u8()?;
-    if version != VERSION && version != VERSION_V23 {
+    if version != VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unsupported archive version",
@@ -4600,56 +4595,38 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         return Err(bad());
     }
 
-    // v24 keeps the voxel-PAQ parameters, region table, chunk table, voxel
-    // stream lengths and heightmap mask table in one coded metadata blob.
-    // v23 stores the same tables uncompressed in their old positions, with the
-    // stream lengths next to the streams and the heightmap table after the
-    // biome stream, so the old layout is parsed branch for branch.
-    let vpaq_params: Vec<VpaqParams>;
-    let regions: Vec<ArchiveRegion>;
-    let chunks: Vec<ArchiveChunk>;
-    let mut n_streams: usize = 0;
-    let mut lens: Vec<usize> = Vec::new();
-    let mut heightmap_model: Option<HeightmapModel> = None;
-    let mut metadata_raw_len = 0usize;
-    let mut metadata_bytes = 0usize;
-    let mut metadata_coder = 0u8;
-    if version == VERSION {
-        let meta_coder = r.u8()?;
-        let meta_raw_len = r.u64()? as usize;
-        let meta_z_len = r.u64()? as usize;
-        // Reject absurd raw lengths before allocating; the tables compress to
-        // a few percent, so even a 0.1% ratio stays far below this bound.
-        if meta_raw_len > buf.len().saturating_mul(4096).max(1 << 20) {
-            return Err(bad());
-        }
-        let meta_z = r.take(meta_z_len)?;
-        metadata_raw_len = meta_raw_len;
-        metadata_bytes = 1 + 8 + 8 + meta_z_len;
-        metadata_coder = meta_coder;
-        let meta_raw = decompress_small(meta_coder, meta_raw_len, meta_z)?;
-        let mut m = Rd::new(&meta_raw);
-        vpaq_params = read_vpaq_params(&mut m)?;
-        regions = read_regions(&mut m)?;
-        chunks = read_chunks(&mut m)?;
+    // The voxel-PAQ parameters, region table, chunk table, voxel stream
+    // lengths and heightmap mask table are stored in one coded metadata blob.
+    let meta_coder = r.u8()?;
+    let meta_raw_len = r.u64()? as usize;
+    let meta_z_len = r.u64()? as usize;
+    // Reject absurd raw lengths before allocating; the tables compress to
+    // a few percent, so even a 0.1% ratio stays far below this bound.
+    if meta_raw_len > buf.len().saturating_mul(4096).max(1 << 20) {
+        return Err(bad());
+    }
+    let meta_z = r.take(meta_z_len)?;
+    let metadata_raw_len = meta_raw_len;
+    let metadata_bytes = 1 + 8 + 8 + meta_z_len;
+    let metadata_coder = meta_coder;
+    let meta_raw = decompress_small(meta_coder, meta_raw_len, meta_z)?;
+    let mut m = Rd::new(&meta_raw);
+    let vpaq_params = read_vpaq_params(&mut m)?;
+    let regions = read_regions(&mut m)?;
+    let chunks = read_chunks(&mut m)?;
 
-        n_streams = m.u32()? as usize;
-        if n_streams > 1_000_000 {
-            return Err(bad());
-        }
-        lens = Vec::with_capacity(n_streams);
-        for _ in 0..n_streams {
-            lens.push(m.u64()? as usize);
-        }
+    let n_streams = m.u32()? as usize;
+    if n_streams > 1_000_000 {
+        return Err(bad());
+    }
+    let mut lens = Vec::with_capacity(n_streams);
+    for _ in 0..n_streams {
+        lens.push(m.u64()? as usize);
+    }
 
-        heightmap_model = Some(parse_heightmap_table(&mut m)?);
-        if m.p != meta_raw.len() {
-            return Err(bad());
-        }
-    } else {
-        vpaq_params = read_vpaq_params(&mut r)?;
-        regions = read_regions(&mut r)?;
-        chunks = read_chunks(&mut r)?;
+    let heightmap_model = parse_heightmap_table(&mut m)?;
+    if m.p != meta_raw.len() {
+        return Err(bad());
     }
     let n_chunks = chunks.len();
     let n_regions = regions.len();
@@ -4739,19 +4716,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         return Err(bad());
     }
 
-    if version == VERSION_V23 {
-        let heightmap_table_len = r.u32()? as usize;
-        let heightmap_table_z = r.take(heightmap_table_len)?;
-        let mut heightmap_table_raw = Vec::new();
-        ZlibDecoder::new(heightmap_table_z).read_to_end(&mut heightmap_table_raw)?;
-        let mut hr = Rd::new(&heightmap_table_raw);
-        let model = parse_heightmap_table(&mut hr)?;
-        if hr.p != heightmap_table_raw.len() {
-            return Err(bad());
-        }
-        heightmap_model = Some(model);
-    }
-    let model = heightmap_model.ok_or_else(bad)?;
+    let model = heightmap_model;
 
     let heightmap_residual_z_len = r.u64()? as usize;
     let heightmap_residual_z = r.take(heightmap_residual_z_len)?;
@@ -4873,15 +4838,6 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let light_sky_z_len = r.u64()? as usize;
     let light_sky_z = r.take(light_sky_z_len)?;
 
-    // v23 stores the stream count and lengths here; v24 already read them
-    // from the metadata blob.
-    if version == VERSION_V23 {
-        n_streams = r.u32()? as usize;
-        lens = vec![0usize; n_streams];
-        for l in &mut lens {
-            *l = r.u64()? as usize;
-        }
-    }
     let want = match scope {
         PaqScope::Region => n_regions,
         PaqScope::Chunk => n_chunks,
@@ -5941,8 +5897,8 @@ mod tests {
 
     #[test]
     fn legacy_zlib_and_paq_skeletons_still_decode() {
-        // v23 archives could be packed with `--skeleton zlib|paq`. The encoders
-        // are gone, but the decode fallbacks must keep working.
+        // Skeleton coders 0 (zlib) and 1 (generic PAQ) are decode-only. The
+        // encoders are gone, but the decode fallbacks must keep working.
         let raw = b"legacy skeleton bytes that must round-trip exactly".repeat(20);
         let mut z = ZlibEncoder::new(Vec::new(), Compression::new(9));
         z.write_all(&raw).unwrap();
