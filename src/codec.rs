@@ -8,7 +8,9 @@
 //! * Every `sections[].block_states.data` long array is decoded to 4096 local
 //!   palette indices and coded with the voxel-aware PAQ model.
 //! * Everything else in the chunk NBT -- biomes, light, heightmaps, entities,
-//!   block entities, palettes -- stays in a byte-exact NBT skeleton.
+//!   block entities, palettes -- stays in a byte-exact NBT skeleton. Heightmaps
+//!   are removed only when recomputing them from the decoded blocks reproduces
+//!   the stored bytes exactly, and are restored on unpack.
 //!
 //! Entropy layer:
 //! * `vpaq`: a 3-D context-mixing bitwise coder (see `vpaq.rs`, `paq.rs`).
@@ -41,8 +43,48 @@ use crate::region::{self, Header, OutChunk};
 use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS, FLAG_BLOCK_CLASS};
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 14;
+const VERSION: u8 = 15;
 const VPAQ: &str = "__data_vpaq";
+
+/// Skeleton field categories used by the instrumentation. The order is part
+/// of the CSV contract: append, do not reorder.
+pub const SKEL_CATEGORIES: usize = 8;
+pub const SKEL_CATEGORY_NAMES: [&str; SKEL_CATEGORIES] = [
+    "palette",
+    "biomes",
+    "heightmaps",
+    "block_light",
+    "sky_light",
+    "block_entities",
+    "entities",
+    "other",
+];
+const CAT_PALETTE: usize = 0;
+const CAT_BIOMES: usize = 1;
+const CAT_HEIGHTMAP: usize = 2;
+const CAT_BLOCK_LIGHT: usize = 3;
+const CAT_SKY_LIGHT: usize = 4;
+const CAT_BLOCK_ENTITIES: usize = 5;
+const CAT_ENTITIES: usize = 6;
+const CAT_OTHER: usize = 7;
+
+/// Vanilla order of the Heightmaps compound keys in the chunks this codec has
+/// seen. Heightmap fields are only removed when the remaining keys are already
+/// in this order, so restore can put each field back at the exact byte position
+/// without storing per-chunk offsets.
+const HEIGHTMAP_ORDER: [&str; 6] = [
+    "OCEAN_FLOOR",
+    "MOTION_BLOCKING_NO_LEAVES",
+    "MOTION_BLOCKING",
+    "WORLD_SURFACE",
+    "OCEAN_FLOOR_WG",
+    "WORLD_SURFACE_WG",
+];
+const HEIGHTMAP_COUNT: usize = HEIGHTMAP_ORDER.len();
+
+fn heightmap_rank(key: &str) -> Option<usize> {
+    HEIGHTMAP_ORDER.iter().position(|k| *k == key)
+}
 
 /// The model configuration implemented by the CUDA byte/box search: the PAQ
 /// core without APM, 15-bit tables. Kept for the explicit `gpu-search`
@@ -147,6 +189,20 @@ pub struct Stats {
     pub on_disk_payload: usize,
     pub skeleton_bytes: usize,
     pub skeleton_zlib_bytes: usize,
+    /// Raw skeleton bytes per field category, in `SKEL_CATEGORY_NAMES` order.
+    pub skeleton_cat_raw: [usize; SKEL_CATEGORIES],
+    /// Independently coded bytes per category (same coder as the skeleton),
+    /// in `SKEL_CATEGORY_NAMES` order. Each category is compressed on its own,
+    /// so the sum is a composition estimate, not the skeleton archive size.
+    pub skeleton_cat_coded: [usize; SKEL_CATEGORIES],
+    /// Chunks with at least one heightmap recomputed and removed.
+    pub heightmap_omitted_chunks: usize,
+    /// Chunks that had heightmaps and kept every one of them.
+    pub heightmap_kept_chunks: usize,
+    /// Raw skeleton bytes removed by heightmap omission.
+    pub heightmap_saved_bytes: usize,
+    /// Bytes in the compressed block-state -> heightmap mask table.
+    pub heightmap_map_bytes: usize,
     /// Box count, used by the explicit `dump` experiment.
     pub boxes: usize,
     /// Bytes in the coded voxel-PAQ streams, or in the `dump` experiment.
@@ -197,6 +253,8 @@ struct ChunkRec {
     index: u16,
     compression: u8,
     raw: bool,
+    /// Bitmask of heightmap types removed from the skeleton.
+    heightmap_mask: u8,
     nbt_len: u32,
     skel_len: u32,
 }
@@ -811,12 +869,517 @@ fn decode_multi(
     Ok(out)
 }
 
+/// Per-category byte ranges inside one chunk's serialized skeleton. Offsets are
+/// relative to the chunk skeleton; the packer shifts them before compressing
+/// each category independently for the instrumentation report.
+type CatRanges = [Vec<(u32, u32)>; SKEL_CATEGORIES];
+
+fn empty_cat_ranges() -> CatRanges {
+    std::array::from_fn(|_| Vec::new())
+}
+
+/// Serialize a parsed chunk exactly like `nbt::write`, while recording which
+/// byte ranges belong to each skeleton category. Summing the recorded ranges
+/// reproduces the whole skeleton byte for byte.
+fn write_skeleton_categorized(doc: &nbt::Document) -> (Vec<u8>, CatRanges) {
+    let mut out = Vec::new();
+    let mut ranges = empty_cat_ranges();
+
+    out.push(doc.root.type_id());
+    nbt::write_string(&mut out, &doc.root_name);
+
+    let Tag::Compound(items) = &doc.root else {
+        // `parse` only produces compound roots; keep a safe fallback.
+        nbt::write_payload(&mut out, &doc.root);
+        ranges[CAT_OTHER].push((0, out.len() as u32));
+        return (out, ranges);
+    };
+
+    for (key, value) in items {
+        if key == "sections" {
+            let start = out.len();
+            out.push(value.type_id());
+            nbt::write_string(&mut out, key);
+            ranges[CAT_OTHER].push((start as u32, (out.len() - start) as u32));
+
+            if let Tag::List { elem_type, items } = value {
+                let start = out.len();
+                out.push(*elem_type);
+                out.extend_from_slice(&(items.len() as i32).to_be_bytes());
+                ranges[CAT_OTHER].push((start as u32, (out.len() - start) as u32));
+
+                for section in items {
+                    if let Tag::Compound(fields) = section {
+                        for (field, value) in fields {
+                            let cat = match field.as_str() {
+                                "block_states" => CAT_PALETTE,
+                                "biomes" => CAT_BIOMES,
+                                "BlockLight" => CAT_BLOCK_LIGHT,
+                                "SkyLight" => CAT_SKY_LIGHT,
+                                _ => CAT_OTHER,
+                            };
+                            let start = out.len();
+                            nbt::write_named(&mut out, field, value);
+                            ranges[cat].push((start as u32, (out.len() - start) as u32));
+                        }
+                        let start = out.len();
+                        out.push(nbt::TAG_END);
+                        ranges[CAT_OTHER].push((start as u32, 1));
+                    } else {
+                        let start = out.len();
+                        nbt::write_payload(&mut out, section);
+                        ranges[CAT_OTHER].push((start as u32, (out.len() - start) as u32));
+                    }
+                }
+            } else {
+                let start = out.len();
+                nbt::write_payload(&mut out, value);
+                ranges[CAT_OTHER].push((start as u32, (out.len() - start) as u32));
+            }
+        } else {
+            let cat = match key.as_str() {
+                "Heightmaps" => CAT_HEIGHTMAP,
+                "block_entities" => CAT_BLOCK_ENTITIES,
+                "entities" => CAT_ENTITIES,
+                _ => CAT_OTHER,
+            };
+            let start = out.len();
+            nbt::write_named(&mut out, key, value);
+            ranges[cat].push((start as u32, (out.len() - start) as u32));
+        }
+    }
+
+    if doc.root.type_id() == nbt::TAG_COMPOUND {
+        let start = out.len();
+        out.push(nbt::TAG_END);
+        ranges[CAT_OTHER].push((start as u32, 1));
+    }
+    (out, ranges)
+}
+
+/// Per-block-state bitmask of the heightmap types the block satisfies. Bit
+/// `ty` is set when the block was seen at the stored `HEIGHTMAP_ORDER[ty]`
+/// boundary and never above one in this archive. The table is learned during
+/// pack and written to the archive; chunks are only allowed to drop a
+/// heightmap after recomputation with this exact table matches the stored
+/// bytes.
+#[derive(Clone, Default)]
+struct HeightmapModel {
+    masks: HashMap<String, u8>,
+}
+
+impl HeightmapModel {
+    fn mask(&self, key: &str) -> u8 {
+        self.masks.get(key).copied().unwrap_or(0)
+    }
+
+    fn sorted_entries(&self) -> Vec<(String, u8)> {
+        let mut entries: Vec<(String, u8)> =
+            self.masks.iter().map(|(k, m)| (k.clone(), *m)).collect();
+        entries.sort();
+        entries
+    }
+}
+
+fn is_air_key(key: &str) -> bool {
+    matches!(
+        key,
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air"
+    )
+}
+
+/// Walk every block state in a chunk, calling `f(column, world_y, block_key)`.
+/// Column is `z * 16 + x`. Returns false if any section cannot be decoded
+/// exactly, in which case the chunk must keep its stored heightmaps.
+fn walk_blocks(doc: &nbt::Document, mut f: impl FnMut(usize, i32, &str)) -> bool {
+    let Some(sections) = doc.root.get("sections").and_then(Tag::as_list) else {
+        return true;
+    };
+    let mut keys: Vec<String> = Vec::new();
+    for section in sections {
+        let Some(y) = section.get("Y").and_then(Tag::as_i64) else {
+            return false;
+        };
+        if !(-1024..=1024).contains(&y) {
+            return false;
+        }
+        let y = y as i32;
+        let Some(bc) = section.get("block_states") else {
+            continue;
+        };
+        let Some(palette) = bc.get("palette").and_then(Tag::as_list) else {
+            return false;
+        };
+        if palette.is_empty() {
+            return false;
+        }
+        keys.clear();
+        keys.reserve(palette.len());
+        for entry in palette {
+            let Some(key) = nbt::block_state_key(entry) else {
+                return false;
+            };
+            keys.push(key);
+        }
+
+        match bc.get("data").and_then(Tag::as_long_array) {
+            None => {
+                // A single palette entry means the whole section is that state.
+                if palette.len() != 1 {
+                    return false;
+                }
+                let key = keys[0].as_str();
+                for z in 0..16usize {
+                    for x in 0..16usize {
+                        let col = z * 16 + x;
+                        for ly in 0..16i32 {
+                            f(col, y * 16 + ly, key);
+                        }
+                    }
+                }
+            }
+            Some(data) => {
+                if palette.len() < 2 {
+                    return false;
+                }
+                let bits = packed_bits(palette.len());
+                if data.len() != longs_for(bits) {
+                    return false;
+                }
+                let mut indices = [0u16; VOL];
+                if !unpack_indices(data, bits, &mut indices) {
+                    return false;
+                }
+                for (i, &idx) in indices.iter().enumerate() {
+                    let idx = idx as usize;
+                    if idx >= keys.len() {
+                        return false;
+                    }
+                    let col = i % 256;
+                    let world_y = y * 16 + (i / 256) as i32;
+                    f(col, world_y, keys[idx].as_str());
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Lowest section start in a chunk. Vanilla 1.18+ worlds use -64, but deriving
+/// it from the chunk keeps the recomputation independent of that constant. The
+/// same function runs at pack and unpack, so the result is symmetric.
+fn chunk_min_y(doc: &nbt::Document) -> Option<i32> {
+    let sections = doc.root.get("sections").and_then(Tag::as_list)?;
+    let mut min = None;
+    for section in sections {
+        let y = section.get("Y").and_then(Tag::as_i64)?;
+        if !(-1024..=1024).contains(&y) {
+            return None;
+        }
+        let y = y as i32 * 16;
+        min = Some(min.map_or(y, |m: i32| m.min(y)));
+    }
+    min
+}
+
+/// Decode a 9-bit heightmap long array (37 longs, 256 columns). Other widths
+/// are left alone by the omission pass.
+fn decode_heightmap_9(raw: &[i64]) -> Option<[u16; 256]> {
+    if raw.len() != 37 {
+        return None;
+    }
+    let mut out = [0u16; 256];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let li = i / 7;
+        let off = (i % 7) * 9;
+        *slot = (((raw[li] as u64) >> off) & 0x1ff) as u16;
+    }
+    Some(out)
+}
+
+fn pack_heightmap_9(values: &[i32; 256]) -> Option<Vec<i64>> {
+    let mut words = vec![0u64; 37];
+    for (i, &v) in values.iter().enumerate() {
+        if !(0..=0x1ff).contains(&v) {
+            return None;
+        }
+        words[i / 7] |= (v as u64) << ((i % 7) * 9);
+    }
+    Some(words.into_iter().map(|w| w as i64).collect())
+}
+
+/// Recompute every heightmap type from the decoded blocks. Returns None if a
+/// section cannot be decoded exactly. Values use the Minecraft convention
+/// `y - min_y + 1`, with 0 meaning no matching block in the column.
+fn compute_heightmap_values(
+    doc: &nbt::Document,
+    model: &HeightmapModel,
+) -> Option<[[i32; 256]; HEIGHTMAP_COUNT]> {
+    let min_y = chunk_min_y(doc)?;
+    let mut tops = [[min_y - 1; 256]; HEIGHTMAP_COUNT];
+    let Some(sections) = doc.root.get("sections").and_then(Tag::as_list) else {
+        // No sections means an all-air column: every heightmap is 0.
+        return Some([[0; 256]; HEIGHTMAP_COUNT]);
+    };
+    let mut masks: Vec<u8> = Vec::new();
+    for section in sections {
+        let y = section.get("Y").and_then(Tag::as_i64)?;
+        if !(-1024..=1024).contains(&y) {
+            return None;
+        }
+        let y = y as i32;
+        let Some(bc) = section.get("block_states") else {
+            continue;
+        };
+        let palette = bc.get("palette").and_then(Tag::as_list)?;
+        if palette.is_empty() {
+            return None;
+        }
+        masks.clear();
+        masks.reserve(palette.len());
+        for entry in palette {
+            let key = nbt::block_state_key(entry)?;
+            masks.push(model.mask(&key));
+        }
+        match bc.get("data").and_then(Tag::as_long_array) {
+            None => {
+                if palette.len() != 1 {
+                    return None;
+                }
+                let mask = masks[0];
+                let top_y = y * 16 + 15;
+                for ty in 0..HEIGHTMAP_COUNT {
+                    if mask & (1 << ty) == 0 {
+                        continue;
+                    }
+                    for col in 0..256 {
+                        if top_y > tops[ty][col] {
+                            tops[ty][col] = top_y;
+                        }
+                    }
+                }
+            }
+            Some(data) => {
+                if palette.len() < 2 {
+                    return None;
+                }
+                let bits = packed_bits(palette.len());
+                if data.len() != longs_for(bits) {
+                    return None;
+                }
+                let mut indices = [0u16; VOL];
+                if !unpack_indices(data, bits, &mut indices) {
+                    return None;
+                }
+                for (i, &idx) in indices.iter().enumerate() {
+                    let idx = idx as usize;
+                    if idx >= masks.len() {
+                        return None;
+                    }
+                    let mask = masks[idx];
+                    if mask == 0 {
+                        continue;
+                    }
+                    let col = i % 256;
+                    let world_y = y * 16 + (i / 256) as i32;
+                    for (ty, top) in tops.iter_mut().enumerate() {
+                        if mask & (1 << ty) != 0 && world_y > top[col] {
+                            top[col] = world_y;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut values = [[0i32; 256]; HEIGHTMAP_COUNT];
+    for ty in 0..HEIGHTMAP_COUNT {
+        for col in 0..256 {
+            values[ty][col] = tops[ty][col] - min_y + 1;
+        }
+    }
+    Some(values)
+}
+
+/// Whether a Heightmaps compound is a subsequence of the canonical order.
+fn canonical_heightmap_order(items: &[(String, Tag)]) -> bool {
+    let mut last: Option<usize> = None;
+    for (key, _) in items {
+        let Some(rank) = heightmap_rank(key) else {
+            return false;
+        };
+        if last.is_some_and(|prev| rank <= prev) {
+            return false;
+        }
+        last = Some(rank);
+    }
+    true
+}
+
+fn heightmap_matches(values: &[i32; 256], raw: &[i64]) -> Option<usize> {
+    let stored = decode_heightmap_9(raw)?;
+    for (calc, &stored) in values.iter().zip(stored.iter()) {
+        if *calc != stored as i32 {
+            return None;
+        }
+    }
+    Some(1 + 2 + 4 + raw.len() * 8)
+}
+
+/// Remove every heightmap whose recomputation matches its stored bytes.
+/// Returns `(type bitmask, raw skeleton bytes removed)`. `values` must have
+/// been computed before section data was replaced by voxel sentinels.
+fn omit_heightmaps(
+    doc: &mut nbt::Document,
+    values: &[[i32; 256]; HEIGHTMAP_COUNT],
+) -> Option<(u8, usize)> {
+    let Some(Tag::Compound(items)) = doc.root.get_mut("Heightmaps") else {
+        return None;
+    };
+    if !canonical_heightmap_order(items) {
+        return None;
+    }
+    let mut mask = 0u8;
+    let mut saved = 0usize;
+    let mut kept = Vec::with_capacity(items.len());
+    for (key, value) in std::mem::take(items) {
+        let mut removed = false;
+        if let Some(ty) = heightmap_rank(&key) {
+            if let Tag::LongArray(raw) = &value {
+                if let Some(bytes) = heightmap_matches(&values[ty], raw) {
+                    mask |= 1 << ty;
+                    saved += bytes + key.len();
+                    removed = true;
+                }
+            }
+        }
+        if !removed {
+            kept.push((key, value));
+        }
+    }
+    *items = kept;
+    if mask == 0 {
+        None
+    } else {
+        Some((mask, saved))
+    }
+}
+
+/// Reinsert omitted heightmaps at their canonical positions.
+fn restore_heightmaps(
+    doc: &mut nbt::Document,
+    mask: u8,
+    model: &HeightmapModel,
+) -> Result<(), String> {
+    if mask == 0 {
+        return Ok(());
+    }
+    let values = compute_heightmap_values(doc, model).ok_or("cannot recompute heightmaps")?;
+    let Some(Tag::Compound(items)) = doc.root.get_mut("Heightmaps") else {
+        return Err("heightmaps were omitted but Heightmaps is missing".into());
+    };
+    for ty in 0..HEIGHTMAP_COUNT {
+        if mask & (1 << ty) == 0 {
+            continue;
+        }
+        let raw = pack_heightmap_9(&values[ty]).ok_or("recomputed heightmap is out of range")?;
+        let pos = items
+            .iter()
+            .position(|(key, _)| heightmap_rank(key).is_some_and(|rank| rank > ty))
+            .unwrap_or(items.len());
+        items.insert(pos, (HEIGHTMAP_ORDER[ty].to_string(), Tag::LongArray(raw)));
+    }
+    Ok(())
+}
+
+/// Learn the per-block-state heightmap masks from every chunk that has a
+/// decodable heightmap. A bit is set only when the key was seen at that
+/// heightmap's stored boundary and never above one. Conflicts stay out; those
+/// chunks simply keep their original bytes.
+fn train_heightmap_model(
+    raw_regions: &[(i32, i32, region::RawRegion)],
+    threads: usize,
+) -> HeightmapModel {
+    let chunks: Vec<&region::RawChunk> = raw_regions
+        .iter()
+        .flat_map(|(_, _, raw)| raw.chunks.iter())
+        .collect();
+    let parts =
+        crate::parallel::map_indexed(chunks.len(), threads, |i| train_heightmap_chunk(chunks[i]));
+    let empty = || std::array::from_fn(|_| HashMap::new());
+    let mut counts: [HashMap<String, (u32, u32)>; HEIGHTMAP_COUNT] = empty();
+    for part in parts {
+        for ty in 0..HEIGHTMAP_COUNT {
+            for (key, (yes, no)) in part[ty].iter() {
+                let e = counts[ty].entry(key.clone()).or_insert((0, 0));
+                e.0 = e.0.saturating_add(*yes);
+                e.1 = e.1.saturating_add(*no);
+            }
+        }
+    }
+    let mut masks: HashMap<String, u8> = HashMap::new();
+    for ty in 0..HEIGHTMAP_COUNT {
+        for (key, (yes, no)) in counts[ty].drain() {
+            if yes > 0 && no == 0 {
+                *masks.entry(key).or_insert(0) |= 1 << ty;
+            }
+        }
+    }
+    HeightmapModel { masks }
+}
+
+fn train_heightmap_chunk(
+    chunk: &region::RawChunk,
+) -> [HashMap<String, (u32, u32)>; HEIGHTMAP_COUNT] {
+    let empty = || std::array::from_fn(|_| HashMap::new());
+    let Ok(doc) = nbt::parse(&chunk.nbt) else {
+        return empty();
+    };
+    let stored: [Option<[u16; 256]>; HEIGHTMAP_COUNT] = std::array::from_fn(|ty| {
+        doc.root
+            .get("Heightmaps")
+            .and_then(|h| h.get(HEIGHTMAP_ORDER[ty]))
+            .and_then(Tag::as_long_array)
+            .and_then(decode_heightmap_9)
+    });
+    if stored.iter().all(Option::is_none) {
+        return empty();
+    }
+    let Some(min_y) = chunk_min_y(&doc) else {
+        return empty();
+    };
+    let mut counts: [HashMap<String, (u32, u32)>; HEIGHTMAP_COUNT] = empty();
+    let ok = walk_blocks(&doc, |col, y, key| {
+        if is_air_key(key) {
+            return;
+        }
+        for (ty, st) in stored.iter().enumerate() {
+            let Some(st) = st else {
+                continue;
+            };
+            let boundary = st[col] as i32 - 1 + min_y;
+            if y > boundary {
+                counts[ty].entry(key.to_string()).or_insert((0, 0)).1 += 1;
+            } else if y == boundary {
+                counts[ty].entry(key.to_string()).or_insert((0, 0)).0 += 1;
+            }
+        }
+    });
+    if ok {
+        counts
+    } else {
+        empty()
+    }
+}
+
 /// Result of turning one raw chunk into a skeleton plus (optionally) its coded
 /// voxel stream or the indices the GPU path needs. Every field is produced
 /// independently of the other chunks, so a worker can own one of these.
 struct ChunkOut {
     rec: ChunkRec,
     skel: Vec<u8>,
+    cat_ranges: CatRanges,
+    heightmap_present: bool,
+    heightmap_saved: usize,
     /// Range-coded stream for the CPU chunk scope. A region-scope stream is
     /// shared by all of a region's chunks and returned by `encode_region_cpu`.
     stream: Option<Vec<u8>>,
@@ -828,7 +1391,11 @@ struct ChunkOut {
 /// Parse one chunk, let `code` rewrite its section data, and serialise the
 /// byte-exact skeleton. Order inside the chunk is preserved; the callback is
 /// where a chunk-scope model or the GPU collector runs.
-fn rewrite_chunk<F>(chunk: &region::RawChunk, mut code: F) -> (ChunkRec, Vec<u8>)
+fn rewrite_chunk<F>(
+    chunk: &region::RawChunk,
+    model: &HeightmapModel,
+    mut code: F,
+) -> (ChunkRec, Vec<u8>, CatRanges, bool, usize)
 where
     F: FnMut(&mut Vec<Tag>),
 {
@@ -836,6 +1403,7 @@ where
         index: chunk.index,
         compression: chunk.compression,
         raw: true,
+        heightmap_mask: 0,
         nbt_len: chunk.nbt.len() as u32,
         skel_len: 0,
     };
@@ -846,35 +1414,61 @@ where
     });
 
     if let Some(mut doc) = parsed {
+        // Heightmaps are recomputed from the original block data, before the
+        // callback replaces coded sections with voxel sentinels.
+        let recomputed = compute_heightmap_values(&doc, model);
+        let heightmap_present = HEIGHTMAP_ORDER.iter().any(|ty| {
+            doc.root
+                .get("Heightmaps")
+                .and_then(|h| h.get(*ty))
+                .is_some()
+        });
         if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
             code(sections);
         }
-        let skel = nbt::write(&doc);
+        let mut heightmap_saved = 0;
+        if let Some(values) = recomputed {
+            if let Some((mask, saved)) = omit_heightmaps(&mut doc, &values) {
+                rec.heightmap_mask = mask;
+                heightmap_saved = saved;
+            }
+        }
+        let (skel, cat_ranges) = write_skeleton_categorized(&doc);
         rec.raw = false;
         rec.skel_len = skel.len() as u32;
-        (rec, skel)
+        (rec, skel, cat_ranges, heightmap_present, heightmap_saved)
     } else {
         rec.skel_len = chunk.nbt.len() as u32;
-        (rec, chunk.nbt.clone())
+        let mut cat_ranges = empty_cat_ranges();
+        cat_ranges[CAT_OTHER].push((0, chunk.nbt.len() as u32));
+        (rec, chunk.nbt.clone(), cat_ranges, false, 0)
     }
 }
 
 /// Encode one chunk with its own model and stream (chunk scope).
-fn encode_chunk_cpu(chunk: &region::RawChunk, params: VpaqParams) -> ChunkOut {
-    let mut model = crate::vpaq::VoxelModel::with_params(params);
+fn encode_chunk_cpu(
+    chunk: &region::RawChunk,
+    params: VpaqParams,
+    model: &HeightmapModel,
+) -> ChunkOut {
+    let mut vpaq_model = crate::vpaq::VoxelModel::with_params(params);
     let mut enc = RangeEncoder::new();
-    let (rec, skel) = rewrite_chunk(chunk, |sections| {
-        let mut below = BelowTracker::default();
-        for section in sections {
-            let y = section_y(section);
-            let layer = below.layer(y);
-            let top = plan_vpaq(section, &mut model, &mut enc, layer);
-            below.advance(y, top);
-        }
-    });
+    let (rec, skel, cat_ranges, heightmap_present, heightmap_saved) =
+        rewrite_chunk(chunk, model, |sections| {
+            let mut below = BelowTracker::default();
+            for section in sections {
+                let y = section_y(section);
+                let layer = below.layer(y);
+                let top = plan_vpaq(section, &mut vpaq_model, &mut enc, layer);
+                below.advance(y, top);
+            }
+        });
     ChunkOut {
         rec,
         skel,
+        cat_ranges,
+        heightmap_present,
+        heightmap_saved,
         stream: Some(enc.finish()),
         vpaq_indices: Vec::new(),
         vpaq_palettes: Vec::new(),
@@ -885,24 +1479,32 @@ fn encode_chunk_cpu(chunk: &region::RawChunk, params: VpaqParams) -> ChunkOut {
 /// Encode every chunk of one region with one shared model and one stream
 /// (region scope). The region is the parallel unit because the model must see
 /// its chunks in order.
-fn encode_region_cpu(chunks: &[region::RawChunk], params: VpaqParams) -> (Vec<ChunkOut>, Vec<u8>) {
-    let mut model = crate::vpaq::VoxelModel::with_params(params);
+fn encode_region_cpu(
+    chunks: &[region::RawChunk],
+    params: VpaqParams,
+    model: &HeightmapModel,
+) -> (Vec<ChunkOut>, Vec<u8>) {
+    let mut vpaq_model = crate::vpaq::VoxelModel::with_params(params);
     let mut enc = RangeEncoder::new();
     let out = chunks
         .iter()
         .map(|chunk| {
-            let (rec, skel) = rewrite_chunk(chunk, |sections| {
-                let mut below = BelowTracker::default();
-                for section in sections {
-                    let y = section_y(section);
-                    let layer = below.layer(y);
-                    let top = plan_vpaq(section, &mut model, &mut enc, layer);
-                    below.advance(y, top);
-                }
-            });
+            let (rec, skel, cat_ranges, heightmap_present, heightmap_saved) =
+                rewrite_chunk(chunk, model, |sections| {
+                    let mut below = BelowTracker::default();
+                    for section in sections {
+                        let y = section_y(section);
+                        let layer = below.layer(y);
+                        let top = plan_vpaq(section, &mut vpaq_model, &mut enc, layer);
+                        below.advance(y, top);
+                    }
+                });
             ChunkOut {
                 rec,
                 skel,
+                cat_ranges,
+                heightmap_present,
+                heightmap_saved,
                 stream: None,
                 vpaq_indices: Vec::new(),
                 vpaq_palettes: Vec::new(),
@@ -916,30 +1518,34 @@ fn encode_region_cpu(chunks: &[region::RawChunk], params: VpaqParams) -> (Vec<Ch
 /// Collect one chunk's section indices for the GPU search/encode path. This is
 /// still CPU work (NBT parse plus unpacking packed long arrays).
 #[cfg(feature = "cuda")]
-fn collect_chunk_gpu(chunk: &region::RawChunk) -> ChunkOut {
+fn collect_chunk_gpu(chunk: &region::RawChunk, model: &HeightmapModel) -> ChunkOut {
     let mut indices = Vec::new();
     let mut palettes = Vec::new();
     let mut below_flags = Vec::new();
-    let (rec, skel) = rewrite_chunk(chunk, |sections| {
-        let mut prev_y = None;
-        let mut prev_coded = false;
-        for section in sections {
-            let y = section_y(section);
-            let below = prev_coded && matches!((prev_y, y), (Some(p), Some(c)) if p + 1 == c);
-            let coded = collect_vpaq(
-                section,
-                &mut indices,
-                &mut palettes,
-                &mut below_flags,
-                below,
-            );
-            prev_y = y;
-            prev_coded = coded;
-        }
-    });
+    let (rec, skel, cat_ranges, heightmap_present, heightmap_saved) =
+        rewrite_chunk(chunk, model, |sections| {
+            let mut prev_y = None;
+            let mut prev_coded = false;
+            for section in sections {
+                let y = section_y(section);
+                let below = prev_coded && matches!((prev_y, y), (Some(p), Some(c)) if p + 1 == c);
+                let coded = collect_vpaq(
+                    section,
+                    &mut indices,
+                    &mut palettes,
+                    &mut below_flags,
+                    below,
+                );
+                prev_y = y;
+                prev_coded = coded;
+            }
+        });
     ChunkOut {
         rec,
         skel,
+        cat_ranges,
+        heightmap_present,
+        heightmap_saved,
         stream: None,
         vpaq_indices: indices,
         vpaq_palettes: palettes,
@@ -1113,6 +1719,54 @@ fn report_queue_metrics(q: &crate::gpu::QueueMetrics, search_s: f64) {
     );
 }
 
+struct CountWriter {
+    n: usize,
+}
+
+impl Write for CountWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.n += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Coded size of one category, compressed independently with the skeleton
+/// coder. Used only for the composition report; it does not affect archives.
+fn coded_category_size(
+    data: &[u8],
+    ranges: &[(u32, u32)],
+    coder: SkeletonCoder,
+) -> io::Result<usize> {
+    match coder {
+        SkeletonCoder::Zlib => {
+            let mut z = ZlibEncoder::new(CountWriter { n: 0 }, Compression::new(9));
+            for &(start, len) in ranges {
+                z.write_all(&data[start as usize..start as usize + len as usize])?;
+            }
+            Ok(z.finish()?.n)
+        }
+        SkeletonCoder::Xz => {
+            let stream =
+                Stream::new_easy_encoder(9 | (1 << 31), Check::Crc64).map_err(io::Error::other)?;
+            let mut enc = XzEncoder::new_stream(CountWriter { n: 0 }, stream);
+            for &(start, len) in ranges {
+                enc.write_all(&data[start as usize..start as usize + len as usize])?;
+            }
+            Ok(enc.finish()?.n)
+        }
+        SkeletonCoder::Paq => {
+            let mut blob = Vec::new();
+            for &(start, len) in ranges {
+                blob.extend_from_slice(&data[start as usize..start as usize + len as usize]);
+            }
+            Ok(crate::paq::encode_stream(&blob).len())
+        }
+    }
+}
+
 /// Compress a region directory (or one `.mca`) into one archive.
 pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let t0 = Instant::now();
@@ -1169,6 +1823,11 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         ));
     }
 
+    // Heightmaps are recomputed from the decoded blocks. The per-key type mask
+    // is learned from the stored arrays first; a chunk field is only dropped
+    // when the recomputation is byte-identical.
+    let model = train_heightmap_model(&raw_regions, opts.threads);
+
     let mut stats = Stats {
         search_seed: env_seed("VOXC_VPAQ_SEED", DEFAULT_VPAQ_SEED),
         ..Stats::default()
@@ -1201,7 +1860,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         Some(crate::parallel::map_indexed(
             jobs.len(),
             opts.threads,
-            |i| collect_chunk_gpu(jobs[i].1),
+            |i| collect_chunk_gpu(jobs[i].1, &model),
         ))
     } else {
         None
@@ -1215,7 +1874,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         }
     } else if opts.paq_scope == PaqScope::Region {
         let parts = crate::parallel::map_indexed(raw_regions.len(), opts.threads, |ri| {
-            encode_region_cpu(&raw_regions[ri].2.chunks, opts.vpaq_params)
+            encode_region_cpu(&raw_regions[ri].2.chunks, opts.vpaq_params, &model)
         });
         for (ri, (outs, stream)) in parts.into_iter().enumerate() {
             region_chunk_outs[ri] = outs;
@@ -1223,7 +1882,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         }
     } else {
         let outs = crate::parallel::map_indexed(jobs.len(), opts.threads, |i| {
-            encode_chunk_cpu(jobs[i].1, opts.vpaq_params)
+            encode_chunk_cpu(jobs[i].1, opts.vpaq_params, &model)
         });
         for ((ri, _), out) in jobs.iter().zip(outs) {
             region_chunk_outs[*ri].push(out);
@@ -1233,6 +1892,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let mut regions: Vec<RegionRec> = Vec::with_capacity(raw_regions.len());
     let mut chunks: Vec<ChunkRec> = Vec::with_capacity(stats.chunks);
     let mut skeleton_blob: Vec<u8> = Vec::new();
+    let mut skel_cat_ranges: CatRanges = empty_cat_ranges();
     let mut vpaq_streams: Vec<Vec<u8>> = Vec::new();
     let mut vpaq_indices: Vec<u8> = Vec::new();
     let mut vpaq_palettes: Vec<u16> = Vec::new();
@@ -1242,6 +1902,21 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     for (ri, (x, z, raw)) in raw_regions.iter().enumerate() {
         let first_chunk = chunks.len() as u32;
         for out in std::mem::take(&mut region_chunk_outs[ri]) {
+            let base = skeleton_blob.len();
+            for cat in 0..SKEL_CATEGORIES {
+                for &(start, len) in &out.cat_ranges[cat] {
+                    skel_cat_ranges[cat].push((base as u32 + start, len));
+                    stats.skeleton_cat_raw[cat] += len as usize;
+                }
+            }
+            if out.heightmap_present {
+                if out.rec.heightmap_mask != 0 {
+                    stats.heightmap_omitted_chunks += 1;
+                    stats.heightmap_saved_bytes += out.heightmap_saved;
+                } else {
+                    stats.heightmap_kept_chunks += 1;
+                }
+            }
             skeleton_blob.extend_from_slice(&out.skel);
             stats.skeleton_bytes += out.rec.skel_len as usize;
             chunks.push(out.rec);
@@ -1498,6 +2173,27 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         }
     };
     stats.skeleton_zlib_bytes = skeleton_z.len();
+    let cat_coded = crate::parallel::try_map_indexed(SKEL_CATEGORIES, opts.threads, |cat| {
+        coded_category_size(&skeleton_blob, &skel_cat_ranges[cat], opts.skeleton)
+    })?;
+    for (dst, value) in stats.skeleton_cat_coded.iter_mut().zip(cat_coded) {
+        *dst = value;
+    }
+
+    let heightmap_entries = model.sorted_entries();
+    let heightmap_table = {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(heightmap_entries.len() as u32).to_le_bytes());
+        for (key, mask) in &heightmap_entries {
+            raw.extend_from_slice(&(key.len() as u16).to_le_bytes());
+            raw.extend_from_slice(key.as_bytes());
+            raw.push(*mask);
+        }
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::new(9));
+        z.write_all(&raw)?;
+        z.finish()?
+    };
+    stats.heightmap_map_bytes = 4 + heightmap_table.len();
 
     let mut w = BufWriter::new(File::create(archive)?);
     w.write_all(MAGIC)?;
@@ -1527,7 +2223,8 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     put_u32(&mut w, chunks.len() as u32)?;
     for c in &chunks {
         w.write_all(&c.index.to_le_bytes())?;
-        w.write_all(&[c.compression, c.raw as u8])?;
+        let flags = (c.raw as u8) | (c.heightmap_mask << 1);
+        w.write_all(&[c.compression, flags])?;
         put_u32(&mut w, c.nbt_len)?;
         put_u32(&mut w, c.skel_len)?;
     }
@@ -1535,6 +2232,9 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     put_u64(&mut w, skeleton_raw_len as u64)?;
     put_u64(&mut w, skeleton_z.len() as u64)?;
     w.write_all(&skeleton_z)?;
+
+    put_u32(&mut w, heightmap_table.len() as u32)?;
+    w.write_all(&heightmap_table)?;
 
     put_u32(&mut w, vpaq_streams.len() as u32)?;
     for s in &vpaq_streams {
@@ -1768,6 +2468,7 @@ struct ArchiveChunk {
     index: u16,
     compression: u8,
     raw: bool,
+    heightmap_mask: u8,
     nbt_len: u32,
     skel_len: u32,
 }
@@ -1779,6 +2480,7 @@ fn restore_chunk(
     rec: &ArchiveChunk,
     skel: &[u8],
     source: Option<&mut VoxelSource<'_>>,
+    model: &HeightmapModel,
 ) -> Result<Vec<u8>, String> {
     if rec.raw {
         return Ok(skel.to_vec());
@@ -1793,6 +2495,9 @@ fn restore_chunk(
             let top = restore_section(section, source, layer)?;
             below.advance(y, top);
         }
+    }
+    if rec.heightmap_mask != 0 {
+        restore_heightmaps(&mut doc, rec.heightmap_mask, model)?;
     }
     Ok(nbt::write(&doc))
 }
@@ -1867,17 +2572,19 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     for _ in 0..n_chunks {
         let index = r.u16()?;
         let compression = r.u8()?;
-        let raw = match r.u8()? {
-            0 => false,
-            1 => true,
-            _ => return Err(bad()),
-        };
+        let flags = r.u8()?;
+        if flags & 0x80 != 0 {
+            return Err(bad());
+        }
+        let raw = flags & 1 != 0;
+        let heightmap_mask = flags >> 1;
         let nbt_len = r.u32()?;
         let skel_len = r.u32()?;
         chunks.push(ArchiveChunk {
             index,
             compression,
             raw,
+            heightmap_mask,
             nbt_len,
             skel_len,
         });
@@ -1898,6 +2605,31 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             XzDecoder::new(skel_z).read_to_end(&mut v)?;
             v
         }
+    };
+
+    let heightmap_table_len = r.u32()? as usize;
+    let heightmap_table_z = r.take(heightmap_table_len)?;
+    let mut heightmap_table_raw = Vec::new();
+    ZlibDecoder::new(heightmap_table_z).read_to_end(&mut heightmap_table_raw)?;
+    let mut hr = Rd::new(&heightmap_table_raw);
+    let n_heightmap_keys = hr.u32()? as usize;
+    if n_heightmap_keys > 1_000_000 {
+        return Err(bad());
+    }
+    let mut heightmap_masks = HashMap::with_capacity(n_heightmap_keys);
+    for _ in 0..n_heightmap_keys {
+        let len = hr.u16()? as usize;
+        let bytes = hr.take(len)?;
+        let key = String::from_utf8(bytes.to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad heightmap key"))?;
+        let mask = hr.u8()?;
+        if mask == 0 || mask & !((1 << HEIGHTMAP_COUNT) - 1) != 0 {
+            return Err(bad());
+        }
+        heightmap_masks.insert(key, mask);
+    }
+    let model = HeightmapModel {
+        masks: heightmap_masks,
     };
 
     let n_streams = r.u32()? as usize;
@@ -2087,7 +2819,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             for gci in reg.first..reg.first + reg.n {
                 let c = &chunks[gci];
                 let skel = &skeleton[skel_offsets[gci]..skel_offsets[gci + 1]];
-                let nbt = restore_chunk(c, skel, Some(&mut source))
+                let nbt = restore_chunk(c, skel, Some(&mut source), &model)
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
                 let nbt = checked_nbt_len(c, nbt)?;
                 out_chunks.push((c.index, c.compression, nbt));
@@ -2129,7 +2861,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                     decoder: RangeDecoder::new(stream_slices[gci]),
                 }
             };
-            let nbt = restore_chunk(c, skel, Some(&mut source))
+            let nbt = restore_chunk(c, skel, Some(&mut source), &model)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             checked_nbt_len(c, nbt)
         })?;
@@ -2226,6 +2958,14 @@ pub struct VerifyReport {
     pub mismatches: usize,
     pub nbt_bytes: usize,
     pub archive_bytes: usize,
+    pub skeleton_bytes: usize,
+    pub skeleton_zlib_bytes: usize,
+    pub skeleton_cat_raw: [usize; SKEL_CATEGORIES],
+    pub skeleton_cat_coded: [usize; SKEL_CATEGORIES],
+    pub heightmap_omitted_chunks: usize,
+    pub heightmap_kept_chunks: usize,
+    pub heightmap_saved_bytes: usize,
+    pub heightmap_map_bytes: usize,
     pub vpaq_variants: usize,
     pub vpaq_params: Option<VpaqParams>,
     pub encode_ms: f64,
@@ -2253,6 +2993,14 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
         encode_ms: s.encode_ms,
         decode_ms: d.decode_ms,
         archive_bytes: s.archive_bytes,
+        skeleton_bytes: s.skeleton_bytes,
+        skeleton_zlib_bytes: s.skeleton_zlib_bytes,
+        skeleton_cat_raw: s.skeleton_cat_raw,
+        skeleton_cat_coded: s.skeleton_cat_coded,
+        heightmap_omitted_chunks: s.heightmap_omitted_chunks,
+        heightmap_kept_chunks: s.heightmap_kept_chunks,
+        heightmap_saved_bytes: s.heightmap_saved_bytes,
+        heightmap_map_bytes: s.heightmap_map_bytes,
         vpaq_params: s.vpaq_params,
         vpaq_variants: s.vpaq_variants,
         search_ms: s.search_ms,

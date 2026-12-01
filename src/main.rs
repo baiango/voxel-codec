@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use voxel_codec::codec::{self, Options, PaqScope, SearchSched, SkeletonCoder, Stats};
+use voxel_codec::codec::{
+    self, Options, PaqScope, SearchSched, SkeletonCoder, Stats, SKEL_CATEGORIES,
+    SKEL_CATEGORY_NAMES,
+};
 #[cfg(feature = "cuda")]
 use voxel_codec::gpu::GpuMode;
 use voxel_codec::region;
@@ -80,6 +83,23 @@ fn report(stats: &Stats, opts: Options) {
     if stats.chunks > 0 {
         println!("skeleton (NBT)    {}", human(stats.skeleton_bytes));
         println!("skeleton (coded)  {}", human(stats.skeleton_zlib_bytes));
+        for cat in 0..SKEL_CATEGORIES {
+            println!(
+                "  {:<15} {:>10} raw  {:>10} coded",
+                SKEL_CATEGORY_NAMES[cat],
+                human(stats.skeleton_cat_raw[cat]),
+                human(stats.skeleton_cat_coded[cat])
+            );
+        }
+        if stats.heightmap_omitted_chunks + stats.heightmap_kept_chunks > 0 {
+            println!(
+                "heightmap omit    {}/{} chunks, {} raw saved (map {})",
+                stats.heightmap_omitted_chunks,
+                stats.heightmap_omitted_chunks + stats.heightmap_kept_chunks,
+                human(stats.heightmap_saved_bytes),
+                human(stats.heightmap_map_bytes)
+            );
+        }
         println!("voxel stream      {}", human(stats.vpaq_stream_bytes));
     }
     if stats.encode_ms > 0.0 {
@@ -373,6 +393,25 @@ fn main() -> ExitCode {
                 println!("chunks            {}", r.chunks);
                 println!("NBT bytes         {}", human(r.nbt_bytes));
                 println!("archive           {}", human(r.archive_bytes));
+                println!("skeleton (NBT)    {}", human(r.skeleton_bytes));
+                println!("skeleton (coded)  {}", human(r.skeleton_zlib_bytes));
+                for cat in 0..SKEL_CATEGORIES {
+                    println!(
+                        "  {:<15} {:>10} raw  {:>10} coded",
+                        SKEL_CATEGORY_NAMES[cat],
+                        human(r.skeleton_cat_raw[cat]),
+                        human(r.skeleton_cat_coded[cat])
+                    );
+                }
+                if r.heightmap_omitted_chunks + r.heightmap_kept_chunks > 0 {
+                    println!(
+                        "heightmap omit    {}/{} chunks, {} raw saved (map {})",
+                        r.heightmap_omitted_chunks,
+                        r.heightmap_omitted_chunks + r.heightmap_kept_chunks,
+                        human(r.heightmap_saved_bytes),
+                        human(r.heightmap_map_bytes)
+                    );
+                }
                 println!(
                     "mismatches        {}{}",
                     r.mismatches,
