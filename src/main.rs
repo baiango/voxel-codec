@@ -132,9 +132,10 @@ fn usage() {
          \x20 --vpaq-params <k=v,...>   set table_bits,ctx_mask,table_shift,weight_shift,weight_init,flags\n\
          \x20                            flags bits: 1 APM, 2 class mixer, 4 counts,\n\
          \x20                            8 hash tags, 16 indirect, 32 occupancy,\n\
-         \x20                            64 match, 128 two-stage SSE, 256 gradient\n\
+         \x20                            64 match, 128 two-stage SSE, 256 gradient,\n\
+         \x20                            512 block class, 1024 histogram\n\
          \x20                            (default flags=60, table_shift=1)\n\
-         \x20                            bits 64/128/256 are CPU-only until ported to CUDA\n\
+         \x20                            bits 64..1024 are CPU-only until ported to CUDA\n\
          \x20 --threads <n>             CPU workers for pack/unpack (default cores, 0 serial)\n\
          \x20 --csv <path>              append one CSV row per pack/unpack/verify run\n\
          \x20                            (or set VOXC_CSV)"

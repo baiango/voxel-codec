@@ -38,10 +38,10 @@ use crate::huff;
 use crate::nbt::{self, Tag};
 use crate::paq::{PaqParams, RangeDecoder, RangeEncoder};
 use crate::region::{self, Header, OutChunk};
-use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS};
+use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS, FLAG_BLOCK_CLASS};
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 13;
+const VERSION: u8 = 14;
 const VPAQ: &str = "__data_vpaq";
 
 /// The model configuration implemented by the CUDA byte/box search: the PAQ
@@ -331,6 +331,20 @@ fn section_y(section: &Tag) -> Option<i64> {
     section.get("Y").and_then(Tag::as_i64)
 }
 
+/// Map each local palette entry to the coarse block class used by
+/// `FLAG_BLOCK_CLASS`. Entries without a parseable block-state key fall back to
+/// `other`; encoder and decoder both read the palette from the stored NBT, so
+/// the fallback is symmetric.
+fn palette_classes(palette: &[Tag]) -> Vec<u8> {
+    palette
+        .iter()
+        .map(|t| {
+            nbt::block_state_key(t)
+                .map_or(crate::vpaq::CLASS_OTHER, |k| crate::vpaq::block_class(&k))
+        })
+        .collect()
+}
+
 fn palette_ids(palette: &[Tag], interner: &mut Interner) -> Option<Vec<u16>> {
     let mut ids = Vec::with_capacity(palette.len());
     for entry in palette {
@@ -424,15 +438,16 @@ fn plan_vpaq(
     let Tag::Compound(items) = bc else {
         return None;
     };
-    let palette_len = match items
+    let palette_list = match items
         .iter()
         .find(|(k, _)| k == "palette")
         .map(|(_, v)| v)
         .and_then(Tag::as_list)
     {
-        Some(p) if p.len() >= 2 && p.len() <= 256 => p.len(),
+        Some(p) if p.len() >= 2 && p.len() <= 256 => p,
         _ => return None,
     };
+    let palette_len = palette_list.len();
     let data_idx = items
         .iter()
         .position(|(k, t)| k == "data" && matches!(t, Tag::LongArray(_)))?;
@@ -454,8 +469,13 @@ fn plan_vpaq(
     if pack_indices(&indices, bits) != *data {
         return None;
     }
+    let classes = if model.params().flags & FLAG_BLOCK_CLASS != 0 {
+        palette_classes(palette_list)
+    } else {
+        Vec::new()
+    };
     let top = crate::vpaq::top_layer(&indices);
-    model.encode_section(&indices, palette_len, below, enc);
+    model.encode_section(&indices, palette_len, &classes, below, enc);
     items[data_idx] = (VPAQ.to_string(), Tag::Byte(0));
     Some(top)
 }
@@ -541,7 +561,14 @@ fn restore_section(
     if palette_list.len() < 2 || palette_list.len() > 256 {
         return Err("voxel-PAQ data with an out-of-range palette".into());
     }
-    let indices = decoder.decode_voxel(palette_list.len(), below)?;
+    let indices = {
+        let classes = if decoder.needs_block_classes() {
+            palette_classes(palette_list)
+        } else {
+            Vec::new()
+        };
+        decoder.decode_voxel(palette_list.len(), &classes, below)?
+    };
     let bits = packed_bits(palette_list.len());
     items[pos] = (
         "data".to_string(),
@@ -566,15 +593,23 @@ enum VoxelSource<'a> {
 }
 
 impl VoxelSource<'_> {
+    /// Whether the decoded model needs the palette's block classes. The
+    /// predecoded GPU buffer never does: those flags are CPU-only.
+    fn needs_block_classes(&self) -> bool {
+        matches!(self, VoxelSource::Coded { model, .. }
+            if model.params().flags & FLAG_BLOCK_CLASS != 0)
+    }
+
     fn decode_voxel(
         &mut self,
         palette_len: usize,
+        palette_classes: &[u8],
         below: Option<&Layer>,
     ) -> Result<Section, String> {
         match self {
             VoxelSource::Coded { model, decoder } => {
                 let mut out = [0u8; VOL];
-                model.decode_section(palette_len, below, decoder, &mut out);
+                model.decode_section(palette_len, palette_classes, below, decoder, &mut out);
                 Ok(out)
             }
             VoxelSource::Predecoded { data, pos } => {
@@ -1120,7 +1155,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "voxel-PAQ flags {:#x} are CPU-only (match/SSE2/gradient); \
+                "voxel-PAQ flags {:#x} are CPU-only (match/SSE2/gradient/block-class/histogram); \
                  the CUDA model does not implement them yet. Drop --gpu-lib to encode on the CPU.",
                 opts.vpaq_params.flags & CPU_ONLY_FLAGS
             ),
@@ -1546,15 +1581,16 @@ pub fn vpaq_stat(input: &Path) -> io::Result<(usize, usize, usize)> {
                     let Some(bc) = sec.get("block_states") else {
                         break 'sec;
                     };
-                    let Some(palette) = bc.get("palette").and_then(Tag::as_list) else {
+                    let Some(palette) = bc
+                        .get("palette")
+                        .and_then(Tag::as_list)
+                        .filter(|p| (2..=256).contains(&p.len()))
+                    else {
                         break 'sec;
                     };
                     let Some(data) = bc.get("data").and_then(Tag::as_long_array) else {
                         break 'sec;
                     };
-                    if palette.len() < 2 || palette.len() > 256 {
-                        break 'sec;
-                    }
                     let bits = packed_bits(palette.len());
                     if data.len() != longs_for(bits) {
                         break 'sec;
@@ -1566,7 +1602,12 @@ pub fn vpaq_stat(input: &Path) -> io::Result<(usize, usize, usize)> {
                     if indices.iter().any(|&i| i as usize >= palette.len()) {
                         break 'sec;
                     }
-                    model.encode_section(&indices, palette.len(), layer, &mut enc);
+                    let classes = if model.params().flags & FLAG_BLOCK_CLASS != 0 {
+                        palette_classes(palette)
+                    } else {
+                        Vec::new()
+                    };
+                    model.encode_section(&indices, palette.len(), &classes, layer, &mut enc);
                     top = Some(crate::vpaq::top_layer(&indices));
                     sections += 1;
                     raw += VOL;

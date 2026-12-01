@@ -16,8 +16,9 @@ use crate::paq::{squash, stretch, RangeEncoder};
 
 /// Inputs of the mixer: sixteen voxel contexts, the 2x2x2 occupancy model, the
 /// indirect bit-history model, four 3-D gradient/edge contexts, the match
-/// model's prediction, and the bias.
-pub const NIN: usize = 24;
+/// model's prediction, four block-class contexts, two section-histogram
+/// contexts, and the bias.
+pub const NIN: usize = 30;
 /// Number of ordinary voxel contexts; `ctx_mask` only selects these.
 pub const NCTX: usize = 16;
 /// Input and table index of the 2x2x2 occupancy model (flag bit 5).
@@ -29,6 +30,13 @@ const GRAD_IN: usize = NCTX + 2;
 const GRAD_N: usize = 4;
 /// Match-model mixer input (flag bit 6). Its prediction has no ordinary table.
 const MATCH_IN: usize = GRAD_IN + GRAD_N;
+/// First of four block-class inputs (flag bit 9): left, below, back, combined.
+const BC_IN: usize = MATCH_IN + 1;
+const BC_N: usize = 4;
+/// Section-histogram inputs (flag bit 10): rank bucket alone, and rank bucket
+/// combined with the neighbour class.
+const HIST_IN: usize = BC_IN + BC_N;
+const HIST_CLS_IN: usize = HIST_IN + 1;
 pub const MAX_TBITS: u8 = 18;
 pub const LAYER: usize = SEC * SEC;
 pub type Section = [u8; VOL];
@@ -60,6 +68,14 @@ pub const FLAG_MATCH: u16 = 64;
 pub const FLAG_SSE2: u16 = 128;
 /// 3-D gradient and edge contexts as extra mixer inputs.
 pub const FLAG_GRAD: u16 = 256;
+/// Block-class contexts: the classes of the left, below and back voxels and
+/// their combination, derived from the section palette's block-state names.
+pub const FLAG_BLOCK_CLASS: u16 = 512;
+/// Section-histogram contexts: local palette ids are ranked top-1/top-2/
+/// top-4/top-8/other by their frequency in the whole section, and the decoded
+/// neighbours' rank buckets become mixer inputs. The rank map is transmitted
+/// with the section because the decoder cannot see the frequencies first.
+pub const FLAG_HIST: u16 = 1024;
 /// Every model switch the CPU implementation understands.
 pub const ALL_FLAGS: u16 = FLAG_APM
     | FLAG_CLASS_MIX
@@ -69,10 +85,28 @@ pub const ALL_FLAGS: u16 = FLAG_APM
     | FLAG_OCC
     | FLAG_MATCH
     | FLAG_SSE2
-    | FLAG_GRAD;
+    | FLAG_GRAD
+    | FLAG_BLOCK_CLASS
+    | FLAG_HIST;
 /// The CUDA model implements only the original six switches. A flag in this set
 /// must never be handed to the GPU encoder or decoder.
-pub const CPU_ONLY_FLAGS: u16 = FLAG_MATCH | FLAG_SSE2 | FLAG_GRAD;
+pub const CPU_ONLY_FLAGS: u16 = FLAG_MATCH | FLAG_SSE2 | FLAG_GRAD | FLAG_BLOCK_CLASS | FLAG_HIST;
+
+/// Block classes used by `FLAG_BLOCK_CLASS`.
+pub const CLASS_AIR: u8 = 0;
+pub const CLASS_SOLID: u8 = 1;
+pub const CLASS_LIQUID: u8 = 2;
+pub const CLASS_TRANSPARENT: u8 = 3;
+pub const CLASS_FOLIAGE: u8 = 4;
+pub const CLASS_ORE: u8 = 5;
+pub const CLASS_OTHER: u8 = 6;
+
+/// Number of section-histogram rank buckets: top-1, top-2, top-4, top-8, other.
+const HIST_BUCKETS: u8 = 5;
+/// Longest prefix of the section frequency ranking that the histogram context
+/// needs. The rank buckets only distinguish ranks 0, 1, 2--3, 4--7 and the
+/// rest, so the eight most frequent local indices are enough.
+const HIST_TOP: usize = 8;
 /// Model switches used by the default archive and as the search baseline. The
 /// APM stage and the class-mixer weights were measured to lose on this data, so
 /// they stay available to the search but are not on by default. The newer
@@ -227,6 +261,204 @@ fn neighbour_class(left: u8, below: u8, back: u8, run: u8) -> usize {
         | edge << 4
 }
 
+/// Classify a block-state key into one of seven coarse classes. The class only
+/// needs to be deterministic and shared by the encoder and decoder; the exact
+/// local palette ids remain available in every pre-existing context, so this is
+/// a second, semantic view of the same voxel.
+///
+/// `key` is the string produced by `nbt::block_state_key`, for example
+/// `minecraft:stone` or `minecraft:oak_log[axis=y]`.
+pub fn block_class(key: &str) -> u8 {
+    let base = key.split('[').next().unwrap_or(key);
+    let name = base.strip_prefix("minecraft:").unwrap_or(base);
+    // Exact air names: `contains("air")` would also match stairs.
+    if name == "air" || name == "cave_air" || name == "void_air" || name.ends_with("_air") {
+        return CLASS_AIR;
+    }
+    if name.contains("water") || name.contains("lava") || name == "bubble_column" {
+        return CLASS_LIQUID;
+    }
+    if name.contains("glass") || name == "ice" || name.ends_with("_ice") {
+        return CLASS_TRANSPARENT;
+    }
+    if has_any(
+        name,
+        &[
+            "leaves",
+            "_log",
+            "_wood",
+            "_planks",
+            "sapling",
+            "bamboo",
+            "vine",
+            "grass",
+            "fern",
+            "flower",
+            "mushroom",
+            "cactus",
+            "coral",
+            "kelp",
+            "seagrass",
+            "lily_pad",
+            "moss",
+            "roots",
+            "wart",
+            "azalea",
+            "bush",
+            "sugar_cane",
+            "wheat",
+            "carrot",
+            "potato",
+            "beetroot",
+            "pumpkin",
+            "melon",
+            "cocoa",
+            "chorus",
+            "sea_pickle",
+            "sponge",
+            "dripleaf",
+            "glow_lichen",
+            "sculk_vein",
+            "hay_block",
+        ],
+    ) {
+        return CLASS_FOLIAGE;
+    }
+    if has_any(
+        name,
+        &[
+            "ore",
+            "raw_",
+            "iron",
+            "gold",
+            "copper",
+            "diamond",
+            "emerald",
+            "lapis",
+            "redstone",
+            "coal",
+            "netherite",
+            "quartz",
+            "amethyst",
+            "anvil",
+            "rail",
+            "chain",
+            "bell",
+            "cauldron",
+            "hopper",
+            "lantern",
+        ],
+    ) {
+        return CLASS_ORE;
+    }
+    if has_any(
+        name,
+        &[
+            "stone",
+            "cobble",
+            "dirt",
+            "sand",
+            "gravel",
+            "deepslate",
+            "granite",
+            "diorite",
+            "andesite",
+            "tuff",
+            "calcite",
+            "basalt",
+            "blackstone",
+            "netherrack",
+            "obsidian",
+            "prismarine",
+            "brick",
+            "concrete",
+            "terracotta",
+            "clay",
+            "mud",
+            "snow",
+            "bedrock",
+            "magma",
+            "soul_soil",
+            "soul_sand",
+            "sculk",
+            "bone_block",
+            "dripstone",
+            "spawner",
+            "barrier",
+            "glowstone",
+            "shroomlight",
+            "froglight",
+            "packed_ice",
+            "nylium",
+            "podzol",
+            "mycelium",
+            "farmland",
+        ],
+    ) {
+        return CLASS_SOLID;
+    }
+    CLASS_OTHER
+}
+
+fn has_any(name: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| name.contains(n))
+}
+
+#[inline]
+fn class_at(classes: &[u8], v: u8) -> u64 {
+    classes
+        .get(v as usize)
+        .copied()
+        .unwrap_or(if v == 0 { CLASS_AIR } else { CLASS_OTHER }) as u64
+}
+
+/// Frequency ranking of a section's local palette indices, capped at the eight
+/// entries the histogram context can distinguish. Ties are broken by the local
+/// index so the encoder and decoder always see the same order.
+fn section_top(indices: &Section, palette_len: usize) -> ([u8; HIST_TOP], usize) {
+    let mut counts = [0u32; 256];
+    for &v in indices.iter() {
+        counts[v as usize] += 1;
+    }
+    let top_len = palette_len.min(HIST_TOP);
+    let mut top = [0u8; HIST_TOP];
+    let mut used = [false; 256];
+    for slot in top.iter_mut().take(top_len) {
+        let mut best = 0usize;
+        let mut best_count = 0u32;
+        let mut have = false;
+        for v in 0..palette_len {
+            if used[v] {
+                continue;
+            }
+            let count = counts[v];
+            if !have || count > best_count {
+                best = v;
+                best_count = count;
+                have = true;
+            }
+        }
+        used[best] = true;
+        *slot = best as u8;
+    }
+    (top, top_len)
+}
+
+/// Turn the ranked top list into a per-local-index bucket: rank 0 is bucket 0,
+/// rank 1 is 1, ranks 2--3 are 2, ranks 4--7 are 3 and everything else is 4.
+fn rank_buckets(top: &[u8], out: &mut [u8; 256]) {
+    out.fill(HIST_BUCKETS - 1);
+    for (pos, &v) in top.iter().enumerate() {
+        let bucket = match pos {
+            0 => 0,
+            1 => 1,
+            2 | 3 => 2,
+            _ => 3,
+        };
+        out[v as usize] = bucket;
+    }
+}
+
 /// Occupancy of the 2x2x2 block `{x-1,x} x {y-1,y} x {z-1,z}`: one bit per
 /// already-decoded cell, set when the cell is not air (local index 0). The cell
 /// being coded is not decoded yet, so its slot (bit 0) stays 0. Cells outside
@@ -280,9 +512,10 @@ pub struct VpaqParams {
     /// (a mismatching slot is reset before it is trained). Bit 4: indirect
     /// bit-history mixer input. Bit 5: 2x2x2 occupancy mixer input. Bit 6:
     /// match model over the (left, below, back, run) pattern. Bit 7: two-stage
-    /// SSE/APM refinement. Bit 8: 3-D gradient and edge contexts.
+    /// SSE/APM refinement. Bit 8: 3-D gradient and edge contexts. Bit 9:
+    /// block-class contexts. Bit 10: section-histogram contexts.
     ///
-    /// Bits 6..8 are CPU-only until the CUDA kernels implement them.
+    /// Bits 6..10 are CPU-only until the CUDA kernels implement them.
     pub flags: u16,
 }
 
@@ -336,6 +569,10 @@ pub struct VoxelModel {
     match_table: Vec<u32>,
     /// `(bit position, predicted bit, hit bucket) -> probability`.
     match_prob: Vec<u16>,
+    /// Section-histogram metadata coder: `(top-list position, bit position)`.
+    /// The histogram is a whole-section statistic, so the encoder transmits the
+    /// short ranked prefix before the section's voxel bits.
+    hist_meta: Vec<u16>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -377,6 +614,24 @@ fn apm_refine(table: &[u16], base: usize, p: i32) -> (i32, usize, i32) {
     (out, i, wt)
 }
 
+/// Which input tables a configuration actually uses. Disabled models allocate
+/// nothing, so adding opt-in inputs does not change the default model's memory
+/// footprint or warm-up cost.
+#[inline]
+fn table_needed(k: usize, flags: u16) -> bool {
+    if k < NCTX {
+        return true;
+    }
+    match k {
+        OCC_IN => flags & FLAG_OCC != 0,
+        IND_IN => flags & FLAG_INDIRECT != 0,
+        k if (GRAD_IN..GRAD_IN + GRAD_N).contains(&k) => flags & FLAG_GRAD != 0,
+        k if (BC_IN..BC_IN + BC_N).contains(&k) => flags & FLAG_BLOCK_CLASS != 0,
+        HIST_IN | HIST_CLS_IN => flags & FLAG_HIST != 0,
+        _ => false,
+    }
+}
+
 impl VoxelModel {
     pub fn new() -> Self {
         Self::with_params(VpaqParams::default())
@@ -384,10 +639,19 @@ impl VoxelModel {
 
     pub fn with_params(params: VpaqParams) -> Self {
         let size = 1usize << params.table_bits;
+        let flags = params.flags;
         let mut m = VoxelModel {
             params,
             tmask: (size - 1) as u64,
-            tables: (0..NIN - 1).map(|_| vec![PROB_INIT; size]).collect(),
+            tables: (0..NIN - 1)
+                .map(|k| {
+                    if table_needed(k, flags) {
+                        vec![PROB_INIT; size]
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect(),
             iprob: vec![PROB_INIT as u16; 8 * 256],
             weights: vec![[0; NIN]; 8 * MIX_SETS],
             apm: Vec::new(),
@@ -395,18 +659,24 @@ impl VoxelModel {
             sse2: Vec::new(),
             match_table: Vec::new(),
             match_prob: Vec::new(),
+            hist_meta: Vec::new(),
         };
-        m.tables[IND_IN].fill(FRESH_STATE as u32);
-        if params.flags & FLAG_APM != 0 {
+        if flags & FLAG_INDIRECT != 0 {
+            m.tables[IND_IN].fill(FRESH_STATE as u32);
+        }
+        if flags & FLAG_APM != 0 {
             m.apm = init_apm(8 * APM_CTX * APM_NODES);
         }
-        if params.flags & FLAG_SSE2 != 0 {
+        if flags & FLAG_SSE2 != 0 {
             m.sse1 = init_apm(8 * SSE1_CTX * APM_NODES);
             m.sse2 = init_apm(8 * SSE2_CTX * APM_NODES);
         }
-        if params.flags & FLAG_MATCH != 0 {
+        if flags & FLAG_MATCH != 0 {
             m.match_table = vec![0u32; size];
             m.match_prob = vec![PROB_INIT as u16; 8 * 2 * MATCH_BUCKETS];
+        }
+        if flags & FLAG_HIST != 0 {
+            m.hist_meta = vec![PROB_INIT as u16; HIST_TOP * 8];
         }
         m
     }
@@ -437,7 +707,15 @@ impl VoxelModel {
         (index, tag)
     }
 
-    fn contexts(nb: &Neighbours, palette_bucket: u64, occ: u64, indirect: u64) -> [u64; NIN - 1] {
+    fn contexts(
+        nb: &Neighbours,
+        palette_bucket: u64,
+        occ: u64,
+        indirect: u64,
+        classes: &[u8],
+        hist: Option<&[u8; 256]>,
+        nclass: usize,
+    ) -> [u64; NIN - 1] {
         let left = nb.left as u64;
         let below = nb.below as u64;
         let back = nb.back as u64;
@@ -466,6 +744,20 @@ impl VoxelModel {
         c[GRAD_IN + 1] = (nb.below.wrapping_sub(nb.back)) as u64;
         c[GRAD_IN + 2] = (nb.left as i64 + nb.below as i64 - 2 * nb.back as i64) as u64;
         c[GRAD_IN + 3] = neighbour_class(nb.left, nb.below, nb.back, nb.run) as u64;
+        // Class of each decoded neighbour, and their combination.
+        let bc_left = class_at(classes, nb.left);
+        let bc_below = class_at(classes, nb.below);
+        let bc_back = class_at(classes, nb.back);
+        c[BC_IN] = bc_left;
+        c[BC_IN + 1] = bc_below;
+        c[BC_IN + 2] = bc_back;
+        c[BC_IN + 3] = bc_left | bc_below << 3 | bc_back << 6;
+        // Section-histogram rank of the left neighbour, alone and conditioned
+        // on the neighbour class. The rank comes from the whole section's
+        // frequency distribution, which is transmitted before the voxel bits.
+        let hleft = hist.map_or(0, |h| h[nb.left as usize] as u64);
+        c[HIST_IN] = hleft;
+        c[HIST_CLS_IN] = hleft | (nclass as u64) << 3;
         // Exact pattern for the match model.
         c[MATCH_IN] = left | below << 8 | back << 16 | (nb.run as u64) << 24;
         c
@@ -496,6 +788,45 @@ impl VoxelModel {
         let slot = (bitpos * 2 + bit as usize) * MATCH_BUCKETS + bucket;
         let p = ((self.match_prob[slot] as i32) >> 4).clamp(1, 4095);
         stretch(p)
+    }
+
+    /// Encode the short ranked prefix that defines the section histogram's rank
+    /// buckets. The decoder cannot see the section before decoding it, so this
+    /// side information is part of the voxel stream. It is capped at eight
+    /// palette indices, not one byte per palette entry.
+    fn encode_hist_meta(&mut self, top: &[u8], enc: &mut RangeEncoder) {
+        for (pos, &v) in top.iter().enumerate() {
+            for bitpos in 0..8 {
+                let bit = (v >> (7 - bitpos)) & 1;
+                let slot = pos * 8 + bitpos;
+                let p = ((self.hist_meta[slot] as i32) >> 4).clamp(1, 4095);
+                enc.encode(bit, 4096 - p);
+                let cur = self.hist_meta[slot] as i32;
+                let target = if bit == 1 { 65535 } else { 0 };
+                self.hist_meta[slot] = (cur + ((target - cur) >> 4)) as u16;
+            }
+        }
+    }
+
+    fn decode_hist_meta(
+        &mut self,
+        dec: &mut crate::paq::RangeDecoder<'_>,
+        top_len: usize,
+        top: &mut [u8; HIST_TOP],
+    ) {
+        for pos in 0..top_len {
+            let mut v = 0u8;
+            for bitpos in 0..8 {
+                let slot = pos * 8 + bitpos;
+                let p = ((self.hist_meta[slot] as i32) >> 4).clamp(1, 4095);
+                let bit = dec.decode(4096 - p);
+                let cur = self.hist_meta[slot] as i32;
+                let target = if bit == 1 { 65535 } else { 0 };
+                self.hist_meta[slot] = (cur + ((target - cur) >> 4)) as u16;
+                v = (v << 1) | bit;
+            }
+            top[pos] = v;
+        }
     }
 
     fn finish_symbol(&mut self, ctx: &[u64; NIN - 1], sym: u8) {
@@ -565,6 +896,15 @@ impl VoxelModel {
             for k in 0..GRAD_N {
                 st[GRAD_IN + k] = self.prob_input(GRAD_IN + k, ctx, prefix);
             }
+        }
+        if self.params.flags & FLAG_BLOCK_CLASS != 0 {
+            for k in 0..BC_N {
+                st[BC_IN + k] = self.prob_input(BC_IN + k, ctx, prefix);
+            }
+        }
+        if self.params.flags & FLAG_HIST != 0 {
+            st[HIST_IN] = self.prob_input(HIST_IN, ctx, prefix);
+            st[HIST_CLS_IN] = self.prob_input(HIST_CLS_IN, ctx, prefix);
         }
         if self.params.flags & FLAG_MATCH != 0 {
             st[MATCH_IN] = self.match_input(self.match_probe(ctx[MATCH_IN]), bitpos, prefix);
@@ -674,6 +1014,15 @@ impl VoxelModel {
                 self.train_prob(GRAD_IN + k, ctx, prefix, bit);
             }
         }
+        if self.params.flags & FLAG_BLOCK_CLASS != 0 {
+            for k in 0..BC_N {
+                self.train_prob(BC_IN + k, ctx, prefix, bit);
+            }
+        }
+        if self.params.flags & FLAG_HIST != 0 {
+            self.train_prob(HIST_IN, ctx, prefix, bit);
+            self.train_prob(HIST_CLS_IN, ctx, prefix, bit);
+        }
         if self.params.flags & FLAG_INDIRECT != 0 {
             let (i, tag) = self.tkey(IND_IN, ctx[IND_IN], prefix);
             let e = self.tables[IND_IN][i];
@@ -726,12 +1075,15 @@ impl VoxelModel {
     }
 
     /// Encode one section's local indices. The model persists across sections
-    /// in the chunk/region. `below_layer` is the top y=15 layer of the section
-    /// directly underneath, or `None` when the section has no such neighbour.
+    /// in the chunk/region. `palette_classes` maps local palette ids to their
+    /// block class (empty when `FLAG_BLOCK_CLASS` is off). `below_layer` is the
+    /// top y=15 layer of the section directly underneath, or `None` when the
+    /// section has no such neighbour.
     pub fn encode_section(
         &mut self,
         indices: &Section,
         palette_len: usize,
+        palette_classes: &[u8],
         below_layer: Option<&Layer>,
         enc: &mut RangeEncoder,
     ) {
@@ -739,6 +1091,16 @@ impl VoxelModel {
             self.reset_weights();
         }
         let palette_bucket = (palette_len as u64).min(255);
+        let hist_on = self.params.flags & FLAG_HIST != 0;
+        let mut hist_rank = [HIST_BUCKETS - 1; 256];
+        let hist = if hist_on {
+            let (top, top_len) = section_top(indices, palette_len);
+            rank_buckets(&top[..top_len], &mut hist_rank);
+            self.encode_hist_meta(&top[..top_len], enc);
+            Some(&hist_rank)
+        } else {
+            None
+        };
         for z in 0..SEC {
             for y in 0..SEC {
                 let mut run = 0u8;
@@ -773,12 +1135,21 @@ impl VoxelModel {
                         | (back as u64) << 24
                         | (run as u64) << 32
                         | (y as u64) << 40;
-                    let ctx = Self::contexts(&nb, palette_bucket, occ, indirect);
+                    let nclass = neighbour_class(left, below, back, run);
+                    let ctx = Self::contexts(
+                        &nb,
+                        palette_bucket,
+                        occ,
+                        indirect,
+                        palette_classes,
+                        hist,
+                        nclass,
+                    );
                     let apm_cls = (left == 0) as usize
                         | ((below == 0) as usize) << 1
                         | ((run > 0) as usize) << 2;
                     let sse1_cls = palette_bucket4(palette_len) * 4 + run_bucket(run);
-                    let sse2_cls = (y / 4) * 32 + neighbour_class(left, below, back, run);
+                    let sse2_cls = (y / 4) * 32 + nclass;
                     let mix_set = if self.params.flags & FLAG_CLASS_MIX != 0 {
                         apm_cls
                     } else {
@@ -810,6 +1181,7 @@ impl VoxelModel {
     pub fn decode_section(
         &mut self,
         palette_len: usize,
+        palette_classes: &[u8],
         below_layer: Option<&Layer>,
         dec: &mut crate::paq::RangeDecoder<'_>,
         out: &mut Section,
@@ -818,6 +1190,17 @@ impl VoxelModel {
             self.reset_weights();
         }
         let palette_bucket = (palette_len as u64).min(255);
+        let hist_on = self.params.flags & FLAG_HIST != 0;
+        let mut hist_rank = [HIST_BUCKETS - 1; 256];
+        let hist = if hist_on {
+            let top_len = palette_len.min(HIST_TOP);
+            let mut top = [0u8; HIST_TOP];
+            self.decode_hist_meta(dec, top_len, &mut top);
+            rank_buckets(&top[..top_len], &mut hist_rank);
+            Some(&hist_rank)
+        } else {
+            None
+        };
         for z in 0..SEC {
             for y in 0..SEC {
                 let mut run = 0u8;
@@ -851,12 +1234,21 @@ impl VoxelModel {
                         | (back as u64) << 24
                         | (run as u64) << 32
                         | (y as u64) << 40;
-                    let ctx = Self::contexts(&nb, palette_bucket, occ, indirect);
+                    let nclass = neighbour_class(left, below, back, run);
+                    let ctx = Self::contexts(
+                        &nb,
+                        palette_bucket,
+                        occ,
+                        indirect,
+                        palette_classes,
+                        hist,
+                        nclass,
+                    );
                     let apm_cls = (left == 0) as usize
                         | ((below == 0) as usize) << 1
                         | ((run > 0) as usize) << 2;
                     let sse1_cls = palette_bucket4(palette_len) * 4 + run_bucket(run);
-                    let sse2_cls = (y / 4) * 32 + neighbour_class(left, below, back, run);
+                    let sse2_cls = (y / 4) * 32 + nclass;
                     let mix_set = if self.params.flags & FLAG_CLASS_MIX != 0 {
                         apm_cls
                     } else {
@@ -1034,6 +1426,13 @@ mod tests {
         assert!(cfgs.iter().any(|p| p.flags & FLAG_MATCH != 0));
         assert!(cfgs.iter().any(|p| p.flags & FLAG_SSE2 != 0));
         assert!(cfgs.iter().any(|p| p.flags & FLAG_GRAD != 0));
+        assert!(cfgs.iter().any(|p| p.flags & FLAG_BLOCK_CLASS != 0));
+        assert!(cfgs.iter().any(|p| p.flags & FLAG_HIST != 0));
+        assert!(cfgs
+            .iter()
+            .any(|p| p.flags & FLAG_BLOCK_CLASS != 0 && p.flags & FLAG_HIST != 0));
+        assert!(cfgs.iter().any(|p| p.flags & FLAG_BLOCK_CLASS == 0));
+        assert!(cfgs.iter().any(|p| p.flags & FLAG_HIST == 0));
         assert!(cfgs.iter().any(|p| p.flags & CPU_ONLY_FLAGS == 0));
         assert_eq!(cfgs[0].ctx_mask, 0xFFFF);
     }
@@ -1045,13 +1444,73 @@ mod tests {
             ..VpaqParams::default()
         };
         assert!(gpu.gpu_compatible());
-        for f in [FLAG_MATCH, FLAG_SSE2, FLAG_GRAD, CPU_ONLY_FLAGS] {
+        for f in [
+            FLAG_MATCH,
+            FLAG_SSE2,
+            FLAG_GRAD,
+            FLAG_BLOCK_CLASS,
+            FLAG_HIST,
+            CPU_ONLY_FLAGS,
+        ] {
             let p = VpaqParams {
                 flags: DEFAULT_FLAGS | f,
                 ..VpaqParams::default()
             };
             assert!(!p.gpu_compatible(), "flag {f} must not be GPU-compatible");
         }
+    }
+
+    #[test]
+    fn block_classes_cover_representative_names() {
+        assert_eq!(block_class("minecraft:air"), CLASS_AIR);
+        assert_eq!(block_class("minecraft:cave_air"), CLASS_AIR);
+        assert_eq!(block_class("minecraft:stone"), CLASS_SOLID);
+        assert_eq!(block_class("minecraft:deepslate[axis=y]"), CLASS_SOLID);
+        assert_eq!(block_class("minecraft:water"), CLASS_LIQUID);
+        assert_eq!(block_class("minecraft:lava"), CLASS_LIQUID);
+        assert_eq!(block_class("minecraft:glass"), CLASS_TRANSPARENT);
+        assert_eq!(block_class("minecraft:tinted_glass"), CLASS_TRANSPARENT);
+        assert_eq!(block_class("minecraft:blue_ice"), CLASS_TRANSPARENT);
+        assert_eq!(block_class("minecraft:oak_log[axis=x]"), CLASS_FOLIAGE);
+        assert_eq!(block_class("minecraft:grass_block"), CLASS_FOLIAGE);
+        assert_eq!(block_class("minecraft:iron_ore"), CLASS_ORE);
+        assert_eq!(block_class("minecraft:stone_bricks"), CLASS_SOLID);
+        assert_eq!(block_class("minecraft:wool"), CLASS_OTHER);
+        // `stairs` contains `air` but is not air.
+        assert_ne!(block_class("minecraft:stone_stairs"), CLASS_AIR);
+    }
+
+    #[test]
+    fn histogram_buckets_follow_the_frequency_ranking() {
+        let mut sec = [0u8; VOL];
+        // Six indices with distinct counts summing to one section.
+        let plan = [
+            (3usize, 1300usize),
+            (2, 900),
+            (5, 700),
+            (1, 500),
+            (4, 400),
+            (0, 296),
+        ];
+        let mut at = 0usize;
+        for (v, n) in plan {
+            for _ in 0..n {
+                sec[at] = v as u8;
+                at += 1;
+            }
+        }
+        let (top, top_len) = section_top(&sec, 6);
+        assert_eq!(top_len, 6);
+        assert_eq!(&top[..top_len], &[3, 2, 5, 1, 4, 0]);
+        let mut rank = [HIST_BUCKETS - 1; 256];
+        rank_buckets(&top[..top_len], &mut rank);
+        assert_eq!(rank[3], 0);
+        assert_eq!(rank[2], 1);
+        assert_eq!(rank[5], 2);
+        assert_eq!(rank[1], 2);
+        assert_eq!(rank[4], 3);
+        assert_eq!(rank[0], 3);
+        assert_eq!(rank[6], HIST_BUCKETS - 1, "unused palette ids are other");
     }
 
     #[test]
@@ -1191,23 +1650,84 @@ mod tests {
                 table_shift: 1,
                 weight_shift: 13,
                 weight_init: 8192,
+                flags: DEFAULT_FLAGS | FLAG_BLOCK_CLASS,
+            },
+            VpaqParams {
+                table_bits: 14,
+                ctx_mask: 0xFFFF,
+                table_shift: 1,
+                weight_shift: 13,
+                weight_init: 8192,
+                flags: DEFAULT_FLAGS | FLAG_HIST,
+            },
+            VpaqParams {
+                table_bits: 14,
+                ctx_mask: 0xFFFF,
+                table_shift: 1,
+                weight_shift: 13,
+                weight_init: 8192,
+                flags: DEFAULT_FLAGS | FLAG_BLOCK_CLASS | FLAG_HIST,
+            },
+            VpaqParams {
+                table_bits: 14,
+                ctx_mask: 0xFFFF,
+                table_shift: 1,
+                weight_shift: 13,
+                weight_init: 8192,
                 flags: ALL_FLAGS,
             },
         ] {
             let mut m = VoxelModel::with_params(params);
             let mut enc = RangeEncoder::new();
+            let classes = [
+                CLASS_AIR,
+                CLASS_SOLID,
+                CLASS_SOLID,
+                CLASS_FOLIAGE,
+                CLASS_LIQUID,
+            ];
             for _ in 0..4 {
-                m.encode_section(&indices, 5, None, &mut enc);
+                m.encode_section(&indices, 5, &classes, None, &mut enc);
             }
             let bytes = enc.finish();
             let mut m = VoxelModel::with_params(params);
             let mut dec = RangeDecoder::new(&bytes);
             for _ in 0..4 {
                 let mut out = [0u8; VOL];
-                m.decode_section(5, None, &mut dec, &mut out);
+                m.decode_section(5, &classes, None, &mut dec, &mut out);
                 assert_eq!(out, indices, "params {params:?}");
             }
         }
+    }
+
+    #[test]
+    fn new_flags_change_the_stream() {
+        let indices = sample();
+        let classes = [
+            CLASS_AIR,
+            CLASS_SOLID,
+            CLASS_SOLID,
+            CLASS_FOLIAGE,
+            CLASS_LIQUID,
+        ];
+        let encode = |flags: u16| {
+            let mut m = VoxelModel::with_params(VpaqParams {
+                table_bits: 14,
+                flags,
+                ..VpaqParams::default()
+            });
+            let mut enc = RangeEncoder::new();
+            m.encode_section(&indices, 5, &classes, None, &mut enc);
+            enc.finish()
+        };
+        let base = encode(DEFAULT_FLAGS);
+        let bc = encode(DEFAULT_FLAGS | FLAG_BLOCK_CLASS);
+        let hist = encode(DEFAULT_FLAGS | FLAG_HIST);
+        let both = encode(DEFAULT_FLAGS | FLAG_BLOCK_CLASS | FLAG_HIST);
+        assert_ne!(base, bc, "block-class contexts must affect the model");
+        assert_ne!(base, hist, "histogram contexts must affect the model");
+        assert_ne!(bc, both, "histogram must affect a block-class model");
+        assert_ne!(hist, both, "block class must affect a histogram model");
     }
 
     #[test]
@@ -1223,26 +1743,33 @@ mod tests {
         assert_eq!(below[3 + SEC * 7], lower[idx(3, SEC - 1, 7)]);
 
         let params = VpaqParams::default();
+        let classes = [
+            CLASS_AIR,
+            CLASS_SOLID,
+            CLASS_SOLID,
+            CLASS_FOLIAGE,
+            CLASS_LIQUID,
+        ];
         let mut m = VoxelModel::with_params(params);
         let mut enc = RangeEncoder::new();
-        m.encode_section(&lower, 5, None, &mut enc);
-        m.encode_section(&upper, 5, Some(&below), &mut enc);
+        m.encode_section(&lower, 5, &classes, None, &mut enc);
+        m.encode_section(&upper, 5, &classes, Some(&below), &mut enc);
         let bytes = enc.finish();
 
         let mut m = VoxelModel::with_params(params);
         let mut dec = RangeDecoder::new(&bytes);
         let mut got_lower = [0u8; VOL];
-        m.decode_section(5, None, &mut dec, &mut got_lower);
+        m.decode_section(5, &classes, None, &mut dec, &mut got_lower);
         assert_eq!(got_lower, lower);
         let mut got_upper = [0u8; VOL];
-        m.decode_section(5, Some(&below), &mut dec, &mut got_upper);
+        m.decode_section(5, &classes, Some(&below), &mut dec, &mut got_upper);
         assert_eq!(got_upper, upper);
 
         // The carried layer must actually change the coded stream.
         let mut plain = VoxelModel::with_params(params);
         let mut plain_enc = RangeEncoder::new();
-        plain.encode_section(&lower, 5, None, &mut plain_enc);
-        plain.encode_section(&upper, 5, None, &mut plain_enc);
+        plain.encode_section(&lower, 5, &classes, None, &mut plain_enc);
+        plain.encode_section(&upper, 5, &classes, None, &mut plain_enc);
         assert_ne!(plain_enc.finish(), bytes);
     }
 }

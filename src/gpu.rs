@@ -431,7 +431,7 @@ fn validate_vpaq_gpu(p: &crate::vpaq::VpaqParams) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "voxel-PAQ flags {unsupported:#x} are CPU-only; the CUDA model does not implement match/SSE2/gradient yet"
+                "voxel-PAQ flags {unsupported:#x} are CPU-only; the CUDA model does not implement match/SSE2/gradient/block-class/histogram yet"
             ),
         ));
     }

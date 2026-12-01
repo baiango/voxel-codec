@@ -179,8 +179,8 @@ section is directly below it in the chunk, and is zero otherwise. The default is
 one model per Minecraft chunk. Sections with palettes above 256 entries stay
 raw, and their local indices are kept in `u8` buffers.
 
-Nine model switches are selectable through `flags` in `--vpaq-params`. The
-first six are implemented by both the CPU and CUDA models; the last three are
+Eleven model switches are selectable through `flags` in `--vpaq-params`. The
+first six are implemented by both the CPU and CUDA models; the last five are
 CPU-only until the CUDA kernels are ported:
 
 * `flags=1`: an SSE/APM stage after the mixer, conditioned on bit position and
@@ -215,8 +215,20 @@ CPU-only until the CUDA kernels are ported:
 * `flags=256`: four 3-D gradient/edge inputs: left-below, below-back,
   left+below-2*back, and the edge/neighbour class. Each has its own probability
   table and mixer input.
+* `flags=512`: block-class contexts. Every local palette id is classified as
+  air, solid/stone-like, liquid, transparent/glass, foliage/wood, ore/metal or
+  other from its block-state name; the classes of the left, below and back
+  voxels and their combination are four extra mixer inputs. The exact ids stay
+  available in all pre-existing contexts.
+* `flags=1024`: section-histogram contexts. The encoder counts local palette
+  index frequencies over the whole section and transmits the eight most
+  frequent ids before the section's voxel bits (the decoder cannot see the
+  section first). The already-decoded neighbours' rank buckets top-1/top-2/
+  top-4/top-8/other are two extra mixer inputs, the second combined with the
+  existing neighbour class. This is a section-level distribution, not another
+  copy of the neighbour ids.
 
-The three new flags are CPU-only. `--gpu-lib` with any of them returns a clear
+The five new flags are CPU-only. `--gpu-lib` with any of them returns a clear
 error before loading the CUDA library, and a GPU configuration search masks
 them out. An archive containing them is decoded on the CPU even when a CUDA
 library is configured, so the GPU can never emit a stream the CPU cannot match.
@@ -240,9 +252,9 @@ CUDA and CPU encoders produce byte-identical archives
 (`6e96df5a…9d2b36`). GPU decode of the fixed archive takes 32.7 s and the Rust
 decoder 67.9 s; both compare with **0 mismatches** over all 7,314 chunks. The
 16-config GPU queue search produces 13.61 MB in 153.1 s of search (288.1 s
-whole pack) and also verifies with 0 mismatches. v11 and v12 streams are not
-decodable by v13 (archive version 13); v13 widens the stored `flags` field to
-`u16` so the new model bits fit.
+whole pack) and also verifies with 0 mismatches. v13 and earlier streams are not
+decodable by v14 (archive version 14); the format still stores `flags` as
+`u16`, which is wide enough for the new model bits.
 
 The same model is ported to CUDA (`src/gpu.rs` + `gpu/paq_cuda.cu`) for both
 encode and decode.
@@ -269,6 +281,30 @@ winner. The best row was the existing model at `table_bits=15`: 1,427,561 B on
 `table_bits=17` default, 0 mismatches). That is a table-size effect, not a new
 model effect; the default stays at `table_bits=17` here to avoid changing an
 unrelated baseline from a single-world 0.04% result.
+
+#### Block-class and histogram benchmark (v14)
+
+Both new model families are opt-in and measured worse, so `DEFAULT_FLAGS`
+remains `60`. Measured on the same Apple M4 with `--threads 10`; every row
+decodes with **0 mismatches**. `bc=512`, `hist=1024`; the reference is the
+fixed default (`flags=60`, `table_bits=17`):
+
+| model | `r.0.0.mca` | r.0.0 encode / decode | full world | full encode / decode |
+|---|---:|---:|---:|---:|
+| default `flags=60` | 1,428,043 B | 8.5 s / 3.7 s | 13,552,616 B | 88.1 s / 34.7 s |
+| + block class (`flags=572`) | 1,430,827 B | 9.2 s / 4.0 s | 13,583,540 B | 89.0 s / 35.9 s |
+| + histogram (`flags=1084`) | 1,459,578 B | 9.1 s / 3.9 s | 13,864,741 B | 85.8 s / 34.2 s |
+| + both (`flags=1596`) | 1,462,598 B | 9.6 s / 4.4 s | 13,898,800 B | 91.3 s / 41.4 s |
+
+A 24-config search on `r.0.0.mca` covered `table_bits` 15--17,
+`table_shift` 1--2, both new flags and their combinations with APM, class
+mixer, match, two-stage SSE and gradient. No new-flag config beat the existing
+model; the best new-flag row was block class + `table_shift=2` at
+1,430,187 B. The search winner was the existing model at `table_bits=16`
+(1,427,504 B, 13,547,512 B on the full world, 8,104 B smaller than the
+`table_bits=17` default with 0 mismatches). As in the v13 search this is only
+a table-size effect, so the default is unchanged. The histogram side
+information costs about 3--4 bytes per section on this world.
 
 The CUDA configuration search is per unit: every searched chunk is tested with
 N configurations, and the winning configuration is stored for that chunk. The
@@ -340,7 +376,7 @@ per-job `atomicAdd` averaged 0.399 us and 0.0735% of aggregate GPU wall time.
 ## Archive format
 
 ```
-VOXC, version 13
+VOXC, version 14
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz
 vpaq params         count, then per model: table_bits, table_shift,
