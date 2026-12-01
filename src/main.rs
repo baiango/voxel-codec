@@ -299,9 +299,7 @@ fn main() -> ExitCode {
                 report(&s, opts);
                 write_csv(
                     &csv_path,
-                    &voxel_codec::csv::Record::from_stats(
-                        "pack", &input, Some(&out), opts, &s, 0,
-                    ),
+                    &voxel_codec::csv::Record::from_stats("pack", &input, Some(&out), opts, &s, 0),
                 );
             })
         }
@@ -321,7 +319,12 @@ fn main() -> ExitCode {
                 write_csv(
                     &csv_path,
                     &voxel_codec::csv::Record::from_stats(
-                        "unpack", &input, Some(&input), opts, &s, 0,
+                        "unpack",
+                        &input,
+                        Some(&input),
+                        opts,
+                        &s,
+                        0,
                     ),
                 );
             })

@@ -70,6 +70,7 @@ Options:
 | `--vpaq-search` | `0` disables; default 16 | configurations tested per chunk |
 | `--vpaq-search-units` | `0` (whole world) | optional chunk limit for the search |
 | `--vpaq-search-sched` | `queue` (default), `static` | global atomic job queue or old fixed chunk ranges |
+| `--vpaq-params` | `k=v,...` | set `table_bits`, `ctx_mask`, `table_shift`, `weight_shift`, `weight_init`, `flags` |
 | `--threads` | available cores (default), `0` = serial | CPU workers for **pack** and **unpack** |
 | `--csv` | path | append one CSV row per **pack**/**unpack**/**verify** run (also `VOXC_CSV`) |
 
@@ -178,8 +179,9 @@ section is directly below it in the chunk, and is zero otherwise. The default is
 one model per Minecraft chunk. Sections with palettes above 256 entries stay
 raw, and their local indices are kept in `u8` buffers.
 
-Six model switches are selectable through `flags` in `--vpaq-params`, and the
-CUDA search varies all of them:
+Nine model switches are selectable through `flags` in `--vpaq-params`. The
+first six are implemented by both the CPU and CUDA models; the last three are
+CPU-only until the CUDA kernels are ported:
 
 * `flags=1`: an SSE/APM stage after the mixer, conditioned on bit position and
   the empty/left/below/run class;
@@ -203,6 +205,21 @@ CUDA search varies all of them:
   except `y == 0`, where the carried cross-section below layer is used when
   available. The hash goes through a normal probability table and is an extra
   mixer input.
+* `flags=64`: a match model. An exact `(left, below, back, run)` pattern maps to
+  the symbol that followed it last time; a per-bit, per-hit-count probability
+  table turns that prediction into an extra mixer input. The prediction is
+  dropped for the rest of a symbol as soon as the coded prefix diverges.
+* `flags=128`: two extra adaptive SSE/APM stages after the mixer. The first is
+  selected by palette bucket and run bucket; the second by height bucket and a
+  neighbour class (empty left/below/back, run, edge/no-edge).
+* `flags=256`: four 3-D gradient/edge inputs: left-below, below-back,
+  left+below-2*back, and the edge/neighbour class. Each has its own probability
+  table and mixer input.
+
+The three new flags are CPU-only. `--gpu-lib` with any of them returns a clear
+error before loading the CUDA library, and a GPU configuration search masks
+them out. An archive containing them is decoded on the CPU even when a CUDA
+library is configured, so the GPU can never emit a stream the CPU cannot match.
 
 The default is `flags=60` (counts, tags, indirect and occupancy; no APM or
 class mixer, which both measured worse) and `table_shift=1`. When the count
@@ -223,11 +240,35 @@ CUDA and CPU encoders produce byte-identical archives
 (`6e96df5a…9d2b36`). GPU decode of the fixed archive takes 32.7 s and the Rust
 decoder 67.9 s; both compare with **0 mismatches** over all 7,314 chunks. The
 16-config GPU queue search produces 13.61 MB in 153.1 s of search (288.1 s
-whole pack) and also verifies with 0 mismatches. v11 streams are not decodable
-by v12 (archive version 12).
+whole pack) and also verifies with 0 mismatches. v11 and v12 streams are not
+decodable by v13 (archive version 13); v13 widens the stored `flags` field to
+`u16` so the new model bits fit.
 
 The same model is ported to CUDA (`src/gpu.rs` + `gpu/paq_cuda.cu`) for both
 encode and decode.
+
+#### CPU-only model benchmark (v13)
+
+Measured on the same Apple M4 with `--threads 10`; every row decodes with
+**0 mismatches**. The fixed default (`flags=60`, `table_bits=17`) is the
+13.55 MB reference. The new switches are opt-in because they do not beat it:
+
+| model | `r.0.0.mca` | region encode | region decode | full world | full encode |
+|---|---:|---:|---:|---:|---:|
+| default `flags=60` | 1,428,043 B | 8.8 s | 4.5 s | 13,552,616 B | 81.4 s |
+| + match (`flags=124`) | 1,429,261 B | 8.7 s | 3.7 s | 13,564,518 B | 130.5 s |
+| + two-stage SSE (`flags=188`) | 1,434,917 B | 10.9 s | 5.8 s | — | — |
+| + gradient (`flags=316`) | 1,430,349 B | 9.2 s | 4.1 s | — | — |
+| + match + gradient (`flags=380`) | 1,431,490 B | 9.3 s | 4.2 s | — | — |
+| all new flags (`flags=508`) | 1,438,092 B | 27.9 s | 10.7 s | — | — |
+
+A small CPU configuration search over table size 14--16, several new-flag
+combinations, `table_shift` 1--2 and `weight_shift` 12--13 found no new-flag
+winner. The best row was the existing model at `table_bits=15`: 1,427,561 B on
+`r.0.0.mca` and 13,547,576 B on the full world (5,040 B smaller than the
+`table_bits=17` default, 0 mismatches). That is a table-size effect, not a new
+model effect; the default stays at `table_bits=17` here to avoid changing an
+unrelated baseline from a single-world 0.04% result.
 
 The CUDA configuration search is per unit: every searched chunk is tested with
 N configurations, and the winning configuration is stored for that chunk. The
@@ -299,11 +340,11 @@ per-job `atomicAdd` averaged 0.399 us and 0.0735% of aggregate GPU wall time.
 ## Archive format
 
 ```
-VOXC, version 11
+VOXC, version 13
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz
 vpaq params         count, then per model: table_bits, table_shift,
-                    weight_shift, flags, ctx_mask u16, weight_init u16
+                    weight_shift, flags u16, ctx_mask u16, weight_init u16
 regions             x, z, 1024 timestamps, first chunk, chunk count
 chunks              local index, original compression, raw flag,
                     NBT length, skeleton length

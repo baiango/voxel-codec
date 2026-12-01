@@ -1902,9 +1902,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     #[cfg(feature = "cuda")]
     if scope == PaqScope::Chunk
         && std::env::var("VOXC_GPU_DECODE").as_deref() != Ok("0")
-        && vpaq_params
-            .iter()
-            .all(|p| p.flags & CPU_ONLY_FLAGS == 0)
+        && vpaq_params.iter().all(|p| p.flags & CPU_ONLY_FLAGS == 0)
     {
         // Archives that enable the CPU-only match/SSE2/gradient models are
         // decoded on the CPU even when a CUDA library is available.

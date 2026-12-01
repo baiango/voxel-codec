@@ -168,9 +168,7 @@ fn match_entry_count(e: u32) -> u8 {
 
 #[inline]
 fn make_match_entry(sym: u8, count: u8, tag: u32) -> u32 {
-    (sym as u32)
-        | ((count as u32 & MATCH_COUNT_MAX as u32) << 8)
-        | ((tag & TAG_MASK) << TAG_SHIFT)
+    (sym as u32) | ((count as u32 & MATCH_COUNT_MAX as u32) << 8) | ((tag & TAG_MASK) << TAG_SHIFT)
 }
 
 #[inline]
@@ -611,12 +609,7 @@ impl VoxelModel {
                 used: true,
             };
         }
-        Prediction {
-            p_mix,
-            st,
-            p,
-            apm,
-        }
+        Prediction { p_mix, st, p, apm }
     }
 
     /// Train one ordinary probability table entry: adapt with the count-rate
@@ -796,8 +789,8 @@ impl VoxelModel {
                     let mut prefix = 1u32;
                     for bitpos in 0..sym_bits {
                         let bit = (sym >> (sym_bits - 1 - bitpos)) & 1;
-                        let pred =
-                            self.predict(&ctx, bitpos, prefix, mix_set, apm_cls, sse1_cls, sse2_cls);
+                        let pred = self
+                            .predict(&ctx, bitpos, prefix, mix_set, apm_cls, sse1_cls, sse2_cls);
                         // RangeEncoder takes P(bit=0).
                         enc.encode(bit, 4096 - pred.p);
                         self.update(&ctx, bitpos, prefix, bit, pred, mix_set);
@@ -873,8 +866,8 @@ impl VoxelModel {
                     let mut sym = 0u8;
                     let sym_bits = 8usize;
                     for bitpos in 0..sym_bits {
-                        let pred =
-                            self.predict(&ctx, bitpos, prefix, mix_set, apm_cls, sse1_cls, sse2_cls);
+                        let pred = self
+                            .predict(&ctx, bitpos, prefix, mix_set, apm_cls, sse1_cls, sse2_cls);
                         let bit = dec.decode(4096 - pred.p);
                         self.update(&ctx, bitpos, prefix, bit, pred, mix_set);
                         sym = (sym << 1) | bit;
