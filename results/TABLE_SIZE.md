@@ -43,6 +43,24 @@ CUDA decode drops **39%** (15.05 -> 9.05 s) from 2^17 to 2^12/2^13. The model
 tables are the reset target and the residency limit: 18 tables x entries x 4 B,
 so 2^17 costs 9.44 MB per chunk, 2^13 costs 0.59 MB.
 
+## Below 2^12 (CPU size, GPU decode time)
+
+CPU and GPU archives are byte-identical, so size comes from the CPU sweep and
+the GPU sweep only contributes timing.
+
+| table | archive bytes | vs 2^17 | GPU encode | GPU decode |
+|---:|---:|---:|---:|---:|
+| 2^8 | 1,155,169 | +48,529 | - | - |
+| 2^9 | 1,132,637 | +26,077 | - | - |
+| 2^10 | 1,118,239 | +11,599 | 16.37 s | **8.83 s** |
+| 2^11 | 1,111,421 | +4,781 | 16.31 s | 8.98 s |
+| 2^12 | 1,106,393 | -247 | 16.47 s | 9.08 s |
+| 2^13 | 1,105,913 | -727 | 16.50 s | 9.13 s |
+| 2^17 | 1,106,640 | 0 | 22.62 s | 15.05 s |
+
+Decode is flat below 2^12: 8.83 s at 2^10 vs 9.08 s at 2^12, while the archive
+costs 11.6 KB more. The knee is 2^12-2^13.
+
 ## Conclusion
 
 2^13 is the best measured default on both axes here: smallest archive, fastest
