@@ -71,6 +71,7 @@ Options:
 | `--vpaq-search-units` | `0` (whole world) | optional chunk limit for the search |
 | `--vpaq-search-sched` | `queue` (default), `static` | global atomic job queue or old fixed chunk ranges |
 | `--threads` | available cores (default), `0` = serial | CPU workers for **pack** and **unpack** |
+| `--csv` | path | append one CSV row per **pack**/**unpack**/**verify** run (also `VOXC_CSV`) |
 
 `pack` also accepts a single `.mca`; it just produces a one-region archive.
 `stat <dir>` prints the uncompressed/on-disk baseline without packing.
@@ -84,6 +85,13 @@ atomic index and every result is stored in its archive-order slot, so
 decompressing `.mca` files, rebuilding `.mca` files on unpack, and the CPU part
 of the GPU path use the same worker pool. `--threads` does not change the CUDA
 launch or search scheduling.
+
+`--csv <path>` (or `VOXC_CSV`) appends one instrumentation row per successful
+**pack**, **unpack**, or **verify** run. A header is written when the file is
+new, and existing rows are never truncated, so many runs can share one file.
+Rows record the command, input/archive, scope, threads, GPU devices, search
+scheduling, model flags and table parameters, sizes, timings, search work, and
+the verify mismatch count. The normal terminal output is unchanged.
 
 ## Measured on `New World`
 

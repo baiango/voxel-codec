@@ -1,0 +1,273 @@
+//! CSV instrumentation for pack/unpack/verify runs.
+//!
+//! One row is appended per successful run. The header is written only when the
+//! target file is new (or empty), so a benchmark script can point many runs at
+//! the same file. The normal human-readable output is unaffected.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::codec::{Options, PaqScope, Stats, VerifyReport};
+use crate::vpaq::VpaqParams;
+
+/// Column order is stable: append new columns at the end, never reorder.
+pub const HEADER: &str = "timestamp,command,input,archive,scope,threads,\
+gpu_devices,worker_sched,search_configs,search_units,seed,model_flags,\
+table_bits,ctx_mask,table_shift,weight_shift,weight_init,chunks,nbt_bytes,\
+archive_bytes,encode_ms,decode_ms,search_ms,config_chunk_tests,mismatches";
+
+/// Scalar measurements shared by the three instrumented commands.
+#[derive(Clone, Debug, Default)]
+pub struct Metrics {
+    pub chunks: usize,
+    pub nbt_bytes: usize,
+    pub archive_bytes: usize,
+    pub encode_ms: f64,
+    pub decode_ms: f64,
+    pub search_ms: f64,
+    pub config_chunk_tests: u64,
+    pub mismatches: usize,
+    pub search_configs: u32,
+    pub search_units: usize,
+    pub search_seed: u64,
+    pub gpu_devices: usize,
+    pub vpaq_params: Option<VpaqParams>,
+}
+
+impl Metrics {
+    pub fn from_stats(s: &Stats, mismatches: usize) -> Self {
+        Metrics {
+            chunks: s.chunks,
+            nbt_bytes: s.nbt_bytes,
+            archive_bytes: s.archive_bytes,
+            encode_ms: s.encode_ms,
+            decode_ms: s.decode_ms,
+            search_ms: s.search_ms,
+            config_chunk_tests: s.config_chunk_tests,
+            mismatches,
+            search_configs: s.search_configs,
+            search_units: s.search_units,
+            search_seed: s.search_seed,
+            gpu_devices: s.gpu_devices,
+            vpaq_params: s.vpaq_params,
+        }
+    }
+
+    pub fn from_verify(r: &VerifyReport) -> Self {
+        Metrics {
+            chunks: r.chunks,
+            nbt_bytes: r.nbt_bytes,
+            archive_bytes: r.archive_bytes,
+            encode_ms: r.encode_ms,
+            decode_ms: r.decode_ms,
+            search_ms: r.search_ms,
+            config_chunk_tests: r.config_chunk_tests,
+            mismatches: r.mismatches,
+            search_configs: r.search_configs,
+            search_units: r.search_units,
+            search_seed: r.search_seed,
+            gpu_devices: r.gpu_devices,
+            vpaq_params: r.vpaq_params,
+        }
+    }
+}
+
+/// Everything needed to format one CSV row.
+pub struct Record<'a> {
+    pub command: &'a str,
+    pub input: &'a Path,
+    /// Archive written (pack) or read (unpack). `None` for verify, whose
+    /// archive is a temporary file.
+    pub archive: Option<&'a Path>,
+    pub opts: Options,
+    pub metrics: Metrics,
+}
+
+impl<'a> Record<'a> {
+    pub fn from_stats(
+        command: &'a str,
+        input: &'a Path,
+        archive: Option<&'a Path>,
+        opts: Options,
+        stats: &Stats,
+        mismatches: usize,
+    ) -> Self {
+        Record {
+            command,
+            input,
+            archive,
+            opts,
+            metrics: Metrics::from_stats(stats, mismatches),
+        }
+    }
+
+    pub fn from_verify(
+        command: &'a str,
+        input: &'a Path,
+        opts: Options,
+        report: &VerifyReport,
+    ) -> Self {
+        Record {
+            command,
+            input,
+            archive: None,
+            opts,
+            metrics: Metrics::from_verify(report),
+        }
+    }
+}
+
+fn effective_threads(opts: Options) -> usize {
+    if opts.threads == 0 {
+        1
+    } else {
+        opts.threads
+            .min(std::thread::available_parallelism().map_or(1, |n| n.get()))
+    }
+}
+
+fn scope_name(scope: PaqScope) -> &'static str {
+    match scope {
+        PaqScope::Chunk => "chunk",
+        PaqScope::Region => "region",
+    }
+}
+
+/// Quote a field if it contains a comma, quote, CR or LF. Quotes are doubled.
+fn escape(field: &str) -> String {
+    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+fn field(out: &mut String, value: &str) {
+    out.push_str(&escape(value));
+    out.push(',');
+}
+
+fn field_num(out: &mut String, value: impl std::fmt::Display) {
+    out.push_str(&value.to_string());
+    out.push(',');
+}
+
+/// Format one data row, without the trailing newline.
+pub fn format_row(rec: &Record<'_>) -> String {
+    let m = &rec.metrics;
+    let p = m.vpaq_params.unwrap_or(rec.opts.vpaq_params);
+    let gpu_devices = if m.gpu_devices == 0 {
+        "0".to_string()
+    } else {
+        format!("1:{}", m.gpu_devices)
+    };
+    let mut s = String::with_capacity(256);
+    field(&mut s, &timestamp_now());
+    field(&mut s, rec.command);
+    field(&mut s, &rec.input.to_string_lossy());
+    field(
+        &mut s,
+        &rec.archive
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+    );
+    field(&mut s, scope_name(rec.opts.paq_scope));
+    field_num(&mut s, effective_threads(rec.opts));
+    field(&mut s, &gpu_devices);
+    field(&mut s, rec.opts.vpaq_search_sched.name());
+    field_num(&mut s, m.search_configs);
+    field_num(&mut s, m.search_units);
+    field_num(&mut s, m.search_seed);
+    field_num(&mut s, p.flags);
+    field_num(&mut s, p.table_bits);
+    field(&mut s, &format!("0x{:04x}", p.ctx_mask));
+    field_num(&mut s, p.table_shift);
+    field_num(&mut s, p.weight_shift);
+    field_num(&mut s, p.weight_init);
+    field_num(&mut s, m.chunks);
+    field_num(&mut s, m.nbt_bytes);
+    field_num(&mut s, m.archive_bytes);
+    field_num(&mut s, format!("{:.3}", m.encode_ms));
+    field_num(&mut s, format!("{:.3}", m.decode_ms));
+    field_num(&mut s, format!("{:.3}", m.search_ms));
+    field_num(&mut s, m.config_chunk_tests);
+    // The last field intentionally has no trailing comma.
+    s.push_str(&m.mismatches.to_string());
+    s
+}
+
+/// Append one row, creating the file and writing the header when needed.
+/// Uses append mode and a single `write_all`, so concurrent writers never
+/// truncate each other's rows.
+pub fn append(path: &Path, rec: &Record<'_>) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut buf = String::new();
+    if file.metadata()?.len() == 0 {
+        buf.push_str(HEADER);
+        buf.push('\n');
+    }
+    buf.push_str(&format_row(rec));
+    buf.push('\n');
+    file.write_all(buf.as_bytes())?;
+    file.flush()
+}
+
+/// RFC3339 UTC timestamp, e.g. `2026-12-01T08:26:00Z`.
+fn timestamp_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format_epoch(secs)
+}
+
+fn format_epoch(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Howard Hinnant's `civil_from_days` (days since 1970-01-01).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epoch_formatting() {
+        assert_eq!(format_epoch(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_epoch(1_700_000_000), "2023-11-14T22:13:20Z");
+    }
+
+    #[test]
+    fn escapes_csv_fields() {
+        assert_eq!(escape("plain"), "plain");
+        assert_eq!(escape("a,b"), "\"a,b\"");
+        assert_eq!(escape("say \"hi\""), "\"say \"\"hi\"\"\"");
+    }
+}

@@ -1,4 +1,5 @@
 pub mod codec;
+pub mod csv;
 #[cfg(feature = "cuda")]
 pub mod gpu;
 pub mod greedy;

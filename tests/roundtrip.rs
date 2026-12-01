@@ -1,9 +1,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use voxel_codec::codec::{self, Options, PaqScope, SkeletonCoder};
+use voxel_codec::codec::{self, Options, PaqScope, SearchSched, SkeletonCoder};
 use voxel_codec::nbt::{self, Document, Tag, TAG_COMPOUND};
 use voxel_codec::region::{self, Header, OutChunk};
+use voxel_codec::vpaq::{VpaqParams, DEFAULT_FLAGS, FLAG_GRAD, FLAG_MATCH, FLAG_SSE2};
 
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("voxel-codec-test-{}-{name}", std::process::id()));
@@ -289,4 +290,74 @@ fn vpaq_archive_round_trips_a_synthetic_world() {
         assert_eq!(a.chunks[0].nbt, nbt);
         assert_eq!(b.chunks[0].nbt, nbt);
     }
+}
+
+#[test]
+fn new_cpu_models_round_trip_through_the_archive() {
+    let dir = tmp("new-models-in");
+    let nbt = adjacent_chunk_nbt();
+    write_region(&dir.join("r.0.0.mca"), 4242, &nbt);
+
+    for (name, extra) in [
+        ("match", FLAG_MATCH),
+        ("sse2", FLAG_SSE2),
+        ("grad", FLAG_GRAD),
+        ("all", FLAG_MATCH | FLAG_SSE2 | FLAG_GRAD),
+    ] {
+        let params = VpaqParams {
+            table_bits: 15,
+            ctx_mask: 0xFFFF,
+            table_shift: 1,
+            weight_shift: 13,
+            weight_init: 8192,
+            flags: DEFAULT_FLAGS | extra,
+        };
+        let archive = dir.join(format!("{name}.voxc"));
+        let out = tmp(&format!("new-models-out-{name}"));
+        let opts = Options {
+            paq_scope: PaqScope::Chunk,
+            skeleton: SkeletonCoder::Zlib,
+            gpu: false,
+            vpaq_params: params,
+            vpaq_search: 0,
+            vpaq_search_chunks: 0,
+            vpaq_search_sched: SearchSched::Queue,
+            threads: 0,
+        };
+        let packed = codec::pack(&dir, &archive, opts).unwrap();
+        assert_eq!(packed.vpaq_params.unwrap().flags, params.flags);
+        codec::unpack(&archive, &out, opts).unwrap();
+        let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
+        assert_eq!(back.chunks.len(), 1, "{name}");
+        assert_eq!(back.chunks[0].nbt, nbt, "{name}");
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn gpu_path_rejects_cpu_only_flags_before_loading_a_library() {
+    let dir = tmp("gpu-flags-in");
+    let nbt = chunk_nbt();
+    write_region(&dir.join("r.0.0.mca"), 1, &nbt);
+    let opts = Options {
+        paq_scope: PaqScope::Chunk,
+        skeleton: SkeletonCoder::Zlib,
+        gpu: true,
+        vpaq_params: VpaqParams {
+            flags: DEFAULT_FLAGS | FLAG_MATCH,
+            ..VpaqParams::default()
+        },
+        vpaq_search: 0,
+        vpaq_search_chunks: 0,
+        vpaq_search_sched: SearchSched::Queue,
+        threads: 0,
+    };
+    let err = match codec::pack(&dir, &dir.join("gpu.voxc"), opts) {
+        Ok(_) => panic!("GPU pack accepted CPU-only model flags"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("CPU-only"),
+        "unexpected error: {err}"
+    );
 }

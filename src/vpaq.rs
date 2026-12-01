@@ -15,14 +15,20 @@ use crate::greedy::{idx, SEC, VOL};
 use crate::paq::{squash, stretch, RangeEncoder};
 
 /// Inputs of the mixer: sixteen voxel contexts, the 2x2x2 occupancy model, the
-/// indirect bit-history model, and the bias.
-pub const NIN: usize = 19;
+/// indirect bit-history model, four 3-D gradient/edge contexts, the match
+/// model's prediction, and the bias.
+pub const NIN: usize = 24;
 /// Number of ordinary voxel contexts; `ctx_mask` only selects these.
 pub const NCTX: usize = 16;
 /// Input and table index of the 2x2x2 occupancy model (flag bit 5).
 const OCC_IN: usize = NCTX;
 /// Input and table index of the indirect bit-history model (flag bit 4).
 const IND_IN: usize = NCTX + 1;
+/// First of four gradient/edge model inputs (flag bit 8).
+const GRAD_IN: usize = NCTX + 2;
+const GRAD_N: usize = 4;
+/// Match-model mixer input (flag bit 6). Its prediction has no ordinary table.
+const MATCH_IN: usize = GRAD_IN + GRAD_N;
 pub const MAX_TBITS: u8 = 18;
 pub const LAYER: usize = SEC * SEC;
 pub type Section = [u8; VOL];
@@ -31,22 +37,47 @@ const CTX_BITS: u16 = 0xFFFF;
 const MIX_SETS: usize = 8;
 const APM_CTX: usize = 8;
 const APM_NODES: usize = 33;
+/// Palette bucket (4) x run bucket (4) for the first SSE stage.
+const SSE1_CTX: usize = 4 * 4;
+/// Height bucket (4) x neighbour class (32) for the second SSE stage.
+const SSE2_CTX: usize = 4 * 32;
+const MATCH_BUCKETS: usize = 4;
 
-/// `flags` bits. Bit 0 and 1 are the older APM/class-mixer switches; bits 2..5
-/// are the adaptive-rate, hash-tag, indirect and occupancy models.
-pub const FLAG_APM: u8 = 1;
-pub const FLAG_CLASS_MIX: u8 = 2;
-pub const FLAG_COUNT: u8 = 4;
-pub const FLAG_TAG: u8 = 8;
-pub const FLAG_INDIRECT: u8 = 16;
-pub const FLAG_OCC: u8 = 32;
-/// All model switches packed together.
-pub const ALL_FLAGS: u8 =
-    FLAG_APM | FLAG_CLASS_MIX | FLAG_COUNT | FLAG_TAG | FLAG_INDIRECT | FLAG_OCC;
+/// `flags` bits. Bits 0..5 are the original APM, class-mixer, adaptive-rate,
+/// hash-tag, indirect and occupancy switches. Bits 6..8 add the match model,
+/// the two-stage SSE and the 3-D gradient contexts. The flags field is 16-bit so
+/// the original values keep their meaning.
+pub const FLAG_APM: u16 = 1;
+pub const FLAG_CLASS_MIX: u16 = 2;
+pub const FLAG_COUNT: u16 = 4;
+pub const FLAG_TAG: u16 = 8;
+pub const FLAG_INDIRECT: u16 = 16;
+pub const FLAG_OCC: u16 = 32;
+/// Match model: remember the symbol after the last identical
+/// (left, below, back, run) neighbour pattern.
+pub const FLAG_MATCH: u16 = 64;
+/// Two-stage SSE/APM refinement of the mixer probability.
+pub const FLAG_SSE2: u16 = 128;
+/// 3-D gradient and edge contexts as extra mixer inputs.
+pub const FLAG_GRAD: u16 = 256;
+/// Every model switch the CPU implementation understands.
+pub const ALL_FLAGS: u16 = FLAG_APM
+    | FLAG_CLASS_MIX
+    | FLAG_COUNT
+    | FLAG_TAG
+    | FLAG_INDIRECT
+    | FLAG_OCC
+    | FLAG_MATCH
+    | FLAG_SSE2
+    | FLAG_GRAD;
+/// The CUDA model implements only the original six switches. A flag in this set
+/// must never be handed to the GPU encoder or decoder.
+pub const CPU_ONLY_FLAGS: u16 = FLAG_MATCH | FLAG_SSE2 | FLAG_GRAD;
 /// Model switches used by the default archive and as the search baseline. The
 /// APM stage and the class-mixer weights were measured to lose on this data, so
-/// they stay available to the search but are not on by default.
-pub const DEFAULT_FLAGS: u8 = FLAG_COUNT | FLAG_TAG | FLAG_INDIRECT | FLAG_OCC;
+/// they stay available to the search but are not on by default. The newer
+/// models are also opt-in until a full-world benchmark proves they help.
+pub const DEFAULT_FLAGS: u16 = FLAG_COUNT | FLAG_TAG | FLAG_INDIRECT | FLAG_OCC;
 
 /// A context-table entry is one `u32`: probability in the low 16 bits, a
 /// 4-bit observation count in bits 16..20, and a 12-bit hash tag in the top
@@ -121,6 +152,83 @@ fn state_entry(state: u8, tag: u32) -> u32 {
     (state as u32) | ((tag & TAG_MASK) << TAG_SHIFT)
 }
 
+/// Match-table entry: predicted symbol in the low byte, a 4-bit hit count, and
+/// the same 12-bit hash tag used by the probability tables.
+const MATCH_COUNT_MAX: u8 = 15;
+
+#[inline]
+fn match_entry_sym(e: u32) -> u8 {
+    e as u8
+}
+
+#[inline]
+fn match_entry_count(e: u32) -> u8 {
+    ((e >> 8) & MATCH_COUNT_MAX as u32) as u8
+}
+
+#[inline]
+fn make_match_entry(sym: u8, count: u8, tag: u32) -> u32 {
+    (sym as u32)
+        | ((count as u32 & MATCH_COUNT_MAX as u32) << 8)
+        | ((tag & TAG_MASK) << TAG_SHIFT)
+}
+
+#[inline]
+fn match_bucket(count: u8) -> usize {
+    match count {
+        0 => 0,
+        1..=2 => 1,
+        3..=7 => 2,
+        _ => 3,
+    }
+}
+
+/// Value of the already-decoded high bits of the predicted symbol, and the next
+/// bit, or `None` when the coded prefix has diverged from the prediction.
+#[inline]
+fn match_bit(sym: u8, bitpos: usize, prefix: u32) -> Option<u8> {
+    let decoded = prefix & ((1u32 << bitpos) - 1);
+    let high = (sym as u32) >> (8 - bitpos);
+    if decoded != high {
+        return None;
+    }
+    Some((sym >> (7 - bitpos)) & 1)
+}
+
+/// Quantise a palette length for the first SSE stage.
+#[inline]
+fn palette_bucket4(palette_len: usize) -> usize {
+    match palette_len {
+        0..=3 => 0,
+        4..=8 => 1,
+        9..=16 => 2,
+        _ => 3,
+    }
+}
+
+#[inline]
+fn run_bucket(run: u8) -> usize {
+    match run {
+        0 => 0,
+        1 => 1,
+        2..=3 => 2,
+        _ => 3,
+    }
+}
+
+/// Neighbour class used by the second SSE stage and available to the gradient
+/// models: empty left/below/back, a positive run, and edge/no-edge (the three
+/// neighbours are not all equal).
+#[inline]
+fn neighbour_class(left: u8, below: u8, back: u8, run: u8) -> usize {
+    let edge = (left != below || below != back) as usize;
+    (left == 0) as usize
+        | ((below == 0) as usize) << 1
+        | ((back == 0) as usize) << 2
+        | ((run > 0) as usize) << 3
+        | edge << 4
+}
+
 /// Occupancy of the 2x2x2 block `{x-1,x} x {y-1,y} x {z-1,z}`: one bit per
 /// already-decoded cell, set when the cell is not air (local index 0). The cell
 /// being coded is not decoded yet, so its slot (bit 0) stays 0. Cells outside
@@ -172,8 +280,12 @@ pub struct VpaqParams {
     /// the left/below/run class instead of one shared set per bit position.
     /// Bit 2: count-dependent learning rate. Bit 3: hash-tag collision checks
     /// (a mismatching slot is reset before it is trained). Bit 4: indirect
-    /// bit-history mixer input. Bit 5: 2x2x2 occupancy mixer input.
-    pub flags: u8,
+    /// bit-history mixer input. Bit 5: 2x2x2 occupancy mixer input. Bit 6:
+    /// match model over the (left, below, back, run) pattern. Bit 7: two-stage
+    /// SSE/APM refinement. Bit 8: 3-D gradient and edge contexts.
+    ///
+    /// Bits 6..8 are CPU-only until the CUDA kernels implement them.
+    pub flags: u16,
 }
 
 impl Default for VpaqParams {
@@ -201,18 +313,70 @@ impl VpaqParams {
             && (1..=(1 << 22)).contains(&self.weight_init)
             && self.flags & !ALL_FLAGS == 0
     }
+
+    /// True when every enabled model is implemented by the CUDA kernels.
+    pub fn gpu_compatible(&self) -> bool {
+        self.flags & CPU_ONLY_FLAGS == 0
+    }
 }
 
 pub struct VoxelModel {
     params: VpaqParams,
     tmask: u64,
-    /// Tables 0..16 are ordinary probability entries, table `IND_IN` holds the
-    /// indirect model's bit-history states. All share the same hash/tag layout.
+    /// Tables 0..NIN-1 are ordinary probability entries; table `IND_IN` holds
+    /// the indirect model's bit-history states. `MATCH_IN`'s slot is unused
+    /// because the match model has its own symbol table.
     tables: Vec<Vec<u32>>,
     /// Shared indirect map: `(bit position, state) -> probability`, 16-bit.
     iprob: Vec<u16>,
     weights: Vec<[i32; NIN]>,
     apm: Vec<u16>,
+    /// Two independent SSE stages; each has its own (context, curve) table.
+    sse1: Vec<u16>,
+    sse2: Vec<u16>,
+    /// (left, below, back, run) pattern -> last following symbol and hit count.
+    match_table: Vec<u32>,
+    /// `(bit position, predicted bit, hit bucket) -> probability`.
+    match_prob: Vec<u16>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ApmPick {
+    base: usize,
+    i: usize,
+    wt: i32,
+    used: bool,
+}
+
+struct Prediction {
+    p_mix: i32,
+    st: [i32; NIN],
+    p: i32,
+    apm: [ApmPick; 3],
+}
+
+#[inline]
+fn init_apm(len: usize) -> Vec<u16> {
+    let mut v = vec![0u16; len];
+    for chunk in v.chunks_mut(APM_NODES) {
+        for (j, slot) in chunk.iter_mut().enumerate() {
+            let x = -2048 + (j as i32) * 128;
+            *slot = (squash(x) as u16) << 4;
+        }
+    }
+    v
+}
+
+#[inline]
+fn apm_refine(table: &[u16], base: usize, p: i32) -> (i32, usize, i32) {
+    let s = stretch(p);
+    let t = ((s + 2048) * 32) as usize;
+    let i = t >> 12;
+    let wt = (t & 4095) as i32;
+    let p0 = (table[base + i] as i32) >> 4;
+    let p1 = (table[base + i + 1] as i32) >> 4;
+    let out = ((p0 * (4096 - wt) + p1 * wt) >> 12).clamp(1, 4095);
+    (out, i, wt)
 }
 
 impl VoxelModel {
@@ -229,19 +393,22 @@ impl VoxelModel {
             iprob: vec![PROB_INIT as u16; 8 * 256],
             weights: vec![[0; NIN]; 8 * MIX_SETS],
             apm: Vec::new(),
+            sse1: Vec::new(),
+            sse2: Vec::new(),
+            match_table: Vec::new(),
+            match_prob: Vec::new(),
         };
         m.tables[IND_IN].fill(FRESH_STATE as u32);
-        if params.flags & 1 != 0 {
-            m.apm = vec![0u16; 8 * APM_CTX * APM_NODES];
-            for bitpos in 0..8 {
-                for cls in 0..APM_CTX {
-                    for j in 0..APM_NODES {
-                        let x = -2048 + (j as i32) * 128;
-                        let p = squash(x) as u16;
-                        m.apm[(bitpos * APM_CTX + cls) * APM_NODES + j] = p << 4;
-                    }
-                }
-            }
+        if params.flags & FLAG_APM != 0 {
+            m.apm = init_apm(8 * APM_CTX * APM_NODES);
+        }
+        if params.flags & FLAG_SSE2 != 0 {
+            m.sse1 = init_apm(8 * SSE1_CTX * APM_NODES);
+            m.sse2 = init_apm(8 * SSE2_CTX * APM_NODES);
+        }
+        if params.flags & FLAG_MATCH != 0 {
+            m.match_table = vec![0u32; size];
+            m.match_prob = vec![PROB_INIT as u16; 8 * 2 * MATCH_BUCKETS];
         }
         m
     }
@@ -276,26 +443,76 @@ impl VoxelModel {
         let left = nb.left as u64;
         let below = nb.below as u64;
         let back = nb.back as u64;
-        [
-            palette_bucket,
-            left,
-            below,
-            back,
-            left | below << 8 | back << 16,
-            left | below << 8 | nb.run as u64,
-            left | below << 8,
-            below | back << 8,
-            left | (nb.run as u64) << 8,
-            nb.y as u64,
-            nb.y as u64 | palette_bucket << 8,
-            nb.left2 as u64,
-            nb.below2 as u64,
-            nb.back2 as u64,
-            nb.diag as u64,
-            left | back << 8,
-            occ,
-            indirect,
-        ]
+        let mut c = [0u64; NIN - 1];
+        c[0] = palette_bucket;
+        c[1] = left;
+        c[2] = below;
+        c[3] = back;
+        c[4] = left | below << 8 | back << 16;
+        c[5] = left | below << 8 | nb.run as u64;
+        c[6] = left | below << 8;
+        c[7] = below | back << 8;
+        c[8] = left | (nb.run as u64) << 8;
+        c[9] = nb.y as u64;
+        c[10] = nb.y as u64 | palette_bucket << 8;
+        c[11] = nb.left2 as u64;
+        c[12] = nb.below2 as u64;
+        c[13] = nb.back2 as u64;
+        c[14] = nb.diag as u64;
+        c[15] = left | back << 8;
+        c[OCC_IN] = occ;
+        c[IND_IN] = indirect;
+        // Signed 3-D gradients. Wrapping is deliberate: the context hash only
+        // needs the difference pattern, not an arithmetic value.
+        c[GRAD_IN] = (nb.left.wrapping_sub(nb.below)) as u64;
+        c[GRAD_IN + 1] = (nb.below.wrapping_sub(nb.back)) as u64;
+        c[GRAD_IN + 2] = (nb.left as i64 + nb.below as i64 - 2 * nb.back as i64) as u64;
+        c[GRAD_IN + 3] = neighbour_class(nb.left, nb.below, nb.back, nb.run) as u64;
+        // Exact pattern for the match model.
+        c[MATCH_IN] = left | below << 8 | back << 16 | (nb.run as u64) << 24;
+        c
+    }
+
+    #[inline]
+    fn match_probe(&self, pattern: u64) -> Option<(u8, usize)> {
+        if self.params.flags & FLAG_MATCH == 0 {
+            return None;
+        }
+        let (i, tag) = self.tkey(MATCH_IN, pattern, 0);
+        let e = self.match_table[i];
+        let count = match_entry_count(e);
+        if count == 0 || entry_tag(e) != tag {
+            return None;
+        }
+        Some((match_entry_sym(e), match_bucket(count)))
+    }
+
+    #[inline]
+    fn match_input(&self, pred: Option<(u8, usize)>, bitpos: usize, prefix: u32) -> i32 {
+        let Some((sym, bucket)) = pred else {
+            return 0;
+        };
+        let Some(bit) = match_bit(sym, bitpos, prefix) else {
+            return 0;
+        };
+        let slot = (bitpos * 2 + bit as usize) * MATCH_BUCKETS + bucket;
+        let p = ((self.match_prob[slot] as i32) >> 4).clamp(1, 4095);
+        stretch(p)
+    }
+
+    fn finish_symbol(&mut self, ctx: &[u64; NIN - 1], sym: u8) {
+        if self.params.flags & FLAG_MATCH == 0 {
+            return;
+        }
+        let (i, tag) = self.tkey(MATCH_IN, ctx[MATCH_IN], 0);
+        let e = self.match_table[i];
+        let same = match_entry_count(e) != 0 && entry_tag(e) == tag && match_entry_sym(e) == sym;
+        let count = if same {
+            match_entry_count(e).saturating_add(1).min(MATCH_COUNT_MAX)
+        } else {
+            1
+        };
+        self.match_table[i] = make_match_entry(sym, count, tag);
     }
 
     #[inline]
@@ -330,7 +547,9 @@ impl VoxelModel {
         prefix: u32,
         mix_set: usize,
         apm_cls: usize,
-    ) -> (i32, [i32; NIN], i32, usize, i32) {
+        sse1_cls: usize,
+        sse2_cls: usize,
+    ) -> Prediction {
         let mut st = [0i32; NIN];
         for k in 0..NCTX {
             if self.params.ctx_mask & (1 << k) == 0 {
@@ -344,6 +563,14 @@ impl VoxelModel {
         if self.params.flags & FLAG_INDIRECT != 0 {
             st[IND_IN] = self.indirect_input(ctx, bitpos, prefix);
         }
+        if self.params.flags & FLAG_GRAD != 0 {
+            for k in 0..GRAD_N {
+                st[GRAD_IN + k] = self.prob_input(GRAD_IN + k, ctx, prefix);
+            }
+        }
+        if self.params.flags & FLAG_MATCH != 0 {
+            st[MATCH_IN] = self.match_input(self.match_probe(ctx[MATCH_IN]), bitpos, prefix);
+        }
         st[NIN - 1] = 256;
         let w = &self.weights[bitpos * MIX_SETS + mix_set];
         let mut dot: i64 = 0;
@@ -351,18 +578,45 @@ impl VoxelModel {
             dot += w[i] as i64 * st[i] as i64;
         }
         let p_mix = squash((dot >> 16) as i32);
-        if self.params.flags & 1 == 0 {
-            return (p_mix, st, p_mix, 0, 0);
+        let mut apm = [ApmPick::default(); 3];
+        let mut p = p_mix;
+        if self.params.flags & FLAG_APM != 0 {
+            let base = (bitpos * APM_CTX + apm_cls) * APM_NODES;
+            let (out, i, wt) = apm_refine(&self.apm, base, p);
+            p = out;
+            apm[0] = ApmPick {
+                base,
+                i,
+                wt,
+                used: true,
+            };
         }
-        let base = (bitpos * APM_CTX + apm_cls) * APM_NODES;
-        let s = stretch(p_mix);
-        let t = ((s + 2048) * 32) as usize;
-        let i = t >> 12;
-        let wt = (t & 4095) as i32;
-        let p0 = (self.apm[base + i] as i32) >> 4;
-        let p1 = (self.apm[base + i + 1] as i32) >> 4;
-        let p_final = ((p0 * (4096 - wt) + p1 * wt) >> 12).clamp(1, 4095);
-        (p_mix, st, p_final, i, wt)
+        if self.params.flags & FLAG_SSE2 != 0 {
+            let base1 = (bitpos * SSE1_CTX + sse1_cls) * APM_NODES;
+            let (out1, i1, wt1) = apm_refine(&self.sse1, base1, p);
+            p = out1;
+            apm[1] = ApmPick {
+                base: base1,
+                i: i1,
+                wt: wt1,
+                used: true,
+            };
+            let base2 = (bitpos * SSE2_CTX + sse2_cls) * APM_NODES;
+            let (out2, i2, wt2) = apm_refine(&self.sse2, base2, p);
+            p = out2;
+            apm[2] = ApmPick {
+                base: base2,
+                i: i2,
+                wt: wt2,
+                used: true,
+            };
+        }
+        Prediction {
+            p_mix,
+            st,
+            p,
+            apm,
+        }
     }
 
     /// Train one ordinary probability table entry: adapt with the count-rate
@@ -404,16 +658,14 @@ impl VoxelModel {
         bitpos: usize,
         prefix: u32,
         bit: u8,
-        p_mix: i32,
-        st: [i32; NIN],
+        pred: Prediction,
         mix_set: usize,
-        apm_cls: usize,
-        apm_i: usize,
     ) {
-        let err = ((bit as i32) << 12) - p_mix;
+        let err = ((bit as i32) << 12) - pred.p_mix;
         let w = &mut self.weights[bitpos * MIX_SETS + mix_set];
         for i in 0..NIN {
-            w[i] = (w[i] + ((err * st[i]) >> self.params.weight_shift)).clamp(-(1 << 22), 1 << 22);
+            w[i] = (w[i] + ((err * pred.st[i]) >> self.params.weight_shift))
+                .clamp(-(1 << 22), 1 << 22);
         }
         for k in 0..NCTX {
             if self.params.ctx_mask & (1 << k) == 0 {
@@ -423,6 +675,11 @@ impl VoxelModel {
         }
         if self.params.flags & FLAG_OCC != 0 {
             self.train_prob(OCC_IN, ctx, prefix, bit);
+        }
+        if self.params.flags & FLAG_GRAD != 0 {
+            for k in 0..GRAD_N {
+                self.train_prob(GRAD_IN + k, ctx, prefix, bit);
+            }
         }
         if self.params.flags & FLAG_INDIRECT != 0 {
             let (i, tag) = self.tkey(IND_IN, ctx[IND_IN], prefix);
@@ -444,14 +701,33 @@ impl VoxelModel {
             self.tables[IND_IN][i] =
                 state_entry(new_state, if tag_on { tag } else { entry_tag(e) });
         }
-        if self.params.flags & 1 != 0 {
-            let base = (bitpos * APM_CTX + apm_cls) * APM_NODES + apm_i;
-            let target = if bit == 1 { 65535 } else { 0 };
+        if self.params.flags & FLAG_MATCH != 0 {
+            if let Some((sym, bucket)) = self.match_probe(ctx[MATCH_IN]) {
+                if let Some(pred_bit) = match_bit(sym, bitpos, prefix) {
+                    let slot = (bitpos * 2 + pred_bit as usize) * MATCH_BUCKETS + bucket;
+                    let cur = self.match_prob[slot] as i32;
+                    let target = if bit == 1 { 65535 } else { 0 };
+                    self.match_prob[slot] = (cur + ((target - cur) >> 4)) as u16;
+                }
+            }
+        }
+        let target = if bit == 1 { 65535 } else { 0 };
+        let shift = (self.params.table_shift + 4).min(10);
+        for (stage, pick) in pred.apm.iter().enumerate() {
+            if !pick.used {
+                continue;
+            }
+            let table = match stage {
+                0 => &mut self.apm,
+                1 => &mut self.sse1,
+                _ => &mut self.sse2,
+            };
             for j in 0..2 {
-                let idx = base + j;
-                let cur = self.apm[idx] as i32;
-                let shift = (self.params.table_shift + 4).min(10);
-                self.apm[idx] = (cur + ((target - cur) >> shift)) as u16;
+                let idx = pick.base + pick.i + j;
+                let cur = table[idx] as i32;
+                let weight = if j == 0 { 4096 - pick.wt } else { pick.wt };
+                let delta = (((target - cur) >> shift) * weight) >> 12;
+                table[idx] = (cur + delta) as u16;
             }
         }
     }
@@ -508,7 +784,9 @@ impl VoxelModel {
                     let apm_cls = (left == 0) as usize
                         | ((below == 0) as usize) << 1
                         | ((run > 0) as usize) << 2;
-                    let mix_set = if self.params.flags & 2 != 0 {
+                    let sse1_cls = palette_bucket4(palette_len) * 4 + run_bucket(run);
+                    let sse2_cls = (y / 4) * 32 + neighbour_class(left, below, back, run);
+                    let mix_set = if self.params.flags & FLAG_CLASS_MIX != 0 {
                         apm_cls
                     } else {
                         0
@@ -518,15 +796,14 @@ impl VoxelModel {
                     let mut prefix = 1u32;
                     for bitpos in 0..sym_bits {
                         let bit = (sym >> (sym_bits - 1 - bitpos)) & 1;
-                        let (p_mix, st, p, apm_i, _) =
-                            self.predict(&ctx, bitpos, prefix, mix_set, apm_cls);
+                        let pred =
+                            self.predict(&ctx, bitpos, prefix, mix_set, apm_cls, sse1_cls, sse2_cls);
                         // RangeEncoder takes P(bit=0).
-                        enc.encode(bit, 4096 - p);
-                        self.update(
-                            &ctx, bitpos, prefix, bit, p_mix, st, mix_set, apm_cls, apm_i,
-                        );
+                        enc.encode(bit, 4096 - pred.p);
+                        self.update(&ctx, bitpos, prefix, bit, pred, mix_set);
                         prefix = (prefix << 1) | bit as u32;
                     }
+                    self.finish_symbol(&ctx, sym);
                     if v == left {
                         run = run.saturating_add(1);
                     } else {
@@ -585,7 +862,9 @@ impl VoxelModel {
                     let apm_cls = (left == 0) as usize
                         | ((below == 0) as usize) << 1
                         | ((run > 0) as usize) << 2;
-                    let mix_set = if self.params.flags & 2 != 0 {
+                    let sse1_cls = palette_bucket4(palette_len) * 4 + run_bucket(run);
+                    let sse2_cls = (y / 4) * 32 + neighbour_class(left, below, back, run);
+                    let mix_set = if self.params.flags & FLAG_CLASS_MIX != 0 {
                         apm_cls
                     } else {
                         0
@@ -594,15 +873,14 @@ impl VoxelModel {
                     let mut sym = 0u8;
                     let sym_bits = 8usize;
                     for bitpos in 0..sym_bits {
-                        let (p_mix, st, p, apm_i, _) =
-                            self.predict(&ctx, bitpos, prefix, mix_set, apm_cls);
-                        let bit = dec.decode(4096 - p);
-                        self.update(
-                            &ctx, bitpos, prefix, bit, p_mix, st, mix_set, apm_cls, apm_i,
-                        );
+                        let pred =
+                            self.predict(&ctx, bitpos, prefix, mix_set, apm_cls, sse1_cls, sse2_cls);
+                        let bit = dec.decode(4096 - pred.p);
+                        self.update(&ctx, bitpos, prefix, bit, pred, mix_set);
                         sym = (sym << 1) | bit;
                         prefix = (prefix << 1) | bit as u32;
                     }
+                    self.finish_symbol(&ctx, sym);
                     let v = sym;
                     if v as usize >= palette_len {
                         // Corrupt input; clamp so the caller can still finish.
@@ -662,7 +940,7 @@ pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
             weight_init: [
                 512, 1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768, 49152,
             ][(next() % 10) as usize],
-            flags: (next() % (ALL_FLAGS as u64 + 1)) as u8,
+            flags: (next() % (ALL_FLAGS as u64 + 1)) as u16,
         };
         if p.validate() && !out.contains(&p) {
             out.push(p);
@@ -730,13 +1008,13 @@ mod tests {
 
         // A slot owned by another context must not leak its probability.
         m.tables[0][i] = make_entry(60000, 5, other);
-        let (_, st, _, _, _) = m.predict(&ctx, 0, 1, 0, 0);
-        assert_eq!(st[0], 0);
+        let pred = m.predict(&ctx, 0, 1, 0, 0, 0, 0);
+        assert_eq!(pred.st[0], 0);
 
         // The matching tag is used normally.
         m.tables[0][i] = make_entry(60000, 5, tag);
-        let (_, st, _, _, _) = m.predict(&ctx, 0, 1, 0, 0);
-        assert!(st[0] > 400);
+        let pred = m.predict(&ctx, 0, 1, 0, 0, 0, 0);
+        assert!(pred.st[0] > 400);
     }
 
     #[test]
@@ -760,7 +1038,27 @@ mod tests {
         assert!(cfgs.iter().any(|p| p.flags & FLAG_OCC != 0));
         assert!(cfgs.iter().any(|p| p.flags & FLAG_INDIRECT == 0));
         assert!(cfgs.iter().any(|p| p.flags & FLAG_OCC == 0));
+        assert!(cfgs.iter().any(|p| p.flags & FLAG_MATCH != 0));
+        assert!(cfgs.iter().any(|p| p.flags & FLAG_SSE2 != 0));
+        assert!(cfgs.iter().any(|p| p.flags & FLAG_GRAD != 0));
+        assert!(cfgs.iter().any(|p| p.flags & CPU_ONLY_FLAGS == 0));
         assert_eq!(cfgs[0].ctx_mask, 0xFFFF);
+    }
+
+    #[test]
+    fn cpu_only_flags_are_rejected_for_gpu() {
+        let gpu = VpaqParams {
+            flags: DEFAULT_FLAGS,
+            ..VpaqParams::default()
+        };
+        assert!(gpu.gpu_compatible());
+        for f in [FLAG_MATCH, FLAG_SSE2, FLAG_GRAD, CPU_ONLY_FLAGS] {
+            let p = VpaqParams {
+                flags: DEFAULT_FLAGS | f,
+                ..VpaqParams::default()
+            };
+            assert!(!p.gpu_compatible(), "flag {f} must not be GPU-compatible");
+        }
     }
 
     #[test]
@@ -869,6 +1167,30 @@ mod tests {
                 weight_shift: 13,
                 weight_init: 8192,
                 flags: FLAG_COUNT | FLAG_TAG | FLAG_OCC,
+            },
+            VpaqParams {
+                table_bits: 14,
+                ctx_mask: 0xFFFF,
+                table_shift: 1,
+                weight_shift: 13,
+                weight_init: 8192,
+                flags: DEFAULT_FLAGS | FLAG_MATCH,
+            },
+            VpaqParams {
+                table_bits: 14,
+                ctx_mask: 0xFFFF,
+                table_shift: 1,
+                weight_shift: 13,
+                weight_init: 8192,
+                flags: DEFAULT_FLAGS | FLAG_SSE2,
+            },
+            VpaqParams {
+                table_bits: 14,
+                ctx_mask: 0xFFFF,
+                table_shift: 1,
+                weight_shift: 13,
+                weight_init: 8192,
+                flags: DEFAULT_FLAGS | FLAG_GRAD,
             },
             VpaqParams {
                 table_bits: 14,

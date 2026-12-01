@@ -38,10 +38,10 @@ use crate::huff;
 use crate::nbt::{self, Tag};
 use crate::paq::{PaqParams, RangeDecoder, RangeEncoder};
 use crate::region::{self, Header, OutChunk};
-use crate::vpaq::{Layer, Section, VpaqParams};
+use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS};
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 12;
+const VERSION: u8 = 13;
 const VPAQ: &str = "__data_vpaq";
 
 /// The model configuration implemented by the CUDA byte/box search: the PAQ
@@ -156,6 +156,15 @@ pub struct Stats {
     pub vpaq_params: Option<VpaqParams>,
     pub encode_ms: f64,
     pub decode_ms: f64,
+    /// Time spent in the GPU configuration search, if one ran.
+    pub search_ms: f64,
+    /// Number of (config, unit) combinations tested by the search.
+    pub config_chunk_tests: u64,
+    pub search_configs: u32,
+    pub search_units: usize,
+    pub search_seed: u64,
+    /// Devices used for GPU encode/decode/search; zero means CPU-only.
+    pub gpu_devices: usize,
 }
 
 struct Interner {
@@ -1107,6 +1116,16 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         .collect();
 
     let gpu_chunk = opts.gpu && opts.paq_scope == PaqScope::Chunk;
+    if gpu_chunk && opts.vpaq_params.flags & CPU_ONLY_FLAGS != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "voxel-PAQ flags {:#x} are CPU-only (match/SSE2/gradient); \
+                 the CUDA model does not implement them yet. Drop --gpu-lib to encode on the CPU.",
+                opts.vpaq_params.flags & CPU_ONLY_FLAGS
+            ),
+        ));
+    }
     #[cfg(not(feature = "cuda"))]
     if gpu_chunk {
         return Err(io::Error::new(
@@ -1115,7 +1134,10 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         ));
     }
 
-    let mut stats = Stats::default();
+    let mut stats = Stats {
+        search_seed: env_seed("VOXC_VPAQ_SEED", DEFAULT_VPAQ_SEED),
+        ..Stats::default()
+    };
     for (_, _, raw) in &raw_regions {
         stats.region_files += raw.file_bytes;
         stats.regions += 1;
@@ -1233,13 +1255,14 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| crate::gpu::vpaq_device_count(&lib).unwrap_or(1));
+            stats.gpu_devices = gpus;
             if gpus > 1 {
                 // The FFI function is device-parameterised but this build
                 // currently launches one call; split by hand if needed.
             }
             let baseline_params = opts.vpaq_params;
             if opts.vpaq_search > 0 {
-                let seed = env_seed("VOXC_VPAQ_SEED", 0x5EED_1234);
+                let seed = stats.search_seed;
                 let sms = crate::gpu::vpaq_device_sms(&lib, 0)?;
                 let cores = sms * 128;
                 // A (config, chunk) pair is one job. The world, not a chunk
@@ -1247,7 +1270,16 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 // many of those jobs run at once. 64 configs is already
                 // enough diversity for this model family.
                 let want = opts.vpaq_search as usize;
-                let configs = crate::vpaq::search_configs(want, seed);
+                // The CUDA kernels only implement the original six switches.
+                // Keep the CPU-only flags out of the GPU search rather than
+                // emitting a stream the CPU could not reproduce.
+                let configs: Vec<VpaqParams> = crate::vpaq::search_configs(want, seed)
+                    .into_iter()
+                    .map(|mut p| {
+                        p.flags &= !CPU_ONLY_FLAGS;
+                        p
+                    })
+                    .collect();
                 let util = start_gpu_util();
                 let search_started = Instant::now();
                 let search_res = search_multi(
@@ -1269,6 +1301,9 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                     None
                 };
                 let search = search_res?;
+                stats.search_configs = configs.len() as u32;
+                stats.search_units = search.units;
+                stats.search_ms = search_ms;
                 if let Some(q) = search.queue.as_ref() {
                     report_queue_metrics(q, search_ms / 1000.0);
                 }
@@ -1306,6 +1341,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 distinct.sort_by_key(|p| format!("{p:?}"));
                 distinct.dedup();
                 let jobs = configs.len() * search.units;
+                stats.config_chunk_tests = jobs as u64;
                 let workers = search
                     .queue
                     .as_ref()
@@ -1854,6 +1890,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         archive_bytes: buf.len(),
         regions: n_regions,
         chunks: n_chunks,
+        vpaq_params: vpaq_params.first().copied(),
+        search_seed: env_seed("VOXC_VPAQ_SEED", DEFAULT_VPAQ_SEED),
         ..Stats::default()
     };
     // The GPU decoder needs every chunk's palette lengths before it can run.
@@ -1862,7 +1900,14 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     #[allow(unused_mut)]
     let mut gpu_vpaq: Option<(Vec<u8>, Vec<u32>)> = None;
     #[cfg(feature = "cuda")]
-    if scope == PaqScope::Chunk && std::env::var("VOXC_GPU_DECODE").as_deref() != Ok("0") {
+    if scope == PaqScope::Chunk
+        && std::env::var("VOXC_GPU_DECODE").as_deref() != Ok("0")
+        && vpaq_params
+            .iter()
+            .all(|p| p.flags & CPU_ONLY_FLAGS == 0)
+    {
+        // Archives that enable the CPU-only match/SSE2/gradient models are
+        // decoded on the CPU even when a CUDA library is available.
         if let Some(lib) = std::env::var_os("VOXC_PAQ_LIB").map(PathBuf::from) {
             let mut palettes: Vec<u16> = Vec::new();
             let mut below_flags: Vec<u8> = Vec::new();
@@ -1935,6 +1980,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or_else(|| crate::gpu::vpaq_device_count(&lib).unwrap_or(1));
+                stats.gpu_devices = gpus;
                 let decoded = decode_multi(
                     &lib,
                     &stream_slices,
@@ -2068,7 +2114,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     Ok(stats)
 }
 
-#[cfg(feature = "cuda")]
+const DEFAULT_VPAQ_SEED: u64 = 0x5EED_1234;
+
 fn env_seed(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -2085,7 +2132,8 @@ fn write_vpaq_params(w: &mut impl Write, ps: &[VpaqParams]) -> io::Result<()> {
     };
     put_u32(w, ps.len() as u32)?;
     for p in ps {
-        w.write_all(&[p.table_bits, p.table_shift, p.weight_shift, p.flags])?;
+        w.write_all(&[p.table_bits, p.table_shift, p.weight_shift])?;
+        w.write_all(&p.flags.to_le_bytes())?;
         w.write_all(&p.ctx_mask.to_le_bytes())?;
         w.write_all(&(p.weight_init as u16).to_le_bytes())?;
     }
@@ -2103,7 +2151,7 @@ fn read_vpaq_params(r: &mut Rd<'_>) -> io::Result<Vec<VpaqParams>> {
             table_bits: r.u8()?,
             table_shift: r.u8()?,
             weight_shift: r.u8()?,
-            flags: r.u8()?,
+            flags: r.u16()?,
             ctx_mask: r.u16()?,
             weight_init: r.u16()? as i32,
         };
@@ -2144,6 +2192,12 @@ pub struct VerifyReport {
     pub encode_ms: f64,
     pub decode_ms: f64,
     pub compare_ms: f64,
+    pub search_ms: f64,
+    pub config_chunk_tests: u64,
+    pub search_configs: u32,
+    pub search_units: usize,
+    pub search_seed: u64,
+    pub gpu_devices: usize,
 }
 
 /// Pack the whole input, unpack it, and compare every decompressed chunk byte
@@ -2162,6 +2216,12 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
         archive_bytes: s.archive_bytes,
         vpaq_params: s.vpaq_params,
         vpaq_variants: s.vpaq_variants,
+        search_ms: s.search_ms,
+        config_chunk_tests: s.config_chunk_tests,
+        search_configs: s.search_configs,
+        search_units: s.search_units,
+        search_seed: s.search_seed,
+        gpu_devices: s.gpu_devices,
         files: cmp.files,
         chunks: cmp.chunks,
         mismatches: cmp.mismatches,

@@ -416,6 +416,28 @@ fn vpaq_err(err: &[i8], rc: i32) -> io::Error {
     )
 }
 
+/// Reject the CPU-only match, two-stage SSE and gradient models. The CUDA
+/// kernels do not implement them, so accepting them here would produce streams
+/// or voxel data that differ from the CPU model.
+fn validate_vpaq_gpu(p: &crate::vpaq::VpaqParams) -> io::Result<()> {
+    if !p.validate() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid voxel-PAQ params",
+        ));
+    }
+    let unsupported = p.flags & crate::vpaq::CPU_ONLY_FLAGS;
+    if unsupported != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "voxel-PAQ flags {unsupported:#x} are CPU-only; the CUDA model does not implement match/SSE2/gradient yet"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// GPU voxel-PAQ: one thread per Minecraft chunk, model reset per chunk.
 /// `indices` is 4096 bytes per section; `palettes` one length per section;
 /// `chunk_sections` has n_chunks+1 section offsets.
@@ -440,12 +462,7 @@ pub fn vpaq_encode_chunks(
         ));
     }
     for p in params {
-        if !p.validate() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid voxel-PAQ params",
-            ));
-        }
+        validate_vpaq_gpu(p)?;
     }
     let params_c: Vec<VpaqParamsC> = params.iter().copied().map(Into::into).collect();
     let mut out_offsets = Vec::with_capacity(n_chunks);
@@ -560,7 +577,8 @@ pub fn vpaq_search(
 ) -> io::Result<VpaqSearch> {
     vpaq_check(indices, palettes, below, unit_sections)?;
     for c in configs {
-        if !c.validate() || c.table_bits > 15 {
+        validate_vpaq_gpu(c)?;
+        if c.table_bits > 15 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "search configs need valid voxel-PAQ params with table_bits <= 15",
@@ -701,7 +719,8 @@ pub fn vpaq_search_queue(
 ) -> io::Result<VpaqSearch> {
     vpaq_check(indices, palettes, below, unit_sections)?;
     for c in configs {
-        if !c.validate() || c.table_bits > 15 {
+        validate_vpaq_gpu(c)?;
+        if c.table_bits > 15 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "search configs need valid voxel-PAQ params with table_bits <= 15",
@@ -872,12 +891,7 @@ pub fn vpaq_decode_chunks(
         ));
     }
     for p in params {
-        if !p.validate() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid voxel-PAQ params",
-            ));
-        }
+        validate_vpaq_gpu(p)?;
     }
     let params_c: Vec<VpaqParamsC> = params.iter().copied().map(Into::into).collect();
     let n_sections = *chunk_sections.last().unwrap() as usize;

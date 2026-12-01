@@ -90,6 +90,15 @@ fn report(stats: &Stats, opts: Options) {
     }
 }
 
+fn write_csv(path: &Option<PathBuf>, rec: &voxel_codec::csv::Record<'_>) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Err(e) = voxel_codec::csv::append(path, rec) {
+        eprintln!("warning: cannot append {}: {e}", path.display());
+    }
+}
+
 fn usage() {
     eprintln!(
         "voxel-codec -- structure-aware lossless codec for Minecraft Java worlds\n\
@@ -122,9 +131,13 @@ fn usage() {
          \x20                            static (pre-assigned chunk ranges)\n\
          \x20 --vpaq-params <k=v,...>   set table_bits,ctx_mask,table_shift,weight_shift,weight_init,flags\n\
          \x20                            flags bits: 1 APM, 2 class mixer, 4 counts,\n\
-         \x20                            8 hash tags, 16 indirect, 32 occupancy\n\
+         \x20                            8 hash tags, 16 indirect, 32 occupancy,\n\
+         \x20                            64 match, 128 two-stage SSE, 256 gradient\n\
          \x20                            (default flags=60, table_shift=1)\n\
-         \x20 --threads <n>             CPU workers for pack/unpack (default cores, 0 serial)"
+         \x20                            bits 64/128/256 are CPU-only until ported to CUDA\n\
+         \x20 --threads <n>             CPU workers for pack/unpack (default cores, 0 serial)\n\
+         \x20 --csv <path>              append one CSV row per pack/unpack/verify run\n\
+         \x20                            (or set VOXC_CSV)"
     );
 }
 
@@ -143,7 +156,7 @@ fn parse_vpaq_params(
             "table_shift" => p.table_shift = n as u8,
             "weight_shift" => p.weight_shift = n as u8,
             "weight_init" => p.weight_init = n as i32,
-            "flags" => p.flags = n as u8,
+            "flags" => p.flags = n as u16,
             _ => return Err(format!("unknown vpaq param {k}")),
         }
     }
@@ -153,12 +166,18 @@ fn parse_vpaq_params(
     Ok(p)
 }
 
-fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
+fn parse_options(args: &[String]) -> Result<(Options, Option<PathBuf>, Vec<String>), String> {
     let mut opts = Options::default();
+    let mut csv = None;
     let mut pos = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--csv" => {
+                i += 1;
+                let v = args.get(i).ok_or("--csv needs a path")?;
+                csv = Some(PathBuf::from(v));
+            }
             "--coder" => {
                 i += 1;
                 let v = args.get(i).ok_or("--coder needs vpaq")?;
@@ -233,7 +252,7 @@ fn parse_options(args: &[String]) -> Result<(Options, Vec<String>), String> {
         }
         i += 1;
     }
-    Ok((opts, pos))
+    Ok((opts, csv, pos))
 }
 
 fn main() -> ExitCode {
@@ -257,7 +276,7 @@ fn main() -> ExitCode {
         eprintln!("gpu-search needs a build with --features cuda");
         return ExitCode::FAILURE;
     }
-    let (opts, pos) = match parse_options(&args[1..]) {
+    let (opts, csv, pos) = match parse_options(&args[1..]) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("error: {e}");
@@ -265,6 +284,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // A path from --csv wins; otherwise benchmark scripts can export VOXC_CSV.
+    let csv_path = csv.or_else(|| std::env::var_os("VOXC_CSV").map(PathBuf::from));
 
     let result = match cmd.as_str() {
         "pack" => {
@@ -274,7 +295,15 @@ fn main() -> ExitCode {
             }
             let input = PathBuf::from(&pos[0]);
             let out = PathBuf::from(&pos[1]);
-            codec::pack(&input, &out, opts).map(|s| report(&s, opts))
+            codec::pack(&input, &out, opts).map(|s| {
+                report(&s, opts);
+                write_csv(
+                    &csv_path,
+                    &voxel_codec::csv::Record::from_stats(
+                        "pack", &input, Some(&out), opts, &s, 0,
+                    ),
+                );
+            })
         }
         "unpack" => {
             if pos.len() != 2 {
@@ -289,6 +318,12 @@ fn main() -> ExitCode {
                 println!("archive           {}", human(s.archive_bytes));
                 println!("NBT decompressed  {}", human(s.nbt_bytes));
                 println!("decode            {:.0} ms", s.decode_ms);
+                write_csv(
+                    &csv_path,
+                    &voxel_codec::csv::Record::from_stats(
+                        "unpack", &input, Some(&input), opts, &s, 0,
+                    ),
+                );
             })
         }
         "compare" => {
@@ -342,6 +377,10 @@ fn main() -> ExitCode {
                 println!("encode            {:.0} ms", r.encode_ms);
                 println!("decode            {:.0} ms", r.decode_ms);
                 println!("verify wall       {:.0} ms", r.compare_ms);
+                write_csv(
+                    &csv_path,
+                    &voxel_codec::csv::Record::from_verify("verify", &input, opts, &r),
+                );
                 if r.mismatches != 0 {
                     std::process::exit(1);
                 }
