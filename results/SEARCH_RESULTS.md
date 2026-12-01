@@ -31,11 +31,9 @@ The seed is the default `0x5eed1234`. Candidate 0 is the search baseline config:
 `weight_shift=13`, `weight_init=8192`; it wins the 98 chunks where the tuned
 stream is not smaller, exactly as the pack fallback does.
 
-`cpu_only` means `flags & CPU_ONLY_FLAGS != 0`, where
-`CPU_ONLY_FLAGS = MATCH | SSE2 | GRAD | BLOCK_CLASS | HIST`
-(`64 | 128 | 256 | 512 | 1024`). `voxel-codec search` deliberately does not mask
-these bits, so the CPU-only models are measured. The CUDA search in
-`pack --gpu-lib` still masks them before calling the kernels.
+`cpu_only` is now always false (`CPU_ONLY_FLAGS = 0`): every model bit is
+implemented on both CPU and CUDA. This historical run was made before that
+change, so it labels the non-default model families as CPU-only.
 
 ## Candidates
 
@@ -137,14 +135,16 @@ flags) never won, while `60` did. The real CUDA search masks the CPU-only bits
 of every candidate, so its actual candidate set and winners must be measured on
 a CUDA host with `--search-csv`; no CUDA host was available here.
 
-## Pruning candidates (measurement only)
+## Follow-up: flags removed from new encodes
 
-Do not remove models or change `DEFAULT_FLAGS` from this result. It is a
-single-region, 32-candidate random search and not a controlled ablation. It does
-show that, among these 32 candidates, the 30 flag values listed above never win
-and are the first candidates to drop from a larger search sweep on a CUDA host.
-The CPU-only bits `GRAD` (256), `BLOCK_CLASS` (512) and `HIST` (1024), and the
-GPU bit `CLASS_MIX` (2), appear only in zero-win candidates here.
+This was a single-region, 32-candidate random search, not a controlled
+ablation, but it motivated the cleanup: the APM (`1`), class-mixer (`2`),
+match (`64`), two-stage SSE (`128`), gradient (`256`), block-class (`512`) and
+histogram (`1024`) bits are now decode-only. `search_configs` always uses
+`flags=60`, `--vpaq-params` rejects the other bits for new archives, and `pack`
+refuses them. The model code remains only so v23 archives written with those
+bits still decode. New search configs vary table size, context subset and
+learning rates only.
 
 Raw data: [`results/search/r00_32.csv`](search/r00_32.csv) and the terminal log
 [`results/search/r00_32.log`](search/r00_32.log).

@@ -2,8 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use voxel_codec::codec::{
-    self, Options, PaqScope, SearchSched, SkeletonCoder, Stats, SKEL_CATEGORIES,
-    SKEL_CATEGORY_NAMES,
+    self, Options, PaqScope, SearchSched, Stats, SKEL_CATEGORIES, SKEL_CATEGORY_NAMES,
 };
 #[cfg(feature = "cuda")]
 use voxel_codec::gpu::GpuMode;
@@ -34,12 +33,7 @@ fn coder_name(o: Options) -> String {
         PaqScope::Chunk => "voxel-aware PAQ, one model per Minecraft chunk",
         PaqScope::Region => "voxel-aware PAQ, one model per region",
     };
-    let skeleton = match o.skeleton {
-        SkeletonCoder::Zlib => "zlib skeleton",
-        SkeletonCoder::Paq => "paq skeleton",
-        SkeletonCoder::Xz => "xz skeleton",
-    };
-    format!("{scope}; {skeleton}")
+    format!("{scope}; xz skeleton")
 }
 
 fn report(stats: &Stats, opts: Options) {
@@ -366,11 +360,8 @@ fn usage() {
          \x20 voxel-codec gpu-search <boxes.bin> --lib <libpaq_cuda.so> [options]\n\
          \n\
          OPTIONS:\n\
-         \x20 --coder vpaq              entropy coder (voxel-aware PAQ)\n\
          \x20 --paq-scope chunk|region   PAQ model reset per chunk or per region\n\
          \x20                            (default chunk)\n\
-         \x20 --skeleton zlib|xz|paq    codec for non-voxel NBT (default xz;\n\
-         \x20                            xz also tries an NBT token stream)\n\
          \x20 --gpu-lib <libpaq_cuda.so>  use CUDA for voxel-PAQ encode/decode/search\n\
          \x20 --gpus <n>                devices to use for --gpu-lib (default 1)\n\
          \x20 --vpaq-search <n>         configs per chunk (default 16, 0 off)\n\
@@ -378,12 +369,7 @@ fn usage() {
          \x20 --vpaq-search-sched <s>   queue (global atomic job queue, default) or\n\
          \x20                            static (pre-assigned chunk ranges)\n\
          \x20 --vpaq-params <k=v,...>   set table_bits,ctx_mask,table_shift,weight_shift,weight_init,flags\n\
-         \x20                            flags bits: 1 APM, 2 class mixer, 4 counts,\n\
-         \x20                            8 hash tags, 16 indirect, 32 occupancy,\n\
-         \x20                            64 match, 128 two-stage SSE, 256 gradient,\n\
-         \x20                            512 block class, 1024 histogram\n\
          \x20                            (default flags=60, table_shift=1)\n\
-         \x20                            all flags are supported on the GPU\n\
          \x20 --threads <n>             CPU workers for pack/unpack (default cores, 0 serial)\n\
          \x20 --csv <path>              append one CSV row per pack/unpack/verify run\n\
          \x20                            (or set VOXC_CSV)\n\
@@ -415,6 +401,11 @@ fn parse_vpaq_params(
     }
     if !p.validate() {
         return Err("invalid voxel-PAQ parameters".into());
+    }
+    if p.flags & !voxel_codec::vpaq::ENCODE_FLAGS != 0 {
+        return Err(
+            "legacy voxel-PAQ flag bits are decode-only; new archives use flags=60".into(),
+        );
     }
     Ok(p)
 }
@@ -453,13 +444,6 @@ fn parse_options(
                 i += 1;
                 let v = args.get(i).ok_or("--search-all-csv needs a path")?;
                 search_all_csv = Some(PathBuf::from(v));
-            }
-            "--coder" => {
-                i += 1;
-                let v = args.get(i).ok_or("--coder needs vpaq")?;
-                if v != "vpaq" {
-                    return Err(format!("unknown coder {v} (only vpaq is supported)"));
-                }
             }
             "--paq-scope" => {
                 i += 1;
@@ -512,16 +496,6 @@ fn parse_options(
                 i += 1;
                 let v = args.get(i).ok_or("--threads needs a number")?;
                 opts.threads = v.parse().map_err(|_| "bad --threads")?;
-            }
-            "--skeleton" => {
-                i += 1;
-                let v = args.get(i).ok_or("--skeleton needs zlib|paq")?;
-                opts.skeleton = match v.as_str() {
-                    "zlib" => SkeletonCoder::Zlib,
-                    "xz" => SkeletonCoder::Xz,
-                    "paq" => SkeletonCoder::Paq,
-                    _ => return Err(format!("unknown skeleton coder {v}")),
-                };
             }
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
             s => pos.push(s.to_string()),

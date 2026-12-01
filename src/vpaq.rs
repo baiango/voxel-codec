@@ -111,10 +111,15 @@ const HIST_TOP: usize = 8;
 /// these per section, matching the 256-entry local palette limit.
 pub const SECTION_CLASSES: usize = 256;
 /// Model switches used by the default archive and as the search baseline. The
-/// APM stage and the class-mixer weights were measured to lose on this data, so
-/// they stay available to the search but are not on by default. The newer
-/// models are also opt-in until a full-world benchmark proves they help.
+/// APM stage, class-mixer weights, gradient contexts, block-class contexts and
+/// section-histogram contexts measured worse or never won a search chunk, so
+/// they are decode-only for older archives and are not offered for new encodes.
 pub const DEFAULT_FLAGS: u16 = FLAG_COUNT | FLAG_TAG | FLAG_INDIRECT | FLAG_OCC;
+
+/// Flags accepted for new archives. Everything else is decode-only: the model
+/// implementation remains so v23 archives written with hand-tuned flags still
+/// decode, while `ALL_FLAGS` keeps validating those streams.
+pub const ENCODE_FLAGS: u16 = DEFAULT_FLAGS;
 
 /// A context-table entry is one `u32`: probability in the low 16 bits, a
 /// 4-bit observation count in bits 16..20, and a 12-bit hash tag in the top
@@ -1352,8 +1357,8 @@ pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
     };
     while out.len() < n {
         // Each config independently picks a random number of voxel contexts
-        // from 1 to 16. The occupancy and indirect models are separate switches
-        // in `flags`, so the search can mix them in or leave them out.
+        // from 1 to 16. Flags stay on the encode set: the legacy model bits are
+        // decode-only and never won a search chunk.
         let want_ctx = 1 + (next() % 16) as usize;
         let mut bits: [usize; 16] = std::array::from_fn(|i| i);
         for i in (1..16).rev() {
@@ -1375,7 +1380,7 @@ pub fn search_configs(n: usize, seed: u64) -> Vec<VpaqParams> {
             weight_init: [
                 512, 1024, 2048, 4096, 8192, 12288, 16384, 24576, 32768, 49152,
             ][(next() % 10) as usize],
-            flags: (next() % (ALL_FLAGS as u64 + 1)) as u16,
+            flags: DEFAULT_FLAGS,
         };
         if p.validate() && !out.contains(&p) {
             out.push(p);
@@ -1469,20 +1474,7 @@ mod tests {
         assert!(counts.iter().all(|&n| (1..=16).contains(&n)));
         assert!(counts.iter().any(|&n| n != 16));
         assert!(counts.iter().any(|&n| n <= 8));
-        assert!(cfgs.iter().any(|p| p.flags & FLAG_INDIRECT != 0));
-        assert!(cfgs.iter().any(|p| p.flags & FLAG_OCC != 0));
-        assert!(cfgs.iter().any(|p| p.flags & FLAG_INDIRECT == 0));
-        assert!(cfgs.iter().any(|p| p.flags & FLAG_OCC == 0));
-        assert!(cfgs.iter().any(|p| p.flags & FLAG_MATCH != 0));
-        assert!(cfgs.iter().any(|p| p.flags & FLAG_SSE2 != 0));
-        assert!(cfgs.iter().any(|p| p.flags & FLAG_GRAD != 0));
-        assert!(cfgs.iter().any(|p| p.flags & FLAG_BLOCK_CLASS != 0));
-        assert!(cfgs.iter().any(|p| p.flags & FLAG_HIST != 0));
-        assert!(cfgs
-            .iter()
-            .any(|p| p.flags & FLAG_BLOCK_CLASS != 0 && p.flags & FLAG_HIST != 0));
-        assert!(cfgs.iter().any(|p| p.flags & FLAG_BLOCK_CLASS == 0));
-        assert!(cfgs.iter().any(|p| p.flags & FLAG_HIST == 0));
+        assert!(cfgs.iter().all(|p| p.flags == ENCODE_FLAGS));
         assert!(cfgs.iter().all(|p| p.gpu_compatible()));
         assert_eq!(cfgs[0].ctx_mask, 0xFFFF);
     }

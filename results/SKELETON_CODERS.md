@@ -5,6 +5,10 @@ rustc 1.97.1) with `--threads 10`. This is a **small-region skeleton-only**
 measurement, not a full-world result. No CUDA path is used. Codec under test:
 `cc1a4c0` (heightmap and block/sky light residual recomputation).
 
+The zlib, generic-PAQ, RLE and sparse columns are historical measurements:
+the archive only encodes the skeleton with xz / NBT-tokenised xz. zlib and the
+generic PAQ skeleton coders remain decode-only for older archives.
+
 Dataset: three overworld region files, 1,893 chunks, 46.83 MB of decompressed
 chunk NBT:
 

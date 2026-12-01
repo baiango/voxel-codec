@@ -1,12 +1,10 @@
 use std::fs;
 use std::path::PathBuf;
 
-use voxel_codec::codec::{self, Options, PaqScope, SearchSched, SkeletonCoder};
+use voxel_codec::codec::{self, Options, PaqScope, SearchSched};
 use voxel_codec::nbt::{self, Document, Tag, TAG_COMPOUND};
 use voxel_codec::region::{self, Header, OutChunk};
-use voxel_codec::vpaq::{
-    VpaqParams, DEFAULT_FLAGS, FLAG_BLOCK_CLASS, FLAG_GRAD, FLAG_HIST, FLAG_MATCH, FLAG_SSE2,
-};
+use voxel_codec::vpaq::VpaqParams;
 
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("voxel-codec-test-{}-{name}", std::process::id()));
@@ -158,7 +156,6 @@ fn cross_section_below_archive_round_trips() {
         let out = tmp(&format!("below-out-{}", scope as u8));
         let opts = Options {
             paq_scope: scope,
-            skeleton: SkeletonCoder::Zlib,
             gpu: false,
             vpaq_params: voxel_codec::vpaq::VpaqParams::default(),
             vpaq_search: 0,
@@ -200,7 +197,6 @@ fn threaded_archives_are_byte_identical() {
     for scope in [PaqScope::Chunk, PaqScope::Region] {
         let base = Options {
             paq_scope: scope,
-            skeleton: SkeletonCoder::Zlib,
             gpu: false,
             vpaq_params: voxel_codec::vpaq::VpaqParams::default(),
             vpaq_search: 0,
@@ -247,32 +243,29 @@ fn vpaq_archive_round_trips_a_synthetic_world() {
         table_shift: 5,
         weight_shift: 11,
         weight_init: 4096,
-        flags: 1,
+        flags: voxel_codec::vpaq::DEFAULT_FLAGS,
     };
 
     let cases = [
         (
             "chunk-default",
             PaqScope::Chunk,
-            SkeletonCoder::Xz,
             voxel_codec::vpaq::VpaqParams::default(),
         ),
         (
             "region-default",
             PaqScope::Region,
-            SkeletonCoder::Zlib,
             voxel_codec::vpaq::VpaqParams::default(),
         ),
-        ("chunk-tuned", PaqScope::Chunk, SkeletonCoder::Xz, tuned),
-        ("region-tuned", PaqScope::Region, SkeletonCoder::Zlib, tuned),
+        ("chunk-tuned", PaqScope::Chunk, tuned),
+        ("region-tuned", PaqScope::Region, tuned),
     ];
 
-    for (name, scope, skeleton, vpaq_params) in cases {
+    for (name, scope, vpaq_params) in cases {
         let archive = dir.join(format!("world-{name}.voxc"));
         let out = tmp(&format!("out-{name}"));
         let opts = Options {
             paq_scope: scope,
-            skeleton,
             gpu: false,
             vpaq_params,
             vpaq_search: 0,
@@ -294,57 +287,6 @@ fn vpaq_archive_round_trips_a_synthetic_world() {
     }
 }
 
-#[test]
-fn new_cpu_models_round_trip_through_the_archive() {
-    let dir = tmp("new-models-in");
-    let nbt = adjacent_chunk_nbt();
-    write_region(&dir.join("r.0.0.mca"), 4242, &nbt);
-
-    for (name, extra) in [
-        ("match", FLAG_MATCH),
-        ("sse2", FLAG_SSE2),
-        ("grad", FLAG_GRAD),
-        ("block-class", FLAG_BLOCK_CLASS),
-        ("histogram", FLAG_HIST),
-        ("block-hist", FLAG_BLOCK_CLASS | FLAG_HIST),
-        (
-            "all",
-            FLAG_MATCH | FLAG_SSE2 | FLAG_GRAD | FLAG_BLOCK_CLASS | FLAG_HIST,
-        ),
-    ] {
-        let params = VpaqParams {
-            table_bits: 15,
-            ctx_mask: 0xFFFF,
-            table_shift: 1,
-            weight_shift: 13,
-            weight_init: 8192,
-            flags: DEFAULT_FLAGS | extra,
-        };
-        let archive = dir.join(format!("{name}.voxc"));
-        let out = tmp(&format!("new-models-out-{name}"));
-        let opts = Options {
-            paq_scope: PaqScope::Chunk,
-            skeleton: SkeletonCoder::Zlib,
-            gpu: false,
-            vpaq_params: params,
-            vpaq_search: 0,
-            vpaq_search_chunks: 0,
-            vpaq_search_sched: SearchSched::Queue,
-            threads: 0,
-        };
-        let packed = codec::pack(&dir, &archive, opts).unwrap();
-        assert_eq!(packed.vpaq_params.unwrap().flags, params.flags);
-        let unpacked = codec::unpack(&archive, &out, opts).unwrap();
-        assert_eq!(
-            unpacked.vpaq_params.unwrap().flags,
-            params.flags,
-            "flags must survive archive serialization for {name}"
-        );
-        let back = region::read_region(&out.join("r.0.0.mca")).unwrap();
-        assert_eq!(back.chunks.len(), 1, "{name}");
-        assert_eq!(back.chunks[0].nbt, nbt, "{name}");
-    }
-}
 
 fn heightmap_long_array(values: &[i32; 256]) -> Tag {
     let mut words = vec![0u64; 37];
@@ -401,7 +343,6 @@ fn heightmap_chunk(all_columns_exact: bool) -> Vec<u8> {
 fn heightmap_opts() -> Options {
     Options {
         paq_scope: PaqScope::Chunk,
-        skeleton: SkeletonCoder::Xz,
         gpu: false,
         vpaq_params: voxel_codec::vpaq::VpaqParams::default(),
         vpaq_search: 0,
@@ -1109,7 +1050,6 @@ fn nbt_token_skeleton_archive_round_trips() {
     let out = tmp("skeleton-ntok-out");
     let opts = Options {
         paq_scope: PaqScope::Chunk,
-        skeleton: SkeletonCoder::Xz,
         gpu: false,
         vpaq_params: voxel_codec::vpaq::VpaqParams::default(),
         vpaq_search: 0,

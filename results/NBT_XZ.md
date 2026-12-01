@@ -65,9 +65,10 @@ place, heightmaps/light omitted. `other` is the largest category of that stream.
 **Palette.** The block-aware token stream is 5.4x smaller than the raw palette
 stream, and `tok xz` alone already beats `raw xz` by 30,488 B (22.6%) on the
 three-region set (19,164 B on `r.0.0`). But tokenised PPMd7 is much smaller
-still: 72,485 B versus 104,472 B. The v20 choice (PPMd over the token stream,
-generic PPMd and xz as fallbacks) is therefore correct; `tok xz` was not added
-as a separate candidate because it can never beat the PPMd choice on this data.
+still: 72,485 B versus 104,472 B. The v20 choice (PPMd over the token stream, with xz as the
+fallback) is therefore correct; `tok xz` was not added as a separate candidate
+because it can never beat the PPMd choice on this data. Generic raw PPMd is
+now decode-only: it never beat the token stream.
 
 **Biomes.** This is the counter-example that motivated measuring xz explicitly.
 The biome token stream is 8.2x smaller than the raw stream, yet `tok xz`
@@ -108,9 +109,8 @@ that breaks region grouping. It was not integrated.
 
 ## Integration (archive v23)
 
-The only new integration is the NBT token transform for the skeleton. With
-`--skeleton xz`, pack now tries raw `xz -9e` and `ntok` + `xz -9e` and stores
-whichever is smaller. The archive's skeleton coder byte is `2` for raw xz and
+The only new integration is the NBT token transform for the skeleton. Pack
+tries raw `xz -9e` and `ntok` + `xz -9e` and stores whichever is smaller. The archive's skeleton coder byte is `2` for raw xz and
 `3` for xz + ntok, so raw xz is a decode-time fallback and older archives still
 decode. No extra length field is needed: xz decompresses to EOF, then code 3
 runs `ntok::decode`.

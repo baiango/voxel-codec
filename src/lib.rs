@@ -1,7 +1,6 @@
 pub mod biomes;
 pub mod codec;
 pub mod csv;
-pub mod fieldpaq;
 #[cfg(feature = "cuda")]
 pub mod gpu;
 pub mod greedy;

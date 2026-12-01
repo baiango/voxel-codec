@@ -2,7 +2,7 @@
 
 Measured 2026-12-01 on an Apple M4 (10 logical cores, macOS 26.6.2) with the
 CPU coders only. The benchmark input is the `biomes` category of the three
-overworld region files used by the earlier skeleton and field-coder runs:
+overworld region files used by the earlier skeleton benchmark:
 
 | region | chunks | biomes raw |
 |---|---:|---:|
@@ -34,23 +34,21 @@ tree in field order. All rows below decoded byte-exactly.
 ## Standalone stream sizes
 
 PPMd7 order 32, 7-Zip reduced memory (16 MiB for `r.0.0`, 8 MiB for `r.-1.0`,
-64 MiB for the aggregate). `field PAQ` is the existing field-aware coder
-(`fieldpaq::Kind::Biomes`).
+64 MiB for the aggregate).
 
-| stream | raw | xz -9e | generic PPMd7 | **biome PPMd7** | token raw | field PAQ | margin vs xz |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `r.0.0` | 974,541 | 10,508 | 10,043 | **9,258** | 120,191 | 14,736 | **1,250 B (11.90%)** |
-| `r.-1.0` | 491,759 | 1,328 | 1,363 | **1,029** | 46,417 | 1,662 | **299 B (22.52%)** |
-| `r.-1.-1` | 822,690 | 5,928 | 6,134 | **5,085** | 87,732 | 8,712 | **843 B (14.22%)** |
-| **all three** | **2,288,990** | **16,776** | **17,491** | **14,668** | **279,610** | 25,864 (earlier run) | **2,108 B (12.57%)** |
+| stream | raw | xz -9e | generic PPMd7 | **biome PPMd7** | token raw | margin vs xz |
+|---|---:|---:|---:|---:|---:|---:|
+| `r.0.0` | 974,541 | 10,508 | 10,043 | **9,258** | 120,191 | **1,250 B (11.90%)** |
+| `r.-1.0` | 491,759 | 1,328 | 1,363 | **1,029** | 46,417 | **299 B (22.52%)** |
+| `r.-1.-1` | 822,690 | 5,928 | 6,134 | **5,085** | 87,732 | **843 B (14.22%)** |
+| **all three** | **2,288,990** | **16,776** | **17,491** | **14,668** | **279,610** | **2,108 B (12.57%)** |
 
 The per-region numbers sum to 15,372 B; the aggregate is 704 B smaller because
-the three regions share one PPMd model and one dictionary. The field-PAQ
-aggregate shown is the earlier `FIELD_CODERS` measurement; re-running
-`biomebench --field` on this aggregate in sorted-region order measures
-25,202 B, still far above the new stream. A delta-from-previous-array token was
-also tried and lost: it shrank the token stream but coded to 10,312 B on
-`r.0.0` versus 9,258 B for the run/prediction stream, so it is not used.
+the three regions share one PPMd model and one dictionary. A
+delta-from-previous-array token was also tried and lost: it shrank the token
+stream but coded to 10,312 B on `r.0.0` versus 9,258 B for the
+run/prediction stream, so it is not used. Generic PPMd7 is decode-only now: it
+never beat the biome-aware token stream.
 
 ## End-to-end archives
 
@@ -75,7 +73,7 @@ set.
 ## Reproduce
 
 ```sh
-cargo run --release --bin biomebench -- --field \
+cargo run --release --bin biomebench -- \
   "worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca" \
   "worlds/New World/dimensions/minecraft/overworld/region/r.-1.0.mca" \
   "worlds/New World/dimensions/minecraft/overworld/region/r.-1.-1.mca"

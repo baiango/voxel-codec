@@ -1,7 +1,7 @@
-//! Compare generic PPMd7, the biome-aware PPMd7 transform, xz and the
-//! field-aware PAQ coder on the `biomes` stream of one or more regions.
+//! Compare generic PPMd7, the biome-aware PPMd7 transform and xz on the
+//! `biomes` stream of one or more regions.
 //!
-//!     cargo run --release --bin biomebench -- [--field] <region>...
+//!     cargo run --release --bin biomebench -- <region>...
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,17 +13,9 @@ fn kb(n: usize) -> String {
 }
 
 fn main() -> ExitCode {
-    let mut field = false;
-    let mut paths: Vec<PathBuf> = Vec::new();
-    for arg in std::env::args().skip(1) {
-        if arg == "--field" {
-            field = true;
-        } else {
-            paths.push(PathBuf::from(arg));
-        }
-    }
+    let paths: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
     if paths.is_empty() {
-        eprintln!("usage: biomebench [--field] <region-or-dir>...");
+        eprintln!("usage: biomebench <region-or-dir>...");
         return ExitCode::FAILURE;
     }
 
@@ -33,7 +25,7 @@ fn main() -> ExitCode {
         "input", "raw", "xz", "ppmd", "biome", "margin", "order", "biome-enc", "biome-dec"
     );
     for path in &paths {
-        let b = match codec::bench_biomes(path, field) {
+        let b = match codec::bench_biomes(path) {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("error: {}: {e}", path.display());
@@ -64,7 +56,7 @@ fn main() -> ExitCode {
             b.biome_decode_ms,
         );
         println!(
-            "    generic ppmd {} ok={} | token raw {} -> {} | {} | xz {} | mem {} MiB | field {}",
+            "    generic ppmd {} ok={} | token raw {} -> {} | {} | xz {} | mem {} MiB",
             kb(b.generic_bytes),
             b.generic_ok,
             kb(b.biome_raw_bytes),
@@ -76,16 +68,8 @@ fn main() -> ExitCode {
             },
             kb(b.xz_bytes),
             b.mem / (1 << 20),
-            if b.field_measured {
-                format!("{} ok={} ({} ms)", kb(b.field_bytes), b.field_ok, b.field_ms)
-            } else {
-                "not measured".to_string()
-            },
         );
         all_ok &= b.generic_ok && b.biome_ok && b.biome_bytes > 0;
-        if b.field_measured {
-            all_ok &= b.field_ok;
-        }
     }
     if all_ok {
         println!("\nall streams encode+decode byte-exactly");

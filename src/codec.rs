@@ -127,19 +127,14 @@ pub enum PaqScope {
     Region,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SkeletonCoder {
-    Zlib,
-    Paq,
-    Xz,
-}
-
 /// Coder used for the dedicated palette/block-state stream. PPMd7 over the
-/// block-aware token stream is the primary choice; generic PPMd7 over the raw
-/// stream and xz are fallbacks when they produce a smaller stream.
+/// block-aware token stream is the only encoder choice; xz is the fallback when
+/// the transform cannot reproduce the input exactly. Generic PPMd7 and xz are
+/// kept as decode-only coders for older archives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteCoder {
-    /// Generic PPMd7 over the raw concatenated `block_states` tags.
+    /// Generic PPMd7 over the raw concatenated `block_states` tags
+    /// (decode-only for older archives).
     Ppmd7,
     /// xz over the raw stream.
     Xz,
@@ -158,11 +153,13 @@ impl PaletteCoder {
 }
 
 /// Coder used for the dedicated `biomes` stream. PPMd7 over the biome-aware
-/// token stream is the primary choice; generic PPMd7 and xz remain fallbacks
-/// when they produce a smaller stream.
+/// token stream is the only encoder choice; xz is the fallback when the
+/// transform cannot reproduce the input exactly. Generic PPMd7 and xz remain
+/// decode-only coders for older archives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BiomeCoder {
-    /// Generic PPMd7 over the raw concatenated `biomes` tags.
+    /// Generic PPMd7 over the raw concatenated `biomes` tags
+    /// (decode-only for older archives).
     Ppmd7,
     /// xz over the raw stream.
     Xz,
@@ -201,9 +198,6 @@ impl SearchSched {
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     pub paq_scope: PaqScope,
-    /// How the non-voxel NBT skeleton is compressed. PAQ usually wins here and
-    /// is slow; zlib is the fast choice.
-    pub skeleton: SkeletonCoder,
     /// Encode the per-chunk PAQ streams with the CUDA library named by
     /// `VOXC_PAQ_LIB`. Requires the `cuda` feature and chunk scope.
     pub gpu: bool,
@@ -229,7 +223,6 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             paq_scope: PaqScope::Chunk,
-            skeleton: SkeletonCoder::Xz,
             gpu: false,
             vpaq_params: VpaqParams::default(),
             vpaq_search: 16,
@@ -1335,7 +1328,7 @@ fn encode_skeleton_xz(data: &[u8]) -> io::Result<Vec<u8>> {
     encode_palette_xz(data)
 }
 
-/// Encode a skeleton blob for `--skeleton xz`: try raw `xz -9e` and the NBT
+/// Encode a skeleton blob: try raw `xz -9e` and the NBT token stream
 /// token stream (`src/ntok.rs`) followed by `xz -9e`, keep the smaller, and
 /// return `(coder code, bytes, token length)`. Code 2 is raw xz, code 3 is
 /// xz + ntok; both are exact.
@@ -1350,13 +1343,31 @@ fn encode_skeleton_stream(raw: &[u8]) -> io::Result<(u8, Vec<u8>, usize)> {
     Ok((2, xz, 0))
 }
 
-fn decode_skeleton_stream(code: u8, z: &[u8]) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    XzDecoder::new(z).read_to_end(&mut out)?;
-    if code == 3 {
-        out =
-            crate::ntok::decode(&out).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    } else if code != 2 {
+/// Decode the legacy skeleton coders kept for older archives: code 0 is zlib,
+/// code 1 is the generic byte PAQ, code 2 is raw xz and code 3 is xz over the
+/// NBT token stream.
+fn decode_skeleton(coder: u8, raw_len: usize, z: &[u8]) -> io::Result<Vec<u8>> {
+    let out = match coder {
+        0 => {
+            let mut v = Vec::new();
+            ZlibDecoder::new(z).read_to_end(&mut v)?;
+            v
+        }
+        1 => crate::paq::decode_stream(z, raw_len),
+        2 => {
+            let mut v = Vec::new();
+            XzDecoder::new(z).read_to_end(&mut v)?;
+            v
+        }
+        3 => {
+            let mut v = Vec::new();
+            XzDecoder::new(z).read_to_end(&mut v)?;
+            crate::ntok::decode(&v)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        }
+        _ => return Err(bad()),
+    };
+    if out.len() != raw_len {
         return Err(bad());
     }
     Ok(out)
@@ -1465,17 +1476,11 @@ pub struct BiomeBench {
     pub biome_ok: bool,
     /// xz over the raw stream, the current fallback.
     pub xz_bytes: usize,
-    /// Field-aware PAQ (`fieldpaq::Kind::Biomes`) when measured.
-    pub field_bytes: usize,
-    pub field_ms: f64,
-    pub field_ok: bool,
-    pub field_measured: bool,
 }
 
-/// Time generic PPMd7, the biome-aware transform plus PPMd7, xz and (when
-/// `field` is set) the field-aware PAQ coder on one input. Every stream is
-/// decoded again to confirm a byte-exact round trip.
-pub fn bench_biomes(input: &Path, field: bool) -> io::Result<BiomeBench> {
+/// Time generic PPMd7, the biome-aware transform plus PPMd7 and xz on one
+/// input. Every stream is decoded again to confirm a byte-exact round trip.
+pub fn bench_biomes(input: &Path) -> io::Result<BiomeBench> {
     let raw = biome_stream(input)?;
     let order = PALETTE_PPMD_ORDER;
     let mem = palette_ppmd_mem(raw.len());
@@ -1483,7 +1488,6 @@ pub fn bench_biomes(input: &Path, field: bool) -> io::Result<BiomeBench> {
         raw_bytes: raw.len(),
         order,
         mem,
-        field_measured: field,
         ..BiomeBench::default()
     };
     if raw.is_empty() {
@@ -1514,17 +1518,6 @@ pub fn bench_biomes(input: &Path, field: bool) -> io::Result<BiomeBench> {
     }
 
     bench.xz_bytes = encode_palette_xz(&raw)?.len();
-
-    if field {
-        let t = Instant::now();
-        let coded = crate::fieldpaq::encode(crate::fieldpaq::Kind::Biomes, &raw)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        bench.field_ms = t.elapsed().as_secs_f64() * 1000.0;
-        bench.field_bytes = coded.len();
-        let decoded = crate::fieldpaq::decode(&coded, raw.len())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        bench.field_ok = decoded == raw;
-    }
     Ok(bench)
 }
 
@@ -3515,42 +3508,27 @@ impl Write for CountWriter {
 }
 
 /// Coded size of one category, compressed independently with the skeleton
-/// coder. Used only for the composition report; it does not affect archives.
-fn coded_category_size(
-    data: &[u8],
-    ranges: &[(u32, u32)],
-    coder: SkeletonCoder,
-) -> io::Result<usize> {
-    match coder {
-        SkeletonCoder::Zlib => {
-            let mut z = ZlibEncoder::new(CountWriter { n: 0 }, Compression::new(9));
-            for &(start, len) in ranges {
-                z.write_all(&data[start as usize..start as usize + len as usize])?;
-            }
-            Ok(z.finish()?.n)
-        }
-        SkeletonCoder::Xz => {
-            let stream =
-                Stream::new_easy_encoder(9 | (1 << 31), Check::Crc64).map_err(io::Error::other)?;
-            let mut enc = XzEncoder::new_stream(CountWriter { n: 0 }, stream);
-            for &(start, len) in ranges {
-                enc.write_all(&data[start as usize..start as usize + len as usize])?;
-            }
-            Ok(enc.finish()?.n)
-        }
-        SkeletonCoder::Paq => {
-            let mut blob = Vec::new();
-            for &(start, len) in ranges {
-                blob.extend_from_slice(&data[start as usize..start as usize + len as usize]);
-            }
-            Ok(crate::paq::encode_stream(&blob).len())
-        }
+/// xz -9e coder. Used only for the composition report; it does not affect
+/// archives.
+fn coded_category_size(data: &[u8], ranges: &[(u32, u32)]) -> io::Result<usize> {
+    let stream =
+        Stream::new_easy_encoder(9 | (1 << 31), Check::Crc64).map_err(io::Error::other)?;
+    let mut enc = XzEncoder::new_stream(CountWriter { n: 0 }, stream);
+    for &(start, len) in ranges {
+        enc.write_all(&data[start as usize..start as usize + len as usize])?;
     }
+    Ok(enc.finish()?.n)
 }
 
 /// Compress a region directory (or one `.mca`) into one archive.
 pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let t0 = Instant::now();
+    if opts.vpaq_params.flags & !crate::vpaq::ENCODE_FLAGS != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "legacy voxel-PAQ model flags are decode-only; new archives use the default flags",
+        ));
+    }
     let paths = if input.is_file() {
         vec![input.to_path_buf()]
     } else {
@@ -3984,63 +3962,47 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     stats.vpaq_stream_bytes = vpaq_streams.iter().map(|s| s.len()).sum();
 
     // Compress the non-palette skeleton as one stream so chunks and regions
-    // share context. With `--skeleton xz`, also try the NBT token transform
-    // (`src/ntok.rs`) and keep whichever xz stream is smaller. The archive
-    // stores which one was used, so raw xz remains a decode fallback.
+    // share context. Always try the NBT token transform (`src/ntok.rs`) and
+    // keep whichever xz stream is smaller. The archive stores which one was
+    // used, so raw xz remains a decode fallback. The legacy zlib (0) and
+    // generic-PAQ (1) skeleton coders are decode-only for older archives.
     let skeleton_raw_len = skeleton_blob.len();
-    let (skeleton_coder, skeleton_z, skeleton_token_len) = match opts.skeleton {
-        SkeletonCoder::Zlib => {
-            let mut z = ZlibEncoder::new(Vec::new(), Compression::new(9));
-            z.write_all(&skeleton_blob)?;
-            (0u8, z.finish()?, 0usize)
-        }
-        SkeletonCoder::Paq => (1u8, crate::paq::encode_stream(&skeleton_blob), 0usize),
-        SkeletonCoder::Xz => encode_skeleton_stream(&skeleton_blob)?,
-    };
+    let (skeleton_coder, skeleton_z, skeleton_token_len) =
+        encode_skeleton_stream(&skeleton_blob)?;
     stats.skeleton_token_bytes = skeleton_token_len;
     stats.skeleton_zlib_bytes = skeleton_z.len();
     let cat_coded = crate::parallel::try_map_indexed(SKEL_CATEGORIES, opts.threads, |cat| {
-        coded_category_size(&skeleton_blob, &skel_cat_ranges[cat], opts.skeleton)
+        coded_category_size(&skeleton_blob, &skel_cat_ranges[cat])
     })?;
     for (dst, value) in stats.skeleton_cat_coded.iter_mut().zip(cat_coded) {
         *dst = value;
     }
 
     // The palette/block-state stream gets PPMd7 order 32 with 7-Zip's reduced
-    // memory. Try the block-aware token transform with the same order/memory
-    // as generic PPMd, and keep generic PPMd and xz as fallbacks; the smallest
-    // coded stream wins.
+    // memory over the block-aware token stream. xz remains the fallback when
+    // the transform cannot reproduce the input exactly. Generic PPMd7 over the
+    // raw stream is decode-only for older archives: it never beat the token
+    // stream.
     stats.palette_raw_bytes = palette_blob.len();
     let (palette_coder, palette_z, palette_order, palette_mem, palette_token_len) =
         if palette_blob.is_empty() {
             (PaletteCoder::Xz, Vec::new(), 0, 0, 0)
         } else {
             let mem = palette_ppmd_mem(palette_blob.len());
-            let ppmd = encode_palette_ppmd(&palette_blob, PALETTE_PPMD_ORDER, mem);
             let block = crate::palette::encode(&palette_blob).and_then(|token| {
                 let coded = encode_palette_ppmd(&token, PALETTE_PPMD_ORDER, mem).ok()?;
                 Some((coded, token.len()))
             });
-            let xz = encode_palette_xz(&palette_blob)?;
-
-            let mut best = (PaletteCoder::Xz, xz, 0u32, 0u32, 0usize);
-            if let Ok(ppmd) = ppmd {
-                if ppmd.len() < best.1.len() {
-                    best = (PaletteCoder::Ppmd7, ppmd, PALETTE_PPMD_ORDER, mem, 0);
-                }
+            match block {
+                Some((coded, token_len)) => (
+                    PaletteCoder::Ppmd7Block,
+                    coded,
+                    PALETTE_PPMD_ORDER,
+                    mem,
+                    token_len,
+                ),
+                None => (PaletteCoder::Xz, encode_palette_xz(&palette_blob)?, 0, 0, 0),
             }
-            if let Some((coded, token_len)) = block {
-                if coded.len() < best.1.len() {
-                    best = (
-                        PaletteCoder::Ppmd7Block,
-                        coded,
-                        PALETTE_PPMD_ORDER,
-                        mem,
-                        token_len,
-                    );
-                }
-            }
-            best
         };
     stats.palette_stream_bytes = palette_z.len();
     stats.palette_token_bytes = palette_token_len;
@@ -4052,33 +4014,29 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     stats.skeleton_cat_raw[CAT_PALETTE] = palette_blob.len();
     stats.skeleton_cat_coded[CAT_PALETTE] = palette_z.len();
 
-    // The `biomes` stream follows the same policy: biome-aware PPMd7 first,
-    // generic PPMd7 and xz as fallbacks, smallest coded stream wins.
+    // The `biomes` stream follows the same policy: biome-aware PPMd7 tokens,
+    // with xz as the fallback when the transform cannot reproduce the input.
+    // Generic PPMd7 over the raw stream is decode-only for older archives.
     stats.biome_raw_bytes = biome_blob.len();
     let (biome_coder, biome_z, biome_order, biome_mem, biome_token_len) =
         if biome_blob.is_empty() {
             (BiomeCoder::Xz, Vec::new(), 0, 0, 0)
         } else {
             let mem = palette_ppmd_mem(biome_blob.len());
-            let ppmd = encode_palette_ppmd(&biome_blob, PALETTE_PPMD_ORDER, mem);
             let biome = crate::biomes::encode(&biome_blob).and_then(|token| {
                 let coded = encode_palette_ppmd(&token, PALETTE_PPMD_ORDER, mem).ok()?;
                 Some((coded, token.len()))
             });
-            let xz = encode_palette_xz(&biome_blob)?;
-
-            let mut best = (BiomeCoder::Xz, xz, 0u32, 0u32, 0usize);
-            if let Ok(ppmd) = ppmd {
-                if ppmd.len() < best.1.len() {
-                    best = (BiomeCoder::Ppmd7, ppmd, PALETTE_PPMD_ORDER, mem, 0);
-                }
+            match biome {
+                Some((coded, token_len)) => (
+                    BiomeCoder::Ppmd7Biome,
+                    coded,
+                    PALETTE_PPMD_ORDER,
+                    mem,
+                    token_len,
+                ),
+                None => (BiomeCoder::Xz, encode_palette_xz(&biome_blob)?, 0, 0, 0),
             }
-            if let Some((coded, token_len)) = biome {
-                if coded.len() < best.1.len() {
-                    best = (BiomeCoder::Ppmd7Biome, coded, PALETTE_PPMD_ORDER, mem, token_len);
-                }
-            }
-            best
         };
     stats.biome_stream_bytes = biome_z.len();
     stats.biome_token_bytes = biome_token_len;
@@ -4721,16 +4679,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let skel_raw_len = r.u64()? as usize;
     let skel_z_len = r.u64()? as usize;
     let skel_z = r.take(skel_z_len)?;
-    let skeleton = match skeleton_coder {
-        0 => {
-            let mut v = Vec::new();
-            ZlibDecoder::new(skel_z).read_to_end(&mut v)?;
-            v
-        }
-        1 => crate::paq::decode_stream(skel_z, skel_raw_len),
-        2 | 3 => decode_skeleton_stream(skeleton_coder, skel_z)?,
-        _ => return Err(bad()),
-    };
+    let skeleton = decode_skeleton(skeleton_coder, skel_raw_len, skel_z)?;
 
     let palette_coder = match r.u8()? {
         0 => PaletteCoder::Ppmd7,
@@ -6051,21 +6000,38 @@ mod tests {
             nbt::write_named(&mut raw, "", &root);
         }
         let (code, z, token_len) = encode_skeleton_stream(&raw).unwrap();
-        assert_eq!(decode_skeleton_stream(code, &z).unwrap(), raw);
+        assert_eq!(decode_skeleton(code, raw.len(), &z).unwrap(), raw);
         assert_eq!(code, 3, "NBT token stream should win on this input");
         assert!(token_len > 0);
 
         // The xz-only fallback stays decodable.
         let xz = encode_skeleton_xz(&raw).unwrap();
-        assert_eq!(decode_skeleton_stream(2, &xz).unwrap(), raw);
+        assert_eq!(decode_skeleton(2, raw.len(), &xz).unwrap(), raw);
 
         // Non-NBT data falls back to raw xz.
         let (code, z, token_len) = encode_skeleton_stream(b"not an nbt stream").unwrap();
         assert_eq!(code, 2);
         assert_eq!(token_len, 0);
         assert_eq!(
-            decode_skeleton_stream(code, &z).unwrap(),
+            decode_skeleton(code, b"not an nbt stream".len(), &z).unwrap(),
             b"not an nbt stream"
         );
+    }
+
+    #[test]
+    fn legacy_zlib_and_paq_skeletons_still_decode() {
+        // v23 archives could be packed with `--skeleton zlib|paq`. The encoders
+        // are gone, but the decode fallbacks must keep working.
+        let raw = b"legacy skeleton bytes that must round-trip exactly".repeat(20);
+        let mut z = ZlibEncoder::new(Vec::new(), Compression::new(9));
+        z.write_all(&raw).unwrap();
+        let zlib = z.finish().unwrap();
+        assert_eq!(decode_skeleton(0, raw.len(), &zlib).unwrap(), raw);
+
+        let paq = crate::paq::encode_stream(&raw);
+        assert_eq!(decode_skeleton(1, raw.len(), &paq).unwrap(), raw);
+
+        assert!(decode_skeleton(4, raw.len(), &zlib).is_err());
+        assert!(decode_skeleton(0, raw.len() + 1, &zlib).is_err());
     }
 }

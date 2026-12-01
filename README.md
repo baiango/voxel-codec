@@ -10,7 +10,7 @@ stone next to stone is predicted as stone instead of being rediscovered from a
 byte history. The default scope is one model per Minecraft chunk; the remaining
 NBT skeleton is xz -9e (over an NBT token stream when that is smaller), while
 the block-state palettes and section biomes move to dedicated PPMd7 streams
-(order 32, 7-Zip reduced memory) over field-aware token transforms.
+(order 32, 7-Zip reduced memory) over block-aware and biome-aware token transforms.
 With the GPU per-chunk config
 search on `New World` that is **13.61 MB** before heightmap omission (that
 configuration was not re-measured here); the fixed default model is **12.35 MB**
@@ -47,11 +47,11 @@ cargo run --release -- compare <region-dir> <decoded-region-dir>
 
 # GPU voxel-PAQ: encode/decode, plus a configuration search
 cargo run --release --features cuda -- pack <region-dir> out.voxc \
-  --coder vpaq --gpu-lib /path/to/libpaq_cuda.so
+  --gpu-lib /path/to/libpaq_cuda.so
 
 # Test 32 random models per chunk instead of the default 16
 cargo run --release --features cuda -- pack <region-dir> out.voxc \
-  --coder vpaq --gpu-lib /path/to/libpaq_cuda.so \
+  --gpu-lib /path/to/libpaq_cuda.so \
   --vpaq-search 32
 
 # CPU-only search measurement (no CUDA): one CSV row per used model
@@ -73,9 +73,7 @@ Options:
 
 | option | values | meaning |
 |---|---|---|
-| `--coder` | `vpaq` | voxel-aware PAQ archive coder |
 | `--paq-scope` | `chunk` (default), `region` | reset the PAQ model per chunk or per region |
-| `--skeleton` | `xz` (default), `zlib`, `paq` | coder for the NBT stream |
 | `--gpu-lib` | path to `libpaq_cuda.so` | CUDA voxel-PAQ encode/decode and config search; needs `--features cuda` |
 | `--gpus` | `1` (default), `2`, ... | devices used by `--gpu-lib` |
 | `--vpaq-search` | `0` disables; default 16 | configurations tested per chunk |
@@ -381,9 +379,9 @@ transform is skipped. Decode rebuilds the exact tag trees through
 `nbt::write_named`, so the palette stream and palette order are unchanged.
 
 The token stream goes to the same `ppmd-rust` PPMd7 coder with the same order 32
-and reduced memory. Pack tries generic PPMd7, the block transform and xz and
-writes the smallest; decode supports all three coders, so generic PPMd and xz
-remain the fallbacks.
+and reduced memory. New packs use the block transform, with xz as the fallback
+when the transform cannot reproduce the input exactly. Generic raw PPMd7 and xz
+are decode-only for older archives; generic PPMd7 never beat the block stream.
 
 Measurements (CPU, order 32, byte-exact decode) on five region files:
 
@@ -486,12 +484,13 @@ unchanged. The archive stores no per-chunk biome count: every non-raw skeleton
 still has one placeholder per moved tag, so decode counts them during its
 existing skeleton scan.
 
-Pack tries the biome-aware token stream, generic PPMd7 and xz and writes the
-smallest; decode supports all three coders, so xz and generic PPMd remain the
-fallbacks. The standalone stream result on the three-region set is
-**2,288,990 B raw -> 14,668 B** (token 279,610 B) versus **16,776 B** for xz
--9e, **17,491 B** for generic PPMd7 and **25,864 B** for the field-aware PAQ
-coder, a **2,108 B (12.57%)** margin over xz. On `r.0.0.mca` alone it is
+New packs use the biome-aware token stream, with xz as the fallback when the
+transform cannot reproduce the input exactly. Generic PPMd7 and xz remain
+decode-only for older archives; generic PPMd7 and the field-aware PAQ coder
+never beat the token stream. The standalone stream result on the three-region
+set is **2,288,990 B raw -> 14,668 B** (token 279,610 B) versus **16,776 B**
+for xz -9e and **17,491 B** for generic PPMd7 (both measured), a
+**2,108 B (12.57%)** margin over xz. On `r.0.0.mca` alone it is
 974,541 B -> 9,258 B versus xz 10,508 B and generic PPMd7 10,043 B.
 
 End-to-end archives (CPU, `--vpaq-search 0 --threads 10`, v22 against a v21
@@ -511,7 +510,7 @@ lost to the run/prediction stream (r.0.0 10,312 B vs 9,258 B), so it is not
 used.
 
 ```sh
-cargo run --release --bin biomebench -- --field \
+cargo run --release --bin biomebench -- \
   "worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca" ...
 ```
 
@@ -600,35 +599,6 @@ cargo run --release --bin skelbench -- --threads 10 \
   "worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca" ...
 ```
 
-#### Field-aware coders (small regions)
-
-`src/fieldpaq.rs` adds token models for the predictable skeleton fields
-instead of feeding their NBT bytes to a generic coder: a global string/block
-dictionary plus an exact-payload match model for palettes, a run/neighbour
-model for biome ids, and an NBT token model (tag type, key id, length, string
-dictionary and match model) for the other NBT categories. Unseen strings and
-numeric payloads go through the byte PAQ with the match model. All shapes are
-reconstructed through `nbt::write`, so key order and list element types stay
-byte-exact.
-
-On the same three-region sample the field coder beats xz on `entities` only
-(20,128 B raw: xz 472 B, field 404 B, +14.4%; it wins in every region), so the
-per-field selector enables it there. It loses to xz on palette/biomes/
-heightmaps/block-entities/other (palette is 19.5% larger in aggregate, but
-wins by 17.3% on `r.-1.0` alone), so those fields keep xz. All 68 measured rows
-decode byte-exactly. The archive still uses one xz non-palette skeleton
-stream (the palette has its own PPMd stream in v19); the field selector is
-measured by `skelbench` and is ready for a per-category archive layout when
-that is justified. See
-[`results/FIELD_CODERS.md`](results/FIELD_CODERS.md) and
-[`results/FIELD_CODERS.csv`](results/FIELD_CODERS.csv).
-
-```sh
-cargo run --release --bin skelbench -- --threads 10 \
-  --csv results/FIELD_CODERS.csv \
-  "worlds/New World/dimensions/minecraft/overworld/region/r.0.0.mca" ...
-```
-
 ### Voxel-aware PAQ (default)
 
 The generic byte PAQ was the wrong model for this data. `src/vpaq.rs` codes the
@@ -644,9 +614,9 @@ section's local palette indices directly and gives the mixer real 3-D contexts:
 * the below-left diagonal,
 * left + back.
 
-That is sixteen contexts; the default model also adds two optional model
-families described below, plus a bias input. A binary range coder codes each
-index as 8 bits, even when the local palette is smaller. Variable bit-width was
+That is sixteen contexts; the default model also adds the occupancy and
+indirect model families described below, plus a bias input. A binary range coder
+codes each index as 8 bits, even when the local palette is smaller. Variable bit-width was
 tried and regressed by about 0.5 MB: with many different block ids and palette
 sizes, the meaning of each bit position keeps changing, so the bit-position
 models lose their shared statistics. The high zero bits of a small index are
@@ -656,12 +626,9 @@ section is directly below it in the chunk, and is zero otherwise. The default is
 one model per Minecraft chunk. Sections with palettes above 256 entries stay
 raw, and their local indices are kept in `u8` buffers.
 
-Eleven model switches are selectable through `flags` in `--vpaq-params`. All
-eleven are implemented by both the CPU and CUDA models:
+Four model switches are on in the default archive (`flags=60`) and are the only
+ones accepted for new encodes:
 
-* `flags=1`: an SSE/APM stage after the mixer, conditioned on bit position and
-  the empty/left/below/run class;
-* `flags=2`: eight mixer weight sets selected by that same class;
 * `flags=4`: a 4-bit observation count per table entry. The update shift depends
   on the count, so a fresh slot moves fast (base shift minus 2, thresholds at 6
   and 10 observations) and a confident slot moves slowly (base plus 1, then
@@ -672,51 +639,23 @@ eleven are implemented by both the CPU and CUDA models:
 * `flags=16`: an indirect bit-history model. A context (palette size, left,
   below, back, run, y) maps through the same hash/tag table to an 8-bit state
   (5-bit probability level, 3-bit count); the state indexes a shared per-bit
-  probability map that is trained with the observed bit. Its prediction is an
-  extra mixer input. Both tables reset per chunk like every other table.
+  probability map. Its prediction is an extra mixer input.
 * `flags=32`: a 2x2x2 occupancy input. The eight cells of the block
   `{x-1,x} x {y-1,y} x {z-1,z}` are hashed by air (local index 0) or solid,
-  ignoring exact block ids. Only already-decoded cells are read; the cell being
-  coded (bit 0) is not available yet and stays 0. Out-of-section cells are 0,
-  except `y == 0`, where the carried cross-section below layer is used when
-  available. The hash goes through a normal probability table and is an extra
-  mixer input.
-* `flags=64`: a match model. An exact `(left, below, back, run)` pattern maps to
-  the symbol that followed it last time; a per-bit, per-hit-count probability
-  table turns that prediction into an extra mixer input. The prediction is
-  dropped for the rest of a symbol as soon as the coded prefix diverges.
-* `flags=128`: two extra adaptive SSE/APM stages after the mixer. The first is
-  selected by palette bucket and run bucket; the second by height bucket and a
-  neighbour class (empty left/below/back, run, edge/no-edge).
-* `flags=256`: four 3-D gradient/edge inputs: left-below, below-back,
-  left+below-2*back, and the edge/neighbour class. Each has its own probability
-  table and mixer input.
-* `flags=512`: block-class contexts. Every local palette id is classified as
-  air, solid/stone-like, liquid, transparent/glass, foliage/wood, ore/metal or
-  other from its block-state name; the classes of the left, below and back
-  voxels and their combination are four extra mixer inputs. The exact ids stay
-  available in all pre-existing contexts.
-* `flags=1024`: section-histogram contexts. The encoder counts local palette
-  index frequencies over the whole section and transmits the eight most
-  frequent ids before the section's voxel bits (the decoder cannot see the
-  section first). The already-decoded neighbours' rank buckets top-1/top-2/
-  top-4/top-8/other are two extra mixer inputs, the second combined with the
-  existing neighbour class. This is a section-level distribution, not another
-  copy of the neighbour ids.
+  ignoring exact block ids. Out-of-section cells are 0, except `y == 0`, where
+  the carried cross-section below layer is used when available.
 
-All eleven flags are GPU-supported. The CUDA kernels mirror the CPU model's
-packed tables, indirect states, match table, three APM/SSE curves, section
-histogram side information and cross-section below layer. Block classes and the
-below flags travel with the section arrays, and the histogram's ranked prefix is
-part of each range-coded stream. The GPU configuration search no longer masks
-any model flag. On `r.0.0.mca` every flag and the tested combinations produced
-byte-identical CPU and GPU archives; see the parity table below.
+The older APM (`1`), class-mixer (`2`), match (`64`), two-stage SSE (`128`),
+gradient (`256`), block-class (`512`) and section-histogram (`1024`) bits are
+**decode-only**. All of them measured worse, and the search over 32 candidates
+on `r.0.0.mca` found no winner outside `flags=60`. The model implementation
+stays because a v23 archive can store any of those bits; `pack` and
+`--vpaq-params` reject them for new archives.
 
-The default is `flags=60` (counts, tags, indirect and occupancy; no APM or
-class mixer, which both measured worse) and `table_shift=1`. When the count
-switch (`flags=4`) is cleared, raise `table_shift` back to 3: the faster base
-rate only pays together with the count schedule. Fixed-model measurements on
-`New World`, RTX 4070 Ti SUPER, 13.97 MB (v11) baseline:
+The default is `flags=60` and `table_shift=1`. When the count switch (`flags=4`)
+is cleared, raise `table_shift` back to 3: the faster base rate only pays
+together with the count schedule. Fixed-model measurements on `New World`,
+RTX 4070 Ti SUPER, 13.97 MB (v11) baseline:
 
 | model | archive | GPU encode |
 |---|---:|---:|
@@ -730,69 +669,8 @@ The default fixed model is **13,552,615 B** (2.99% smaller than v11), and the
 CUDA and CPU encoders produce byte-identical archives
 (`6e96df5a…9d2b36`). GPU decode of the fixed archive takes 32.7 s and the Rust
 decoder 67.9 s; both compare with **0 mismatches** over all 7,314 chunks. The
-16-config GPU queue search produces 13.61 MB in 153.1 s of search (288.1 s
-whole pack) and also verifies with 0 mismatches. v13 and earlier streams are not
-decodable by v14 (archive version 14); the format still stores `flags` as
-`u16`, which is wide enough for the new model bits.
-
-The same model is ported to CUDA (`src/gpu.rs` + `gpu/paq_cuda.cu`) for both
-encode and decode. The CUDA port uses the existing global job queue and default
-model unchanged.
-
-The CUDA and CPU encoders were checked on `r.0.0.mca` (`--vpaq-search 0`) for
-all new switches and their combinations: match (`64`), two-stage SSE (`128`),
-gradient (`256`), block class (`512`), histogram (`1024`), block+histogram, all
-five together, APM (`1`) and APM+SSE. Every archive SHA-256 matched the CPU
-archive exactly, and GPU unpack produced **0 mismatches** for each one. On the
-RTX 3070 used for the check, CPU pack took 21--24 s and GPU pack 28--37 s for
-the same single-region input.
-
-#### New-model benchmark (v13)
-
-Measured on the same Apple M4 with `--threads 10`; every row decodes with
-**0 mismatches**. The fixed default (`flags=60`, `table_bits=17`) is the
-13.55 MB reference. The new switches are opt-in because they do not beat it:
-
-| model | `r.0.0.mca` | region encode | region decode | full world | full encode |
-|---|---:|---:|---:|---:|---:|
-| default `flags=60` | 1,428,043 B | 8.8 s | 4.5 s | 13,552,616 B | 81.4 s |
-| + match (`flags=124`) | 1,429,261 B | 8.7 s | 3.7 s | 13,564,518 B | 130.5 s |
-| + two-stage SSE (`flags=188`) | 1,434,917 B | 10.9 s | 5.8 s | — | — |
-| + gradient (`flags=316`) | 1,430,349 B | 9.2 s | 4.1 s | — | — |
-| + match + gradient (`flags=380`) | 1,431,490 B | 9.3 s | 4.2 s | — | — |
-| all new flags (`flags=508`) | 1,438,092 B | 27.9 s | 10.7 s | — | — |
-
-A small CPU configuration search over table size 14--16, several new-flag
-combinations, `table_shift` 1--2 and `weight_shift` 12--13 found no new-flag
-winner. The best row was the existing model at `table_bits=15`: 1,427,561 B on
-`r.0.0.mca` and 13,547,576 B on the full world (5,040 B smaller than the
-`table_bits=17` default, 0 mismatches). That is a table-size effect, not a new
-model effect; the default stays at `table_bits=17` here to avoid changing an
-unrelated baseline from a single-world 0.04% result.
-
-#### Block-class and histogram benchmark (v14)
-
-Both new model families are opt-in and measured worse, so `DEFAULT_FLAGS`
-remains `60`. Measured on the same Apple M4 with `--threads 10`; every row
-decodes with **0 mismatches**. `bc=512`, `hist=1024`; the reference is the
-fixed default (`flags=60`, `table_bits=17`):
-
-| model | `r.0.0.mca` | r.0.0 encode / decode | full world | full encode / decode |
-|---|---:|---:|---:|---:|
-| default `flags=60` | 1,428,043 B | 8.5 s / 3.7 s | 13,552,616 B | 88.1 s / 34.7 s |
-| + block class (`flags=572`) | 1,430,827 B | 9.2 s / 4.0 s | 13,583,540 B | 89.0 s / 35.9 s |
-| + histogram (`flags=1084`) | 1,459,578 B | 9.1 s / 3.9 s | 13,864,741 B | 85.8 s / 34.2 s |
-| + both (`flags=1596`) | 1,462,598 B | 9.6 s / 4.4 s | 13,898,800 B | 91.3 s / 41.4 s |
-
-A 24-config search on `r.0.0.mca` covered `table_bits` 15--17,
-`table_shift` 1--2, both new flags and their combinations with APM, class
-mixer, match, two-stage SSE and gradient. No new-flag config beat the existing
-model; the best new-flag row was block class + `table_shift=2` at
-1,430,187 B. The search winner was the existing model at `table_bits=16`
-(1,427,504 B, 13,547,512 B on the full world, 8,104 B smaller than the
-`table_bits=17` default with 0 mismatches). As in the v13 search this is only
-a table-size effect, so the default is unchanged. The histogram side
-information costs about 3--4 bytes per section on this world.
+same model is ported to CUDA (`src/gpu.rs` + `gpu/paq_cuda.cu`) for both
+encode and decode.
 
 The CUDA configuration search is per unit: every searched chunk is tested with
 N configurations, and the winning configuration is stored for that chunk. The
@@ -879,8 +757,9 @@ rows from the actual CUDA search. The 32-candidate measurement on
 ```
 VOXC, version 23
 u8  paq scope       0 = chunk, 1 = region
-u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz,
-                    3 = xz over the NBT token stream (`src/ntok.rs`)
+u8  skeleton coder  2 = xz, 3 = xz over the NBT token stream
+                    (`src/ntok.rs`); 0 (zlib) and 1 (generic PAQ) are
+                    decode-only for older archives
 vpaq params         count, then per model: table_bits, table_shift,
                     weight_shift, flags u16, ctx_mask u16, weight_init u16
 regions             x, z, 1024 timestamps, first chunk, chunk count
@@ -891,12 +770,14 @@ chunks              local index, original compression, flags u8
 skeleton            non-palette, non-biome skeleton: raw length, coded
                     length, bytes (raw xz for coder 2, xz of the NBT
                     token stream for coder 3)
-palette             coder u8 (0 = PPMd7, 1 = xz, 2 = PPMd7 over the
-                    block-aware token stream), order u32, memory u32,
+palette             coder u8 (2 = PPMd7 over the block-aware token
+                    stream; 0 = raw PPMd7 and 1 = xz are decode-only),
+                    order u32, memory u32,
                     raw length, token length (0 for coders 0/1),
                     coded length, bytes
-biomes              coder u8 (0 = PPMd7, 1 = xz, 2 = PPMd7 over the
-                    biome-aware token stream), order u32, memory u32,
+biomes              coder u8 (2 = PPMd7 over the biome-aware token
+                    stream; 0 = raw PPMd7 and 1 = xz are decode-only),
+                    order u32, memory u32,
                     raw length, token length (0 for coders 0/1),
                     coded length, bytes
 heightmaps          zlib-compressed table: key count, then per key
@@ -952,7 +833,6 @@ set. The reported `mismatches` must be 0.
 | `src/palette.rs` | block-aware palette token transform |
 | `src/biomes.rs` | biome-aware palette/data/pattern token transform |
 | `src/ntok.rs` | NBT field/string dictionary token stream for the xz skeleton |
-| `src/fieldpaq.rs` | field-aware palette/biome/NBT token coders |
 | `src/lres.rs` | dedicated block/sky light-residual PAQ model |
 | `src/hres.rs` | dedicated heightmap-residual PAQ model |
 | `src/nbt.rs` | byte-exact NBT reader/writer and block-state keys |
