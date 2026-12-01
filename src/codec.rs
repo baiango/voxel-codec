@@ -37,13 +37,14 @@ use xz2::write::XzEncoder;
 
 use crate::greedy::{self, Box3, VOL};
 use crate::huff;
+use crate::lres;
 use crate::nbt::{self, Tag};
 use crate::paq::{PaqParams, RangeDecoder, RangeEncoder};
 use crate::region::{self, Header, OutChunk};
 use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS, FLAG_BLOCK_CLASS};
 
 const MAGIC: &[u8; 4] = b"VOXC";
-const VERSION: u8 = 17;
+const VERSION: u8 = 18;
 const VPAQ: &str = "__data_vpaq";
 
 /// Skeleton field categories used by the instrumentation. The order is part
@@ -1671,14 +1672,57 @@ fn compute_sky_light(opacity: &[u8], ny: usize) -> Vec<u8> {
     propagate_light(light, opacity)
 }
 
-fn compute_light_values(doc: &nbt::Document) -> Option<([Vec<u8>; LIGHT_TYPES], i32)> {
+/// Recomputed light plus the side data the dedicated light-residual model uses
+/// for context. `top[col]` is the highest world y with direct sky in that
+/// column, or one below the chunk when the column never sees sky.
+struct LightData {
+    values: [Vec<u8>; LIGHT_TYPES],
+    emission: Vec<u8>,
+    top: Vec<i32>,
+    min_y: i32,
+    ys: Vec<i32>,
+}
+
+fn compute_light_data(doc: &nbt::Document) -> Option<LightData> {
     let (min_y, ny, emission, opacity) = chunk_light_grid(doc)?;
+    let ys = doc
+        .root
+        .get("sections")
+        .and_then(Tag::as_list)
+        .map(|sections| {
+            sections
+                .iter()
+                .filter_map(|section| section.get("Y").and_then(Tag::as_i64).map(|y| y as i32))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     if ny == 0 {
-        return Some(([Vec::new(), Vec::new()], min_y));
+        return Some(LightData {
+            values: [Vec::new(), Vec::new()],
+            emission,
+            top: vec![min_y * 16 - 1; 256],
+            min_y,
+            ys,
+        });
     }
     let block = compute_block_light(&opacity, &emission);
     let sky = compute_sky_light(&opacity, ny);
-    Some(([block, sky], min_y))
+    let mut top = vec![min_y * 16 - 1; 256];
+    for col in 0..256 {
+        for cy in (0..ny * 16).rev() {
+            if sky[cy * 256 + col] == 15 {
+                top[col] = min_y * 16 + cy as i32;
+                break;
+            }
+        }
+    }
+    Some(LightData {
+        values: [block, sky],
+        emission,
+        top,
+        min_y,
+        ys,
+    })
 }
 
 const RESIDUAL_SPARSE: u8 = 1;
@@ -2141,7 +2185,13 @@ fn omit_light(
     doc: &mut nbt::Document,
     values: &[Vec<u8>; LIGHT_TYPES],
     min_section_y: i32,
-) -> Option<(u8, usize, Vec<u8>, [usize; LIGHT_TYPES])> {
+) -> Option<(
+    u8,
+    usize,
+    Vec<u8>,
+    [Vec<LightArrayOut>; LIGHT_TYPES],
+    [usize; LIGHT_TYPES],
+)> {
     let ys: Vec<i32> = doc
         .root
         .get("sections")
@@ -2156,6 +2206,7 @@ fn omit_light(
 
     let mut fields: [Vec<(usize, usize)>; LIGHT_TYPES] = std::array::from_fn(|_| Vec::new());
     let mut payloads: [Vec<u8>; LIGHT_TYPES] = std::array::from_fn(|_| Vec::new());
+    let mut arrays: [Vec<LightArrayOut>; LIGHT_TYPES] = std::array::from_fn(|_| Vec::new());
     let mut mask = 0u8;
     let mut saved = 0usize;
     let mut mismatches = [0usize; LIGHT_TYPES];
@@ -2181,8 +2232,13 @@ fn omit_light(
                 if counts[ty] == 1 {
                     if let Tag::ByteArray(raw) = &value {
                         if raw.len() == LIGHT_ARRAY_BYTES {
-                            let (payload, changed) =
-                                encode_light_residual(raw, &values[ty][off..off + LIGHT_VOXELS]);
+                            let computed = &values[ty][off..off + LIGHT_VOXELS];
+                            let (payload, changed) = encode_light_residual(raw, computed);
+                            let mut diff = Vec::with_capacity(LIGHT_VOXELS);
+                            for (i, &value) in computed.iter().enumerate() {
+                                diff.push(light_nibble(raw, i) as i8 - value as i8);
+                            }
+                            arrays[ty].push(LightArrayOut { si, pos, diff });
                             fields[ty].push((si, pos));
                             payloads[ty].extend_from_slice(&payload);
                             mask |= 1 << ty;
@@ -2220,15 +2276,17 @@ fn omit_light(
             record.extend_from_slice(&payloads[ty]);
         }
     }
-    Some((mask, saved, record, mismatches))
+    Some((mask, saved, record, arrays, mismatches))
 }
 
 /// Recompute both light types, apply the per-section residual, and put each
 /// array back at its original position inside the section compound.
-fn restore_light(doc: &mut nbt::Document, record: &[u8]) -> Result<(), String> {
-    let Some((values, min_y)) = compute_light_values(doc) else {
-        return Err("cannot recompute light".into());
-    };
+fn restore_light_with_values(
+    doc: &mut nbt::Document,
+    record: &[u8],
+    values: &[Vec<u8>; LIGHT_TYPES],
+    min_y: i32,
+) -> Result<(), String> {
     let ys: Vec<i32> = doc
         .root
         .get("sections")
@@ -2390,12 +2448,49 @@ struct HeightmapOut {
     mismatches: usize,
 }
 
+struct LightArrayOut {
+    si: usize,
+    pos: usize,
+    diff: Vec<i8>,
+}
+
+struct LightChunkModel {
+    arrays: [Vec<LightArrayOut>; LIGHT_TYPES],
+    context: LightData,
+}
+
+/// The metadata half of a v17 light record: type mask and every removed
+/// array's `(section index, field position)`, without payloads. It is small and
+/// generic-PAQ coded once for the archive; the residual nibbles use `lres`.
+fn push_light_meta(blob: &mut Vec<u8>, mask: u8, arrays: &[Vec<LightArrayOut>; LIGHT_TYPES]) {
+    let mut rec = Vec::new();
+    rec.push(mask);
+    for ty in 0..LIGHT_TYPES {
+        if mask & (1 << ty) == 0 {
+            continue;
+        }
+        put_var_u32(&mut rec, arrays[ty].len() as u32);
+        for array in &arrays[ty] {
+            put_var_u32(&mut rec, array.si as u32);
+            put_var_u32(&mut rec, array.pos as u32);
+        }
+    }
+    put_var_u32(blob, rec.len() as u32);
+    blob.extend_from_slice(&rec);
+}
+
 #[derive(Default)]
 struct LightOut {
     present: bool,
     saved: usize,
+    /// v17-style sparse/RLE/dense record, kept for the statistics report.
     residual: Vec<u8>,
     mismatches: [usize; LIGHT_TYPES],
+    mask: u8,
+    arrays: [Vec<LightArrayOut>; LIGHT_TYPES],
+    /// Recomputed light and its side data; the dedicated residual model needs
+    /// it at decode as well.
+    context: Option<LightData>,
 }
 
 struct ChunkOut {
@@ -2443,7 +2538,7 @@ where
         // Heightmaps are recomputed from the original block data, before the
         // callback replaces coded sections with voxel sentinels.
         let recomputed = compute_heightmap_values(&doc, model);
-        let recomputed_light = compute_light_values(&doc);
+        let recomputed_light = compute_light_data(&doc);
         let heightmap_present = HEIGHTMAP_ORDER.iter().any(|ty| {
             doc.root
                 .get("Heightmaps")
@@ -2478,13 +2573,19 @@ where
             present: light_present,
             ..LightOut::default()
         };
-        if let Some((values, min_y)) = recomputed_light {
-            if let Some((mask, saved, residual, mismatches)) = omit_light(&mut doc, &values, min_y)
+        if let Some(data) = recomputed_light {
+            if let Some((mask, saved, residual, arrays, mismatches)) =
+                omit_light(&mut doc, &data.values, data.min_y)
             {
                 rec.light_mask = mask;
                 light.saved = saved;
                 light.residual = residual;
+                light.mask = mask;
+                light.arrays = arrays;
                 light.mismatches = mismatches;
+                if mask != 0 {
+                    light.context = Some(data);
+                }
             }
         }
         let (skel, cat_ranges) = write_skeleton_categorized(&doc);
@@ -2954,10 +3055,12 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let mut vpaq_chunk_sections: Vec<u32> = vec![0];
     let mut heightmap_residual_blob: Vec<u8> = Vec::new();
     let mut light_residual_blob: Vec<u8> = Vec::new();
+    let mut light_meta_blob: Vec<u8> = Vec::new();
+    let mut light_chunks: Vec<LightChunkModel> = Vec::new();
 
     for (ri, (x, z, raw)) in raw_regions.iter().enumerate() {
         let first_chunk = chunks.len() as u32;
-        for out in std::mem::take(&mut region_chunk_outs[ri]) {
+        for mut out in std::mem::take(&mut region_chunk_outs[ri]) {
             let base = skeleton_blob.len();
             for cat in 0..SKEL_CATEGORIES {
                 for &(start, len) in &out.cat_ranges[cat] {
@@ -2988,6 +3091,16 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                     stats.light_mismatch_values += out.light.mismatches.iter().sum::<usize>();
                     put_var_u32(&mut light_residual_blob, out.light.residual.len() as u32);
                     light_residual_blob.extend_from_slice(&out.light.residual);
+                    let context = out
+                        .light
+                        .context
+                        .take()
+                        .expect("omitted light has a recomputed context");
+                    push_light_meta(&mut light_meta_blob, out.rec.light_mask, &out.light.arrays);
+                    light_chunks.push(LightChunkModel {
+                        arrays: std::mem::take(&mut out.light.arrays),
+                        context,
+                    });
                 } else {
                     stats.light_kept_chunks += 1;
                 }
@@ -3291,12 +3404,43 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     stats.heightmap_residual_bytes = heightmap_residual_z.len();
 
     stats.light_residual_raw_bytes = light_residual_blob.len();
-    let light_residual_z = if light_residual_blob.is_empty() {
+    let light_meta_z = if light_meta_blob.is_empty() {
         Vec::new()
     } else {
-        crate::paq::encode_stream(&light_residual_blob)
+        crate::paq::encode_stream(&light_meta_blob)
     };
-    stats.light_residual_bytes = light_residual_z.len();
+    // Separate block- and sky-light models. Array order is archive order, type
+    // by type, matching the metadata stream.
+    let mut light_block_enc = lres::LightEncoder::new(0);
+    let mut light_sky_enc = lres::LightEncoder::new(1);
+    for ty in 0..LIGHT_TYPES {
+        for chunk in &light_chunks {
+            for array in &chunk.arrays[ty] {
+                let section_y = chunk.context.ys.get(array.si).copied().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "bad light section")
+                })?;
+                let off = (section_y - chunk.context.min_y) as usize * LIGHT_VOXELS;
+                let ctx = lres::ArrayCtx {
+                    ty: ty as u8,
+                    values: &chunk.context.values[ty],
+                    emission: &chunk.context.emission,
+                    top: &chunk.context.top,
+                    min_y: chunk.context.min_y,
+                    section_y,
+                    off,
+                };
+                let res = if ty == 0 {
+                    light_block_enc.encode_array(&ctx, &array.diff)
+                } else {
+                    light_sky_enc.encode_array(&ctx, &array.diff)
+                };
+                res.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            }
+        }
+    }
+    let light_block_z = light_block_enc.finish();
+    let light_sky_z = light_sky_enc.finish();
+    stats.light_residual_bytes = light_meta_z.len() + light_block_z.len() + light_sky_z.len();
 
     let mut w = BufWriter::new(File::create(archive)?);
     w.write_all(MAGIC)?;
@@ -3344,9 +3488,14 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     put_u64(&mut w, heightmap_residual_z.len() as u64)?;
     w.write_all(&heightmap_residual_z)?;
 
-    put_u64(&mut w, light_residual_blob.len() as u64)?;
-    put_u64(&mut w, light_residual_z.len() as u64)?;
-    w.write_all(&light_residual_z)?;
+    put_u64(&mut w, light_meta_blob.len() as u64)?;
+    put_u64(&mut w, light_meta_z.len() as u64)?;
+    w.write_all(&light_meta_z)?;
+
+    put_u64(&mut w, light_block_z.len() as u64)?;
+    w.write_all(&light_block_z)?;
+    put_u64(&mut w, light_sky_z.len() as u64)?;
+    w.write_all(&light_sky_z)?;
 
     put_u32(&mut w, vpaq_streams.len() as u32)?;
     for s in &vpaq_streams {
@@ -3586,40 +3735,74 @@ struct ArchiveChunk {
     skel_len: u32,
 }
 
-/// Restore one chunk's NBT from its skeleton and voxel source. The caller
-/// supplies the source because chunk scope gives every chunk its own model and
-/// region scope shares one across the region.
-fn restore_chunk(
+#[derive(Default)]
+struct LightMeta {
+    mask: u8,
+    arrays: [Vec<(usize, usize)>; LIGHT_TYPES],
+}
+
+/// A chunk after voxel and heightmap restoration, kept until the dedicated
+/// light-residual stream has been decoded. Light is recomputed once here and
+/// reused when the decoded residual is applied.
+enum PreparedChunk {
+    Raw(Vec<u8>),
+    Ready {
+        doc: nbt::Document,
+        light: Option<LightData>,
+    },
+}
+
+fn prepare_chunk(
     rec: &ArchiveChunk,
     skel: &[u8],
     source: Option<&mut VoxelSource<'_>>,
     model: &HeightmapModel,
     heightmap_residual: Option<&[u8]>,
-    light_residual: Option<&[u8]>,
-) -> Result<Vec<u8>, String> {
+) -> Result<PreparedChunk, String> {
     if rec.raw {
-        return Ok(skel.to_vec());
+        return Ok(PreparedChunk::Raw(skel.to_vec()));
     }
     let mut doc = nbt::parse(skel).map_err(|e| e.to_string())?;
-    let source = source.ok_or("missing voxel stream")?;
-    if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
-        let mut below = BelowTracker::default();
-        for section in sections {
-            let y = section_y(section);
-            let layer = below.layer(y);
-            let top = restore_section(section, source, layer)?;
-            below.advance(y, top);
+    {
+        let source = source.ok_or("missing voxel stream")?;
+        if let Some(sections) = doc.root.get_mut("sections").and_then(Tag::as_list_mut) {
+            let mut below = BelowTracker::default();
+            for section in sections {
+                let y = section_y(section);
+                let layer = below.layer(y);
+                let top = restore_section(section, source, layer)?;
+                below.advance(y, top);
+            }
         }
     }
     if rec.heightmap_mask != 0 {
         let residual = heightmap_residual.ok_or("missing heightmap residual")?;
         restore_heightmaps(&mut doc, rec.heightmap_mask, model, residual)?;
     }
-    if rec.has_light {
-        let residual = light_residual.ok_or("missing light residual")?;
-        restore_light(&mut doc, residual)?;
+    let light = if rec.has_light {
+        Some(compute_light_data(&doc).ok_or("cannot recompute light")?)
+    } else {
+        None
+    };
+    Ok(PreparedChunk::Ready { doc, light })
+}
+
+fn finish_prepared(
+    prepared: PreparedChunk,
+    rec: &ArchiveChunk,
+    light_record: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    match prepared {
+        PreparedChunk::Raw(bytes) => Ok(bytes),
+        PreparedChunk::Ready { mut doc, light } => {
+            if rec.has_light {
+                let record = light_record.ok_or("missing light residual")?;
+                let light = light.ok_or("missing recomputed light")?;
+                restore_light_with_values(&mut doc, record, &light.values, light.min_y)?;
+            }
+            Ok(nbt::write(&doc))
+        }
     }
-    Ok(nbt::write(&doc))
 }
 
 fn checked_nbt_len(rec: &ArchiveChunk, nbt: Vec<u8>) -> io::Result<Vec<u8>> {
@@ -3778,31 +3961,62 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         return Err(bad());
     }
 
-    let light_residual_raw_len = r.u64()? as usize;
-    let light_residual_z_len = r.u64()? as usize;
-    let light_residual_z = r.take(light_residual_z_len)?;
-    let light_residual_raw = if light_residual_raw_len == 0 {
+    let light_meta_raw_len = r.u64()? as usize;
+    let light_meta_z_len = r.u64()? as usize;
+    let light_meta_z = r.take(light_meta_z_len)?;
+    let light_meta_raw = if light_meta_raw_len == 0 {
         Vec::new()
     } else {
-        crate::paq::decode_stream(light_residual_z, light_residual_raw_len)
+        crate::paq::decode_stream(light_meta_z, light_meta_raw_len)
     };
-    if light_residual_raw.len() != light_residual_raw_len {
+    if light_meta_raw.len() != light_meta_raw_len {
         return Err(bad());
     }
-    let mut light_residuals: Vec<Option<(usize, usize)>> = vec![None; n_chunks];
-    let mut lrr = Rd::new(&light_residual_raw);
+    let mut light_metas: Vec<Option<LightMeta>> = (0..n_chunks).map(|_| None).collect();
+    let mut lmr = Rd::new(&light_meta_raw);
     for (i, c) in chunks.iter().enumerate() {
         if !c.has_light {
             continue;
         }
-        let len = get_var_u32(&mut lrr)? as usize;
-        let start = lrr.p;
-        lrr.take(len)?;
-        light_residuals[i] = Some((start, start + len));
+        let len = get_var_u32(&mut lmr)? as usize;
+        let rec = lmr.take(len)?;
+        let mut rr = Rd::new(rec);
+        let mask = rr.u8()?;
+        if mask == 0 || mask & !((1 << LIGHT_TYPES) - 1) != 0 {
+            return Err(bad());
+        }
+        let mut meta = LightMeta {
+            mask,
+            ..LightMeta::default()
+        };
+        for ty in 0..LIGHT_TYPES {
+            if mask & (1 << ty) == 0 {
+                continue;
+            }
+            let n = get_var_u32(&mut rr)? as usize;
+            if n > n_chunks.saturating_mul(256) {
+                return Err(bad());
+            }
+            meta.arrays[ty].reserve(n);
+            for _ in 0..n {
+                let si = get_var_u32(&mut rr)? as usize;
+                let pos = get_var_u32(&mut rr)? as usize;
+                meta.arrays[ty].push((si, pos));
+            }
+        }
+        if rr.p != rec.len() {
+            return Err(bad());
+        }
+        light_metas[i] = Some(meta);
     }
-    if lrr.p != light_residual_raw.len() {
+    if lmr.p != light_meta_raw.len() {
         return Err(bad());
     }
+
+    let light_block_z_len = r.u64()? as usize;
+    let light_block_z = r.take(light_block_z_len)?;
+    let light_sky_z_len = r.u64()? as usize;
+    let light_sky_z = r.take(light_sky_z_len)?;
 
     let n_streams = r.u32()? as usize;
     let want = match scope {
@@ -3979,62 +4193,52 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let heightmap_residual_for = |gci: usize| -> Option<&[u8]> {
         heightmap_residuals[gci].map(|(a, b)| &heightmap_residual_raw[a..b])
     };
-    let light_residual_for = |gci: usize| -> Option<&[u8]> {
-        light_residuals[gci].map(|(a, b)| &light_residual_raw[a..b])
-    };
 
+    // Decode voxel streams and recompute light once. The dedicated residual
+    // stream needs the recomputed light as context, so this pass must finish
+    // before that stream can be read.
+    let mut prepared_slots: Vec<Option<PreparedChunk>> = (0..n_chunks).map(|_| None).collect();
     if scope == PaqScope::Region {
-        // A region's model is sequential inside the region; independent regions
-        // decode and rebuild their `.mca` files concurrently.
-        crate::parallel::try_map_indexed(n_regions, threads, |ri| {
+        let parts = crate::parallel::try_map_indexed(
+            n_regions,
+            threads,
+            |ri| -> io::Result<Vec<PreparedChunk>> {
+                let reg = &regions[ri];
+                let region_params = if vpaq_params.len() == 1 {
+                    vpaq_params[0]
+                } else {
+                    vpaq_params[ri]
+                };
+                let mut source = VoxelSource::Coded {
+                    model: crate::vpaq::VoxelModel::with_params(region_params),
+                    decoder: RangeDecoder::new(stream_slices[ri]),
+                };
+                let mut out = Vec::with_capacity(reg.n);
+                for gci in reg.first..reg.first + reg.n {
+                    let c = &chunks[gci];
+                    let skel = &skeleton[skel_offsets[gci]..skel_offsets[gci + 1]];
+                    out.push(
+                        prepare_chunk(
+                            c,
+                            skel,
+                            Some(&mut source),
+                            &model,
+                            heightmap_residual_for(gci),
+                        )
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+                    );
+                }
+                Ok(out)
+            },
+        )?;
+        for (ri, list) in parts.into_iter().enumerate() {
             let reg = &regions[ri];
-            let region_params = if vpaq_params.len() == 1 {
-                vpaq_params[0]
-            } else {
-                vpaq_params[ri]
-            };
-            let mut source = VoxelSource::Coded {
-                model: crate::vpaq::VoxelModel::with_params(region_params),
-                decoder: RangeDecoder::new(stream_slices[ri]),
-            };
-            let mut out_chunks: Vec<(u16, u8, Vec<u8>)> = Vec::with_capacity(reg.n);
-            for gci in reg.first..reg.first + reg.n {
-                let c = &chunks[gci];
-                let skel = &skeleton[skel_offsets[gci]..skel_offsets[gci + 1]];
-                let nbt = restore_chunk(
-                    c,
-                    skel,
-                    Some(&mut source),
-                    &model,
-                    heightmap_residual_for(gci),
-                    light_residual_for(gci),
-                )
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                let nbt = checked_nbt_len(c, nbt)?;
-                out_chunks.push((c.index, c.compression, nbt));
+            for (gci, prepared) in (reg.first..reg.first + reg.n).zip(list) {
+                prepared_slots[gci] = Some(prepared);
             }
-            let outs: Vec<OutChunk<'_>> = out_chunks
-                .iter()
-                .map(|(index, compression, nbt)| OutChunk {
-                    index: *index,
-                    compression: *compression,
-                    nbt,
-                })
-                .collect();
-            let path = out_dir.join(region::region_filename(reg.x, reg.z));
-            region::write_region(&path, &header_for(reg.timestamps), &outs).map(|_| ())
-        })?;
-        // Every recorded length was checked above, so this matches the sum of
-        // the decoded buffers without keeping all regions alive at once.
-        stats.nbt_bytes = regions
-            .iter()
-            .flat_map(|r| &chunks[r.first..r.first + r.n])
-            .map(|c| c.nbt_len as usize)
-            .sum();
+        }
     } else {
-        // Chunk scope: every chunk has its own model and stream, so chunks are
-        // independent even inside one region.
-        let decoded = crate::parallel::try_map_indexed(n_chunks, threads, |gci| {
+        let parts = crate::parallel::try_map_indexed(n_chunks, threads, |gci| {
             let c = &chunks[gci];
             let skel = &skeleton[skel_offsets[gci]..skel_offsets[gci + 1]];
             let mut source = if let Some(data) = gpu_chunk_for(gci) {
@@ -4050,32 +4254,121 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                     decoder: RangeDecoder::new(stream_slices[gci]),
                 }
             };
-            let nbt = restore_chunk(
+            prepare_chunk(
                 c,
                 skel,
                 Some(&mut source),
                 &model,
                 heightmap_residual_for(gci),
-                light_residual_for(gci),
             )
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            checked_nbt_len(c, nbt)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
         })?;
-        stats.nbt_bytes = decoded.iter().map(|nbt| nbt.len()).sum();
-
-        crate::parallel::try_map_indexed(n_regions, threads, |ri| {
-            let reg = &regions[ri];
-            let outs: Vec<OutChunk<'_>> = (reg.first..reg.first + reg.n)
-                .map(|gci| OutChunk {
-                    index: chunks[gci].index,
-                    compression: chunks[gci].compression,
-                    nbt: &decoded[gci],
-                })
-                .collect();
-            let path = out_dir.join(region::region_filename(reg.x, reg.z));
-            region::write_region(&path, &header_for(reg.timestamps), &outs).map(|_| ())
-        })?;
+        for (slot, prepared) in prepared_slots.iter_mut().zip(parts) {
+            *slot = Some(prepared);
+        }
     }
+    let prepared: Vec<std::sync::Mutex<Option<PreparedChunk>>> = prepared_slots
+        .into_iter()
+        .map(std::sync::Mutex::new)
+        .collect();
+
+    // Start each chunk record with its v17 metadata. Payloads are appended by
+    // the dedicated decoders below, in the same order `restore_light` expects.
+    let mut light_records: Vec<Option<Vec<u8>>> = (0..n_chunks).map(|_| None).collect();
+    for (i, meta) in light_metas.iter().enumerate() {
+        let Some(meta) = meta else {
+            continue;
+        };
+        let mut record = Vec::new();
+        record.push(meta.mask);
+        for ty in 0..LIGHT_TYPES {
+            if meta.mask & (1 << ty) == 0 {
+                continue;
+            }
+            put_var_u32(&mut record, meta.arrays[ty].len() as u32);
+            for &(si, pos) in &meta.arrays[ty] {
+                put_var_u32(&mut record, si as u32);
+                put_var_u32(&mut record, pos as u32);
+            }
+        }
+        light_records[i] = Some(record);
+    }
+
+    let mut block_decoder = lres::LightDecoder::new(0);
+    let mut sky_decoder = lres::LightDecoder::new(1);
+    let mut block_reader = RangeDecoder::new(light_block_z);
+    let mut sky_reader = RangeDecoder::new(light_sky_z);
+    for ty in 0..LIGHT_TYPES {
+        let (decoder, reader) = if ty == 0 {
+            (&mut block_decoder, &mut block_reader)
+        } else {
+            (&mut sky_decoder, &mut sky_reader)
+        };
+        for (i, meta) in light_metas.iter().enumerate() {
+            let Some(meta) = meta else {
+                continue;
+            };
+            if meta.mask & (1 << ty) == 0 {
+                continue;
+            }
+            let guard = prepared[i].lock().unwrap();
+            let Some(PreparedChunk::Ready {
+                light: Some(data), ..
+            }) = guard.as_ref()
+            else {
+                return Err(bad());
+            };
+            for &(si, _pos) in &meta.arrays[ty] {
+                let Some(&section_y) = data.ys.get(si) else {
+                    return Err(bad());
+                };
+                if section_y < data.min_y {
+                    return Err(bad());
+                }
+                let off = (section_y - data.min_y) as usize * LIGHT_VOXELS;
+                if off + LIGHT_VOXELS > data.values[ty].len() {
+                    return Err(bad());
+                }
+                let ctx = lres::ArrayCtx {
+                    ty: ty as u8,
+                    values: &data.values[ty],
+                    emission: &data.emission,
+                    top: &data.top,
+                    min_y: data.min_y,
+                    section_y,
+                    off,
+                };
+                let payload = decoder
+                    .decode_array(&ctx, reader)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                light_records[i]
+                    .as_mut()
+                    .ok_or_else(bad)?
+                    .extend_from_slice(&payload);
+            }
+        }
+    }
+
+    let decoded = crate::parallel::try_map_indexed(n_chunks, threads, |gci| {
+        let prepared = prepared[gci].lock().unwrap().take().ok_or_else(bad)?;
+        let nbt = finish_prepared(prepared, &chunks[gci], light_records[gci].as_deref())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        checked_nbt_len(&chunks[gci], nbt)
+    })?;
+    stats.nbt_bytes = decoded.iter().map(|nbt| nbt.len()).sum();
+
+    crate::parallel::try_map_indexed(n_regions, threads, |ri| {
+        let reg = &regions[ri];
+        let outs: Vec<OutChunk<'_>> = (reg.first..reg.first + reg.n)
+            .map(|gci| OutChunk {
+                index: chunks[gci].index,
+                compression: chunks[gci].compression,
+                nbt: &decoded[gci],
+            })
+            .collect();
+        let path = out_dir.join(region::region_filename(reg.x, reg.z));
+        region::write_region(&path, &header_for(reg.timestamps), &outs).map(|_| ())
+    })?;
 
     stats.decode_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(stats)

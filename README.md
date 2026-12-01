@@ -258,6 +258,44 @@ for the propagation passes; encode is faster because xz sees much less
 skeleton. The full/large-world light benchmark is deferred until every CPU
 model is ported to CUDA; no full-world v17 run is claimed here.
 
+#### Dedicated light-residual model (archive v18)
+
+v17 fed the sparse/RLE light records to the generic byte PAQ model, which never
+saw the light field it was predicting. v18 codes the residual nibbles directly
+in `src/lres.rs`. Each array becomes runs of equal nonzero residuals separated
+by zero gaps: sparse arrays use run length 1, equal-delta runs become one event,
+and zero runs cost only their gap. Gaps, run lengths and deltas are coded by a
+context mixer. Block and sky light use separate models and separate streams;
+they do not share a context set. The per-array metadata (removed fields and
+their section/field positions) stays in a small generic-PAQ stream.
+
+The contexts include the recomputed light value at the event, the left, below
+and back recomputed values, the section y and x/z position, and the zero-run
+length. Sky light additionally uses the direct-sky surface: the event's height
+above/below the column's top-exposure value and that heightmap value itself,
+plus its own recomputed sky neighbours. Block light additionally uses the
+emitter strength at the event and the strongest emitter in the surrounding
+3x3x3 cells. Decode reconstructs the same v17 sparse record and applies it with
+the existing residual code, so the restored NBT is unchanged.
+
+Measurements on `r.0.0.mca` (794 chunks, `--vpaq-search 0`, CPU, 10 threads),
+with v17 and v18 packed and unpacked in the same session, byte-exact
+(0 mismatches):
+
+| metric | v17 | v18 |
+|---|---:|---:|
+| archive | 1,233,550 B | **1,184,069 B** |
+| decode | ~5.6 s | ~5.3 s |
+| light residual coded | 142.3 KB | **92.8 KB** |
+| block light | 77.4 KB | 43,352 B |
+| sky light | 64.0 KB | 48,023 B |
+| light manifest | (in residual) | 1,458 B |
+
+The dedicated residual is 49,497 B smaller than the generic-PAQ residual and
+the archive is 49,481 B smaller (4.01%). Decode is slightly faster (about
+5--6% over three warm runs) because the 505 KB generic-PAQ residual stream is
+gone. The full/large-world v18 benchmark is not claimed here.
+
 #### Skeleton coder benchmark (small regions)
 
 `skelbench` compares `xz -9e`, `zlib -9`, generic PAQ, PackBits RLE and
@@ -524,7 +562,7 @@ rows from the actual CUDA search. The 32-candidate measurement on
 ## Archive format
 
 ```
-VOXC, version 17
+VOXC, version 18
 u8  paq scope       0 = chunk, 1 = region
 u8  skeleton coder  0 = zlib, 1 = paq, 2 = xz
 vpaq params         count, then per model: table_bits, table_shift,
@@ -539,15 +577,19 @@ heightmaps          zlib-compressed table: key count, then per key
                     u16 length, bytes, u8 type mask
 heightmap residual  raw length, coded length, PAQ bytes; per chunk with a
                     heightmap mask: varint record length + record
-light residual      raw length, coded length, PAQ bytes; per chunk with bit 7:
+light manifest      raw length, coded length, PAQ bytes; per chunk with bit 7:
                     varint record length + record
+light block         coded length, dedicated light-PAQ bytes
+light sky           coded length, dedicated light-PAQ bytes
 streams             count, lengths, bytes
 ```
 
 The heightmap record stores an order mode, optional insertion positions, a
-nonzero-type mask and one residual per type. The light record stores the
-BlockLight/SkyLight mask, section/field insertion positions and one residual per
-removed array. Both residual streams are PAQ-coded independently.
+nonzero-type mask and one residual per type. The light manifest stores the
+BlockLight/SkyLight mask and each removed array's section/field insertion
+position; it is generic-PAQ coded. The block and sky residual nibbles are coded
+by separate dedicated models and written as two streams. Decode rebuilds the
+sparse light record from the manifest and those two streams, then applies it.
 
 The region and chunk tables preserve the present-chunk set and timestamps; the
 chunk NBT length is checked on decode. Nothing a game needs is inferred from
@@ -570,6 +612,7 @@ set. The reported `mismatches` must be 0.
 |---|---|
 | `src/main.rs` | CLI |
 | `src/codec.rs` | voxel-PAQ archive format, pack/unpack/verify |
+| `src/lres.rs` | dedicated block/sky light-residual PAQ model |
 | `src/nbt.rs` | byte-exact NBT reader/writer and block-state keys |
 | `src/region.rs` | `.mca` container reader/writer |
 | `src/greedy.rs` | 16^3 constants and greedy box experiment |
