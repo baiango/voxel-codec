@@ -23,7 +23,7 @@
 //! equal-delta runs. Reconstructed stored arrays are therefore byte-identical to
 //! the original heightmaps.
 
-use crate::paq::{squash, stretch, RangeDecoder, RangeEncoder};
+use crate::range::{squash, stretch, RangeDecoder, RangeEncoder};
 
 pub const COLS: usize = 256;
 pub const TYPES: usize = 6;

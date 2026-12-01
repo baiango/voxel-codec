@@ -12,7 +12,7 @@
 //! archive. The decoder only needs that parameter block.
 
 use crate::greedy::{idx, SEC, VOL};
-use crate::paq::{squash, stretch, RangeEncoder};
+use crate::range::{squash, stretch, RangeEncoder};
 
 /// Inputs of the mixer: sixteen voxel contexts, the 2x2x2 occupancy model, the
 /// indirect bit-history model, four 3-D gradient/edge contexts, the match
@@ -868,7 +868,7 @@ impl VoxelModel {
 
     fn decode_hist_meta(
         &mut self,
-        dec: &mut crate::paq::RangeDecoder<'_>,
+        dec: &mut crate::range::RangeDecoder<'_>,
         top_len: usize,
         top: &mut [u8; HIST_TOP],
     ) {
@@ -1241,7 +1241,7 @@ impl VoxelModel {
         palette_len: usize,
         palette_classes: &[u8],
         below_layer: Option<&Layer>,
-        dec: &mut crate::paq::RangeDecoder<'_>,
+        dec: &mut crate::range::RangeDecoder<'_>,
         out: &mut Section,
     ) {
         if self.weights[0][0] == 0 {
@@ -1417,7 +1417,7 @@ struct Neighbours {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paq::{RangeDecoder, RangeEncoder};
+    use crate::range::{RangeDecoder, RangeEncoder};
 
     fn sample() -> Section {
         let mut indices = [0u8; VOL];

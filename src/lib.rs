@@ -9,7 +9,7 @@ pub mod lres;
 pub mod nbt;
 pub mod ntok;
 pub mod palette;
-pub mod paq;
+pub mod range;
 pub mod parallel;
 pub mod region;
 pub mod vpaq;

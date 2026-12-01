@@ -16,7 +16,7 @@
 //! local emitter strength. The output is still the v17 sparse payload format,
 //! so the existing residual application path stays unchanged.
 
-use crate::paq::{squash, stretch, RangeDecoder, RangeEncoder};
+use crate::range::{squash, stretch, RangeDecoder, RangeEncoder};
 
 pub const VOXELS: usize = 4096;
 const NCTX: usize = 12;

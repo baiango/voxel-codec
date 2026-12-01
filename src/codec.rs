@@ -46,7 +46,7 @@ use crate::greedy::VOL;
 use crate::hres;
 use crate::lres;
 use crate::nbt::{self, Tag};
-use crate::paq::{RangeDecoder, RangeEncoder};
+use crate::range::{RangeDecoder, RangeEncoder};
 use crate::region::{self, Header, OutChunk};
 use crate::vpaq::{Layer, Section, VpaqParams, CPU_ONLY_FLAGS, FLAG_BLOCK_CLASS};
 
