@@ -138,21 +138,24 @@ on the benchmark box (12 available threads).
 | **default (v25, 2^13 tables), Apple M4 CPU** | **10.83 MB** | **Apple M4 (10 threads)** | **41.3 s** | **34.9 s** | **4.86x** | **3.00x** |
 | default (v25, 2^13 tables), Xeon CPU only | 10.83 MB | Xeon, 11 threads | 77.6 s | 68.5 s | 4.86x | 3.00x |
 | **default (v25, 2^13 tables), RTX 3070** | **10.83 MB** | **RTX 3070 + 11 threads** | **33.9 s** | **37.1 s** | **4.86x** | **3.00x** |
-| **default (v25, 2^13 tables), RTX 3090** | **10.83 MB** | **RTX 3090 + 32 threads** | **24.2 s** | **29.5 s** | **4.86x** | **3.00x** |
+| **default (v25, 2^13 tables), RTX 3090** | **10.83 MB** | **RTX 3090 + 12.3 CPU quota** | **24.2 s** | **29.5 s** | **4.86x** | **3.00x** |
 
 The default rows are from the current build and produce the same archive
 (`e998565b…`). GPU encode overlaps skeleton/palette/biome/light coding with the
 voxel kernel; CPU encode is unchanged. The Xeon and RTX 3070 rows were measured
 with `--threads 11` on the 12-thread box, so their encode times are conservative
-by one worker; exact 12-worker numbers were not taken. The RTX 3090 row uses
-32 threads. On the 3090 this world is only 2.8 warps/SM, so it is not a
-saturation test; the 70,225-chunk results are in the next section.
+by one worker; exact 12-worker numbers were not taken. The RTX 3090 row used
+`--threads 32`, but the instance quota is 12.288 CPUs
+(`cpu.cfs_quota_us=1,228,800`, `period=100,000`), so the effective host
+parallelism was ~12.3. On the 3090 this world is only 2.8 warps/SM, so it is not
+a saturation test; the 70,225-chunk results are in the next section.
 
 ### New World (2) on RTX 3090
 
 `New World (2)` is 90 region files, 70,225 chunks, 4.79 GB of decompressed
 NBT and 644 MB of `.mca` files. Measured with the current build,
-`--vpaq-search 0`, 32 threads, GPU-only decode, at 2^13 and 2^10 tables:
+`--vpaq-search 0`, 32 requested workers under the instance's 12.3-CPU quota,
+GPU-only decode, at 2^13 and 2^10 tables:
 
 | | bytes | encode | decode | kernel stage | recompute | mismatches |
 |---|---:|---:|---:|---:|---:|---:|
