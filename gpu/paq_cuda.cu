@@ -349,11 +349,24 @@ __device__ inline void vpaq_init_apm(uint16_t* table, int ctxs, const int16_t* s
     }
 }
 
+// Number of probability tables a model actually touches. The CUDA slot
+// allocator reserves only this many, and reset skips the rest. The values are
+// the highest active input plus one, so a warp's per-input indexing is
+// unchanged.
+__host__ __device__ __forceinline__ int vpaq_live_tables(uint16_t flags) {
+    int n = VPAQ_IND_IN + 1; // 16 contexts + occupancy + indirect
+    if (flags & VPAQ_FLAG_GRAD) n = VPAQ_GRAD_IN + VPAQ_GRAD_N;
+    if (flags & VPAQ_FLAG_BLOCK_CLASS) n = VPAQ_BC_IN + VPAQ_BC_N;
+    if (flags & VPAQ_FLAG_HIST) n = VPAQ_HIST_CLS_IN + 1;
+    return n;
+}
+
 __device__ inline void vpaq_reset(const VpaqParamsC& p, uint32_t* tbase, int ctx_stride,
                                   uint32_t tsize, int* weights, uint16_t* apm,
                                   uint16_t* iprob, uint32_t* match_table, uint16_t* ext,
                                   const int16_t* squash) {
-    for (int i = 0; i < VPAQ_NIN - 1; i++)
+    const int live = vpaq_live_tables((uint16_t)p.flags);
+    for (int i = 0; i < live; i++)
         for (uint32_t j = 0; j < tsize; j++) tbase[i * ctx_stride + j] = VPAQ_PROB_INIT;
     for (uint32_t j = 0; j < tsize; j++) tbase[VPAQ_IND_IN * ctx_stride + j] = VPAQ_FRESH_STATE;
     for (int j = 0; j < VPAQ_IPROB_N; j++) iprob[j] = (uint16_t)VPAQ_PROB_INIT;
@@ -1293,7 +1306,9 @@ __global__ void vpaq_decode_kernel(const uint8_t* streams, const uint64_t* strea
                                    uint32_t* tables, int* weights, uint16_t* apms,
                                    uint16_t* iprobs, uint32_t* match_tables, uint16_t* exts,
                                    const int16_t* stretch,
-                                   const int16_t* squash, int slots_total, int ctx_stride) {
+                                   const int16_t* squash, int slots_total, int ctx_stride,
+                                   int table_stride, int apm_stride, int match_stride,
+                                   int ext_stride) {
     int slot = blockIdx.x * blockDim.x + threadIdx.x;
     for (uint64_t wave = 0; wave < (uint64_t)n_chunks; wave += slots_total) {
         uint64_t job = wave + slot;
@@ -1302,12 +1317,12 @@ __global__ void vpaq_decode_kernel(const uint8_t* streams, const uint64_t* strea
             VpaqParamsC p = params[job];
             uint32_t tsize = 1u << p.table_bits;
             uint32_t tmask = tsize - 1;
-            uint32_t* tbase = tables + (uint64_t)slot * (VPAQ_NIN - 1) * ctx_stride;
+            uint32_t* tbase = tables + (uint64_t)slot * table_stride;
             int* wslot = weights + (uint64_t)slot * 8 * VPAQ_MIX_SETS * VPAQ_NIN;
-            uint16_t* apm = apms + (uint64_t)slot * VPAQ_APM_TOTAL;
+            uint16_t* apm = apms + (uint64_t)slot * apm_stride;
             uint16_t* iprob = iprobs + (uint64_t)slot * VPAQ_IPROB_N;
-            uint32_t* match_table = match_tables + (uint64_t)slot * ctx_stride;
-            uint16_t* ext = exts + (uint64_t)slot * VPAQ_EXT_N;
+            uint32_t* match_table = match_tables + (uint64_t)slot * match_stride;
+            uint16_t* ext = exts + (uint64_t)slot * ext_stride;
             uint32_t a = chunk_sec[job], b = chunk_sec[job + 1];
             vpaq_decode_chunk(streams + stream_off[job], stream_len[job], a, b,
                               palettes, below, classes, out, p, tbase, ctx_stride, tsize,
@@ -3003,31 +3018,40 @@ extern "C" int vpaq_decode_chunks_cuda(
     if ((e = cudaMemcpy(d_st, stretch.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy stretch", e);
     if ((e = cudaMemcpy(d_sq, squash.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy squash", e);
     int max_bits = 8;
-    for (int i = 0; i < n_chunks; i++)
+    uint16_t union_flags = 0;
+    for (int i = 0; i < n_chunks; i++) {
         if (params[i].table_bits > max_bits) max_bits = params[i].table_bits;
+        union_flags |= (uint16_t)params[i].flags;
+    }
     int ctx_stride = 1 << max_bits;
-    size_t per_slot = (size_t)(VPAQ_NIN - 1) * (size_t)ctx_stride * sizeof(uint32_t)
+    int n_tables = vpaq_live_tables(union_flags);
+    int table_stride = n_tables * ctx_stride;
+    int apm_stride = (union_flags & (VPAQ_FLAG_APM | VPAQ_FLAG_SSE2)) ? VPAQ_APM_TOTAL : 0;
+    int match_stride = (union_flags & VPAQ_FLAG_MATCH) ? ctx_stride : 0;
+    int ext_stride = (union_flags & (VPAQ_FLAG_MATCH | VPAQ_FLAG_HIST)) ? VPAQ_EXT_N : 0;
+    size_t per_slot = (size_t)table_stride * sizeof(uint32_t)
         + (size_t)VPAQ_IPROB_N * sizeof(uint16_t)
         + 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int)
-        + (size_t)VPAQ_APM_TOTAL * sizeof(uint16_t)
-        + (size_t)ctx_stride * sizeof(uint32_t)
-        + (size_t)VPAQ_EXT_N * sizeof(uint16_t);
+        + (size_t)apm_stride * sizeof(uint16_t)
+        + (size_t)match_stride * sizeof(uint32_t)
+        + (size_t)ext_stride * sizeof(uint16_t);
     int slots = 0;
     if (vpaq_slots(free_bytes, per_slot, n_chunks, block, &slots, err, err_len)) return 1;
-    if ((e = cudaMalloc(&d_tables, (size_t)slots * (VPAQ_NIN - 1) * (size_t)ctx_stride * sizeof(uint32_t))) != cudaSuccess) return fail("malloc tables", e);
+    if ((e = cudaMalloc(&d_tables, (size_t)slots * (size_t)table_stride * sizeof(uint32_t))) != cudaSuccess) return fail("malloc tables", e);
     if ((e = cudaMalloc(&d_w, (size_t)slots * 8 * VPAQ_MIX_SETS * VPAQ_NIN * sizeof(int))) != cudaSuccess) return fail("malloc weights", e);
     if ((e = cudaMalloc(&d_iprob, (size_t)slots * VPAQ_IPROB_N * sizeof(uint16_t))) != cudaSuccess) return fail("malloc iprob", e);
     uint16_t* d_apm = nullptr;
-    if ((e = cudaMalloc(&d_apm, (size_t)slots * VPAQ_APM_TOTAL * sizeof(uint16_t))) != cudaSuccess) return fail("malloc apm", e);
-    if ((e = cudaMalloc(&d_match, (size_t)slots * (size_t)ctx_stride * sizeof(uint32_t))) != cudaSuccess) return fail("malloc match", e);
-    if ((e = cudaMalloc(&d_ext, (size_t)slots * VPAQ_EXT_N * sizeof(uint16_t))) != cudaSuccess) return fail("malloc ext", e);
+    if ((e = cudaMalloc(&d_apm, (size_t)slots * (size_t)apm_stride * sizeof(uint16_t) + sizeof(uint16_t))) != cudaSuccess) return fail("malloc apm", e);
+    if ((e = cudaMalloc(&d_match, (size_t)slots * (size_t)match_stride * sizeof(uint32_t) + sizeof(uint32_t))) != cudaSuccess) return fail("malloc match", e);
+    if ((e = cudaMalloc(&d_ext, (size_t)slots * (size_t)ext_stride * sizeof(uint16_t) + sizeof(uint16_t))) != cudaSuccess) return fail("malloc ext", e);
     VpaqParamsC* d_params = nullptr;
     if ((e = cudaMalloc(&d_params, sizeof(VpaqParamsC) * n_chunks)) != cudaSuccess) return fail("malloc params", e);
     if ((e = cudaMemcpy(d_params, params, sizeof(VpaqParamsC) * n_chunks, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy params", e);
     vpaq_decode_kernel<<<slots / block, block>>>(d_streams, d_off, d_len, d_pal, d_below,
                                            d_cls, d_sec, n_chunks, d_params, d_out,
                                            d_tables, d_w, d_apm, d_iprob, d_match, d_ext,
-                                           d_st, d_sq, slots, ctx_stride);
+                                           d_st, d_sq, slots, ctx_stride, table_stride,
+                                           apm_stride, match_stride, ext_stride);
     if ((e = cudaGetLastError()) != cudaSuccess) return fail("launch", e);
     if ((e = cudaDeviceSynchronize()) != cudaSuccess) return fail("sync", e);
     if ((e = cudaMemcpy(out, d_out, out_bytes ? out_bytes : 1, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("copy out", e);
