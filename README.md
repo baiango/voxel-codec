@@ -142,6 +142,8 @@ on the benchmark box (12 available threads).
 | **default (v25, 2^13 tables), RTX 3090** | **10.83 MB** | **RTX 3090 + 12.3 CPU quota** | **24.2 s** | **29.5 s** | **4.86x** | **3.00x** |
 | default (v25, 2^13 tables), 2x RTX 3060 Ti | 10.83 MB | 2x RTX 3060 Ti + 16 threads | 22.3 s | 25.9 s | 4.86x | 3.00x |
 | **default (v25, 2^13 tables), 2x RTX 3070** | **10.83 MB** | **2x RTX 3070 + 24 threads** | **20.1 s** | **24.6 s** | **4.86x** | **3.00x** |
+| default (v25, 2^13 tables), RTX 5070 Ti | 10.83 MB | RTX 5070 Ti + 12 threads | 26.3 s | 32.2 s | 4.86x | 3.00x |
+| **default (v25, 2^13 tables), 4x RTX 5070 Ti** | **10.83 MB** | **4x RTX 5070 Ti + 12 threads** | **23.8 s** | **27.3 s** | **4.86x** | **3.00x** |
 
 The default rows are from the current build and produce the same archive
 (`e998565b…`). GPU encode overlaps skeleton/palette/biome/light coding with the
@@ -155,18 +157,19 @@ requested 10. It is within noise of the 9-thread result. The RTX 3090 row used
 parallelism was ~12.3. On the 3090 this world is only 2.8 warps/SM, so it is not
 a saturation test; the 70,225-chunk results are in the next section.
 
-Two-card rows split the chunks across both devices and produce the same
+Multi-GPU rows split the chunks across the devices and produce the same
 archive (`e998565b…`). Relative to one card on the same box, the 2x3060 Ti row
 scales 1.65x encode / 1.43x decode, and the 2x3070 row scales 1.64x / 1.38x.
 Decode scales less because each GPU gets half the warps while the host stages
-stay fixed.
+stay fixed. On the 16 GB 5070 Ti one card already fits the 7,314-chunk world in
+one wave, so four cards only improve 1.10x encode / 1.18x decode.
 
 ### New World (2)
 
 `New World (2)` is 90 region files, 70,225 chunks, 4.79 GB of decompressed NBT
 and 644 MB of `.mca` files. Baselines are Linear V1 conversions of the same
 regions; default rows use `--vpaq-search 0`, GPU-only unless the device says
-two GPUs.
+more than one GPU.
 
 | | bytes | device | encode | decode | vs region files | vs zlib payload |
 |---|---:|---|---:|---:|---:|---:|
@@ -176,8 +179,10 @@ two GPUs.
 | Linear V1, zstd 19 | 340.26 MB | Apple M4 | — | — | 1.89x | 1.42x |
 | **default (v25, 2^13)** | **160.27 MB** | **RTX 3090, 12.3 CPU quota** | **343.4 s** | **355.5 s** | **4.02x** | **3.01x** |
 | default (v25, 2^10) | 162.05 MB | RTX 3090, 12.3 CPU quota | 319.2 s | 349.8 s | 3.97x | 2.98x |
-| default (v25, 2^10) | 162.05 MB | 2x RTX 3070, 1 GPU | 416.3 s | 433.4 s | 3.97x | 2.98x |
-| **default (v25, 2^10)** | **162.05 MB** | **2x RTX 3070, 2 GPUs** | **216.9 s** | **256.2 s** | **3.97x** | **2.98x** |
+| default (v25, 2^10) | 162.05 MB | 2x RTX 3070, 1 GPU, 24 threads | 416.3 s | 433.4 s | 3.97x | 2.98x |
+| **default (v25, 2^10)** | **162.05 MB** | **2x RTX 3070, 2 GPUs, 24 threads** | **216.9 s** | **256.2 s** | **3.97x** | **2.98x** |
+| default (v25, 2^13) | 160.27 MB | 4x RTX 5070 Ti, 12 threads | 245.3 s | 177.6 s | 4.02x | 3.01x |
+| default (v25, 2^10) | 162.05 MB | 4x RTX 5070 Ti, 12 threads | 248.1 s | 178.1 s | 3.97x | 2.98x |
 
 The 2^13 archive SHA is `f5551409…b06e`; all 2^10 rows are
 `b7ea92c5…9f88`. The 2^13 world needs a 24 GB-class GPU: on an 8 GB 3070 its
@@ -190,6 +195,11 @@ one-GPU 2^10 run is wave-limited (~2,400 slots, ~28 waves); two GPUs get
 because it has two independent memory systems, a smaller per-GPU working set,
 and 24 host CPUs versus the 3090's 12.3-CPU quota; it is not a single-GPU
 comparison.
+
+On the 4x5070 Ti the 2^13 kernel is 88.8 s versus 256.7 s on the 3090, but
+wall decode is 177.6 s versus 355.5 s: the 12-CPU host recompute is 30.1 s and
+the remaining host stages dominate. 2^10 is no faster (178.1 s) and grows the
+archive 1.11%; on 16 GB cards stay at 2^13.
 
 The 2^13 archive is 2.12x smaller than Linear zstd 19 and 2.62x smaller than
 Linear zstd 6; at 2^10 the factors are 2.10x and 2.60x.
