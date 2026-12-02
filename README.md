@@ -138,13 +138,17 @@ on the benchmark box (12 available threads).
 | **default (v25, 2^13 tables), Apple M4 CPU** | **10.83 MB** | **Apple M4 (10 threads)** | **41.3 s** | **34.9 s** | **4.86x** | **3.00x** |
 | default (v25, 2^13 tables), Xeon CPU only | 10.83 MB | Xeon, 11 threads | 77.6 s | 68.5 s | 4.86x | 3.00x |
 | **default (v25, 2^13 tables), RTX 3070** | **10.83 MB** | **RTX 3070 + 11 threads** | **33.9 s** | **37.1 s** | **4.86x** | **3.00x** |
+| default (v25, 2^13 tables), RTX 3060 Ti | 10.83 MB | RTX 3060 Ti + 10 threads (9.6 quota) | 37.6 s | 38.3 s | 4.86x | 3.00x |
 | **default (v25, 2^13 tables), RTX 3090** | **10.83 MB** | **RTX 3090 + 12.3 CPU quota** | **24.2 s** | **29.5 s** | **4.86x** | **3.00x** |
 
 The default rows are from the current build and produce the same archive
 (`e998565b…`). GPU encode overlaps skeleton/palette/biome/light coding with the
 voxel kernel; CPU encode is unchanged. The Xeon and RTX 3070 rows were measured
 with `--threads 11` on the 12-thread box, so their encode times are conservative
-by one worker; exact 12-worker numbers were not taken. The RTX 3090 row used
+by one worker; exact 12-worker numbers were not taken. The RTX 3060 Ti row requested 10
+threads under a 9.6-CPU quota; the CLI prints 9 because
+`available_parallelism()` floors the quota, but the worker pools received the
+requested 10. It is within noise of the 9-thread result. The RTX 3090 row used
 `--threads 32`, but the instance quota is 12.288 CPUs
 (`cpu.cfs_quota_us=1,228,800`, `period=100,000`), so the effective host
 parallelism was ~12.3. On the 3090 this world is only 2.8 warps/SM, so it is not
