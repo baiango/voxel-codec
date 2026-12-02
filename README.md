@@ -154,6 +154,22 @@ requested 10. It is within noise of the 9-thread result. The RTX 3090 row used
 parallelism was ~12.3. On the 3090 this world is only 2.8 warps/SM, so it is not
 a saturation test; the 70,225-chunk results are in the next section.
 
+### Dual RTX 3060 Ti
+
+Same 12-region world, two 8 GB RTX 3060 Ti cards, 16 host CPUs,
+`--threads 16`. One GPU takes two waves; splitting the chunks gives each GPU
+one wave, so the host stages and per-GPU occupancy limit the scaling.
+
+| GPUs | encode | decode | kernel stage | archive SHA | mismatches |
+|---|---:|---:|---:|---|---:|
+| 1 | 36.8 s | 37.0 s | 31.9 s | `e998565b…` | 0 |
+| 2 | **22.3 s** | **25.9 s** | **20.8 s** | `e998565b…` | 0 |
+| speedup | **1.65×** | **1.43×** | 1.54× | — | — |
+
+The archives are byte-identical. Decode scales less than encode because each
+GPU gets half the warps (about 3 warps/SM) while the palette, light, NBT and
+region-write stages remain host-bound.
+
 ### New World (2) on RTX 3090
 
 `New World (2)` is 90 region files, 70,225 chunks, 4.79 GB of decompressed
