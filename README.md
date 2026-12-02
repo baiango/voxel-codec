@@ -181,10 +181,24 @@ the host stages and halved per-GPU occupancy limit the scaling.
 | 2 | **20.1 s** | **24.6 s** | **19.2 s** | `e998565b…` | 0 |
 | speedup | **1.64×** | **1.38×** | 1.48× | — | — |
 
-The archives are byte-identical. New World (2) at 2^13 cannot run on these
-8 GB cards: its decoded/encode index buffer is 70,225 x 24 x 4096 = 6.9 GB,
-which leaves no room for the PAQ tables (`cudaMalloc(tables) failed: out of
-memory`). That world needs a 24 GB-class GPU at 2^13, or smaller tables.
+The archives are byte-identical.
+
+New World (2) at 2^13 cannot run on these 8 GB cards: its decoded/encode index
+buffer is 70,225 x 24 x 4096 = 6.9 GB, which leaves no room for the PAQ tables
+(`cudaMalloc(tables) failed: out of memory`). At 2^10 it fits:
+
+| GPUs | encode | decode | kernel stage | recompute | archive | mismatches |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 416.3 s | 433.4 s | 375.4 s | 14.6 s | 162.05 MB | 0 |
+| 2 | **216.9 s** | **256.2 s** | **199.1 s** | 14.7 s | 162.05 MB | 0 |
+| speedup | **1.92×** | **1.69×** | 1.89× | — | — | — |
+
+Both 1- and 2-GPU packs produce SHA `b7ea92c5…9f88`, identical to the 3090's
+2^10 archive. The one-GPU decode is wave-limited (about 2,400 slots, ~28 waves)
+while two GPUs get about 12,000 slots each (~3 waves), hence the encode scales
+better than decode. The slot allocator now re-queries free memory after the
+large buffers, so it sizes tables inside the actual remaining memory instead of
+the pre-allocation figure.
 
 ### New World (2) on RTX 3090
 

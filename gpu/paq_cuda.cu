@@ -1801,6 +1801,12 @@ extern "C" int vpaq_encode_chunks_cuda(
     if ((e = cudaMalloc(&d_sq, sizeof(int16_t) * 4096)) != cudaSuccess) return fail("cudaMalloc(squash)", e);
     if ((e = cudaMemcpy(d_st, stretch.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("cudaMemcpy(stretch)", e);
     if ((e = cudaMemcpy(d_sq, squash.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("cudaMemcpy(squash)", e);
+    // Size the model slots from memory that is still free after the large
+    // input/output buffers; the pre-allocation figure would overcommit the
+    // device on worlds whose index buffer is several GB.
+    uint64_t total_bytes = 0;
+    if ((e = cudaMemGetInfo(&free_bytes, &total_bytes)) != cudaSuccess)
+        return fail("cudaMemGetInfo after input/output buffers", e);
     int max_bits = 8;
     for (int i = 0; i < n_chunks; i++)
         if (params[i].table_bits > max_bits) max_bits = params[i].table_bits;
@@ -3002,6 +3008,12 @@ extern "C" int vpaq_decode_chunks_cuda(
     if ((e = cudaMalloc(&d_sq, sizeof(int16_t) * 4096)) != cudaSuccess) return fail("malloc squash", e);
     if ((e = cudaMemcpy(d_st, stretch.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy stretch", e);
     if ((e = cudaMemcpy(d_sq, squash.data(), sizeof(int16_t) * 4096, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("copy squash", e);
+    // Size the model slots from memory that is still free after the large
+    // input/output buffers; the pre-allocation figure would overcommit the
+    // device on worlds whose index buffer is several GB.
+    uint64_t total_bytes = 0;
+    if ((e = cudaMemGetInfo(&free_bytes, &total_bytes)) != cudaSuccess)
+        return fail("cudaMemGetInfo after input/output buffers", e);
     int max_bits = 8;
     for (int i = 0; i < n_chunks; i++)
         if (params[i].table_bits > max_bits) max_bits = params[i].table_bits;
