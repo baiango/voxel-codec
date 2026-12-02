@@ -8,6 +8,11 @@ which recompressed each category separately just to print a size table. It
 cost 19.8 s per small-world encode (about 20% of CPU encode and 30% of CUDA
 encode) and has been removed. Decode times and archive sizes are unaffected.
 
+The CUDA encode path now also overlaps skeleton, palette, biome and light
+coding with the voxel kernel. On the loaded benchmark box that took the
+small-world CUDA encode from 46.3 s to 33.9 s with the same archive; the
+CPU path is unchanged because its voxel pass already uses every thread.
+
 ## Full small world (12 regions, 7,314 chunks, CPU 10 threads)
 
 | table bits | entries | model/chunk | archive bytes | vs 2^17 | encode |
