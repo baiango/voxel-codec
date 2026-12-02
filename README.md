@@ -140,6 +140,8 @@ on the benchmark box (12 available threads).
 | **default (v25, 2^13 tables), RTX 3070** | **10.83 MB** | **RTX 3070 + 24 threads** | **32.9 s** | **34.0 s** | **4.86x** | **3.00x** |
 | default (v25, 2^13 tables), RTX 3060 Ti | 10.83 MB | RTX 3060 Ti + 10 threads (9.6 quota) | 37.6 s | 38.3 s | 4.86x | 3.00x |
 | **default (v25, 2^13 tables), RTX 3090** | **10.83 MB** | **RTX 3090 + 12.3 CPU quota** | **24.2 s** | **29.5 s** | **4.86x** | **3.00x** |
+| default (v25, 2^13 tables), 2x RTX 3060 Ti | 10.83 MB | 2x RTX 3060 Ti + 16 threads | 22.3 s | 25.9 s | 4.86x | 3.00x |
+| **default (v25, 2^13 tables), 2x RTX 3070** | **10.83 MB** | **2x RTX 3070 + 24 threads** | **20.1 s** | **24.6 s** | **4.86x** | **3.00x** |
 
 The default rows are from the current build and produce the same archive
 (`e998565b…`). GPU encode overlaps skeleton/palette/biome/light coding with the
@@ -153,38 +155,12 @@ requested 10. It is within noise of the 9-thread result. The RTX 3090 row used
 parallelism was ~12.3. On the 3090 this world is only 2.8 warps/SM, so it is not
 a saturation test; the 70,225-chunk results are in the next section.
 
-### Dual RTX 3060 Ti
+Two-card rows split the chunks across both devices and produce the same
+archive (`e998565b…`). Relative to one card on the same box, the 2x3060 Ti row
+scales 1.65x encode / 1.43x decode, and the 2x3070 row scales 1.64x / 1.38x.
+Decode scales less because each GPU gets half the warps while the host stages
+stay fixed.
 
-Same 12-region world, two 8 GB RTX 3060 Ti cards, 16 host CPUs,
-`--threads 16`. One GPU takes two waves; splitting the chunks gives each GPU
-one wave, so the host stages and per-GPU occupancy limit the scaling.
-
-| GPUs | encode | decode | kernel stage | archive SHA | mismatches |
-|---|---:|---:|---:|---|---:|
-| 1 | 36.8 s | 37.0 s | 31.9 s | `e998565b…` | 0 |
-| 2 | **22.3 s** | **25.9 s** | **20.8 s** | `e998565b…` | 0 |
-| speedup | **1.65×** | **1.43×** | 1.54× | — | — |
-
-The archives are byte-identical. Decode scales less than encode because each
-GPU gets half the warps (about 3 warps/SM) while the palette, light, NBT and
-region-write stages remain host-bound.
-
-### Dual RTX 3070
-
-Same 12-region world, two 8 GB RTX 3070 cards, 24 host CPUs,
-`--threads 24`. One GPU takes two waves; two GPUs give each card one wave, so
-the host stages and halved per-GPU occupancy limit the scaling.
-
-| GPUs | encode | decode | kernel stage | archive SHA | mismatches |
-|---|---:|---:|---:|---|---:|
-| 1 | 32.9 s | 34.0 s | 28.5 s | `e998565b…` | 0 |
-| 2 | **20.1 s** | **24.6 s** | **19.2 s** | `e998565b…` | 0 |
-| speedup | **1.64×** | **1.38×** | 1.48× | — | — |
-
-The archives are byte-identical.
-
-New World (2) does not fit these cards at 2^13; its 6.9 GB index buffer
-leaves no room for the tables. Its 2^10 results are in the next section.
 ### New World (2)
 
 `New World (2)` is 90 region files, 70,225 chunks, 4.79 GB of decompressed NBT
