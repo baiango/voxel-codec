@@ -164,31 +164,35 @@ stay fixed.
 ### New World (2)
 
 `New World (2)` is 90 region files, 70,225 chunks, 4.79 GB of decompressed NBT
-and 644 MB of `.mca` files. `--vpaq-search 0`; GPU-only unless the GPUs column
-says 2.
+and 644 MB of `.mca` files. Baselines are Linear V1 conversions of the same
+regions; default rows use `--vpaq-search 0`, GPU-only unless the device says
+two GPUs.
 
-| device | tables | GPUs | archive | encode | decode | kernel stage | recompute | mismatches |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| RTX 3090 (12.3 CPU quota) | 2^13 | 1 | 160.27 MB | 343.4 s | 355.5 s | 256.7 s | 38.8 s | 0 |
-| RTX 3090 (12.3 CPU quota) | 2^10 | 1 | 162.05 MB | 319.2 s | 349.8 s | 251.8 s | 35.3 s | 0 |
-| 2x RTX 3070 (24 CPUs) | 2^10 | 1 | 162.05 MB | 416.3 s | 433.4 s | 375.4 s | 14.6 s | 0 |
-| 2x RTX 3070 (24 CPUs) | 2^10 | 2 | 162.05 MB | **216.9 s** | **256.2 s** | **199.1 s** | 14.7 s | 0 |
-| 2x RTX 3070 speedup | | | | **1.92x** | **1.69x** | 1.89x | | |
+| | bytes | device | encode | decode | vs region files | vs zlib payload |
+|---|---:|---|---:|---:|---:|---:|
+| original `.mca` files | 644.01 MB | — | — | — | 1.00x | 0.75x |
+| Minecraft zlib payloads | 483.03 MB | — | — | — | 1.33x | 1.00x |
+| Linear V1, zstd 6 | 420.56 MB | Apple M4 | — | — | 1.53x | 1.15x |
+| Linear V1, zstd 19 | 340.26 MB | Apple M4 | — | — | 1.89x | 1.42x |
+| **default (v25, 2^13)** | **160.27 MB** | **RTX 3090, 12.3 CPU quota** | **343.4 s** | **355.5 s** | **4.02x** | **3.01x** |
+| default (v25, 2^10) | 162.05 MB | RTX 3090, 12.3 CPU quota | 319.2 s | 349.8 s | 3.97x | 2.98x |
+| default (v25, 2^10) | 162.05 MB | 2x RTX 3070, 1 GPU | 416.3 s | 433.4 s | 3.97x | 2.98x |
+| **default (v25, 2^10)** | **162.05 MB** | **2x RTX 3070, 2 GPUs** | **216.9 s** | **256.2 s** | **3.97x** | **2.98x** |
 
-The 2^13 archive is 4.02x smaller than the 644 MB region files and has SHA
-`f5551409...b06e`. All 2^10 rows have SHA `b7ea92c5...9f88`: the 3090 and both
-3070 packs produce the same archive. The 2^13 world needs a 24 GB-class GPU;
-on an 8 GB 3070 its 6.9 GB index buffer leaves no room for the tables. At 2^10
-the slot allocator sizes tables from the memory left after that buffer, so the
-8 GB cards fit.
+The 2^13 archive SHA is `f5551409…b06e`; all 2^10 rows are
+`b7ea92c5…9f88`. The 2^13 world needs a 24 GB-class GPU: on an 8 GB 3070 its
+6.9 GB index buffer leaves no room for the tables. At 2^10 the slot allocator
+sizes tables from the memory left after that buffer, so the 8 GB cards fit.
 
-The 3090 at 2^10 fits the world in roughly one wave (about 26.8 warps/SM), but
-decode improves only 1.6% over 2^13 and the archive grows 1.11%. On the dual
-3070, one GPU at 2^10 is wave-limited (about 2,400 slots, ~28 waves) while two
-GPUs get about 12,000 slots each (~3 waves), hence encode scales 1.92x and
-decode 1.69x. The 2x3070 combination beats one 3090 at 2^10 because it has two
-independent memory systems, a smaller per-GPU working set, and 24 host CPUs
-versus the 3090's 12.3-CPU quota. It is not a single-GPU comparison.
+The 2x3070 2^10 row scales 1.92x encode and 1.69x decode over one 3070. The
+one-GPU 2^10 run is wave-limited (~2,400 slots, ~28 waves); two GPUs get
+~12,000 slots each (~3 waves). The 2x3070 combination beats one 3090 at 2^10
+because it has two independent memory systems, a smaller per-GPU working set,
+and 24 host CPUs versus the 3090's 12.3-CPU quota; it is not a single-GPU
+comparison.
+
+The 2^13 archive is 2.12x smaller than Linear zstd 19 and 2.62x smaller than
+Linear zstd 6; at 2^10 the factors are 2.10x and 2.60x.
 
 ### Previous model (v11, `flags=0`)
 
@@ -209,7 +213,7 @@ path as everything else; no voxel transform is needed.
 The Linear rows are the classic xymb Linear V1 format, converted from the same
 12 `.mca` files with `LinearTools/convert_region_files.py mca2linear` at zstd
 levels 6 (the tool default) and 19. Level 6 gives 28.03 MB; level 19 gives
-22.48 MB. The default codec is 1.17x smaller than Linear at level 19, and 1.45x
+22.48 MB. The default codec is 2.08x smaller than Linear at level 19, and 2.59x
 smaller than Linear's default level 6.
 
 ### CPU threading on M4
