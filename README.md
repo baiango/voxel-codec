@@ -148,20 +148,26 @@ by one worker; exact 12-worker numbers were not taken.
 ### New World (2) on RTX 3090
 
 `New World (2)` is 90 region files, 70,225 chunks, 4.79 GB of decompressed
-NBT and 644 MB of `.mca` files. Measured with the current build, default
-2^13 tables, `--vpaq-search 0`, 32 threads, GPU-only decode:
+NBT and 644 MB of `.mca` files. Measured with the current build,
+`--vpaq-search 0`, 32 threads, GPU-only decode, at 2^13 and 2^10 tables:
 
 | | bytes | encode | decode | kernel stage | recompute | mismatches |
 |---|---:|---:|---:|---:|---:|---:|
 | New World (2), 2^13, RTX 3090 | 160.27 MB (24.9%) | 343.4 s | 355.5 s | 256.7 s | 38.8 s | 0 |
+| New World (2), 2^10, RTX 3090 | 162.05 MB (25.2%) | 319.2 s | 349.8 s | 251.8 s | 35.3 s | 0 |
 
-The archive is 4.02x smaller than the 644 MB region files; archive SHA is
+The 2^13 archive is 4.02x smaller than the 644 MB region files; SHA is
 `f5551409…b06e`. Decode is 197.6 chunks/s. That is slower per chunk than the
 7,314-chunk world on the same 3090 (242 chunks/s), even though occupancy rises
 from 2.8 to about 9.1 warps/SM. At 2^13 the 24 GB device holds roughly 24,000
-slots, so the 70,225 chunks run in three waves; the serial prepass and the
-38.8 s host recompute are on the critical path. The 3090 is faster than the
-3060 Ti here, but the larger world is more work rather than better saturation.
+slots, so the 70,225 chunks run in three waves.
+
+The 2^10 run fits all 70,225 chunks in one wave at about 26.8 warps/SM, but it
+only improves decode by 1.6% and the kernel stage by 1.9%; archive size grows
+by 1.11% (SHA `b7ea92c5…9f88`). Encode is 7% faster. Occupancy is not the
+dominant limiter even here: the serial prepass, the per-bit table probes and
+the 35-39 s host recompute remain on the critical path. Default stays 2^13 for
+decode; 2^10 is only interesting if encode time is the priority.
 
 ### Previous model (v11, `flags=0`)
 
