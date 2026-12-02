@@ -137,15 +137,14 @@ on the benchmark box (12 available threads).
 | Linear V1, zstd 19 | 22.48 MB | Apple M4 | 15.94 s | 1.79 s | 2.34x | 1.45x |
 | **default (v25, 2^13 tables), Apple M4 CPU** | **10.83 MB** | **Apple M4 (10 threads)** | **41.3 s** | **34.9 s** | **4.86x** | **3.00x** |
 | default (v25, 2^13 tables), Xeon CPU only | 10.83 MB | Xeon, 11 threads | 77.6 s | 68.5 s | 4.86x | 3.00x |
-| **default (v25, 2^13 tables), RTX 3070** | **10.83 MB** | **RTX 3070 + 11 threads** | **33.9 s** | **37.1 s** | **4.86x** | **3.00x** |
+| **default (v25, 2^13 tables), RTX 3070** | **10.83 MB** | **RTX 3070 + 24 threads** | **32.9 s** | **34.0 s** | **4.86x** | **3.00x** |
 | default (v25, 2^13 tables), RTX 3060 Ti | 10.83 MB | RTX 3060 Ti + 10 threads (9.6 quota) | 37.6 s | 38.3 s | 4.86x | 3.00x |
 | **default (v25, 2^13 tables), RTX 3090** | **10.83 MB** | **RTX 3090 + 12.3 CPU quota** | **24.2 s** | **29.5 s** | **4.86x** | **3.00x** |
 
 The default rows are from the current build and produce the same archive
 (`e998565b…`). GPU encode overlaps skeleton/palette/biome/light coding with the
-voxel kernel; CPU encode is unchanged. The Xeon and RTX 3070 rows were measured
-with `--threads 11` on the 12-thread box, so their encode times are conservative
-by one worker; exact 12-worker numbers were not taken. The RTX 3060 Ti row requested 10
+voxel kernel; CPU encode is unchanged. The Xeon row was measured with `--threads 11`
+on the 12-thread box; the RTX 3070 row uses 24 threads. The RTX 3060 Ti row requested 10
 threads under a 9.6-CPU quota; the CLI prints 9 because
 `available_parallelism()` floors the quota, but the worker pools received the
 requested 10. It is within noise of the 9-thread result. The RTX 3090 row used
@@ -169,6 +168,23 @@ one wave, so the host stages and per-GPU occupancy limit the scaling.
 The archives are byte-identical. Decode scales less than encode because each
 GPU gets half the warps (about 3 warps/SM) while the palette, light, NBT and
 region-write stages remain host-bound.
+
+### Dual RTX 3070
+
+Same 12-region world, two 8 GB RTX 3070 cards, 24 host CPUs,
+`--threads 24`. One GPU takes two waves; two GPUs give each card one wave, so
+the host stages and halved per-GPU occupancy limit the scaling.
+
+| GPUs | encode | decode | kernel stage | archive SHA | mismatches |
+|---|---:|---:|---:|---|---:|
+| 1 | 32.9 s | 34.0 s | 28.5 s | `e998565b…` | 0 |
+| 2 | **20.1 s** | **24.6 s** | **19.2 s** | `e998565b…` | 0 |
+| speedup | **1.64×** | **1.38×** | 1.48× | — | — |
+
+The archives are byte-identical. New World (2) at 2^13 cannot run on these
+8 GB cards: its decoded/encode index buffer is 70,225 x 24 x 4096 = 6.9 GB,
+which leaves no room for the PAQ tables (`cudaMalloc(tables) failed: out of
+memory`). That world needs a 24 GB-class GPU at 2^13, or smaller tables.
 
 ### New World (2) on RTX 3090
 
