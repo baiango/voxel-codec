@@ -1299,21 +1299,39 @@ fn encode_skeleton_stream(raw: &[u8], threads: usize) -> io::Result<(u8, Vec<u8>
 
 /// Decode skeleton coders kept for older archives: code 0 is zlib, code 2 is
 /// raw xz and code 3 is xz over the NBT token stream.
+/// Largest expansion ratio accepted for any archive stream. Legitimate
+/// streams stay well below this (the skeleton is ~30x, palettes ~80x), so a
+/// declared output far above the coded size is a decompression bomb.
+const MAX_STREAM_RATIO: usize = 4096;
+
+fn checked_raw_len(raw_len: usize, coded_len: usize) -> io::Result<usize> {
+    let limit = coded_len.saturating_mul(MAX_STREAM_RATIO).max(1 << 20);
+    if raw_len > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("declared stream length {raw_len} exceeds {limit} for {coded_len} coded bytes"),
+        ));
+    }
+    Ok(raw_len)
+}
+
 fn decode_skeleton(coder: u8, raw_len: usize, z: &[u8]) -> io::Result<Vec<u8>> {
+    let raw_len = checked_raw_len(raw_len, z.len())?;
+    let limit = (raw_len as u64).saturating_add(1);
     let out = match coder {
         0 => {
             let mut v = Vec::new();
-            ZlibDecoder::new(z).read_to_end(&mut v)?;
+            ZlibDecoder::new(z).take(limit).read_to_end(&mut v)?;
             v
         }
         2 => {
             let mut v = Vec::new();
-            XzDecoder::new(z).read_to_end(&mut v)?;
+            XzDecoder::new(z).take(limit).read_to_end(&mut v)?;
             v
         }
         3 => {
             let mut v = Vec::new();
-            XzDecoder::new(z).read_to_end(&mut v)?;
+            XzDecoder::new(z).take(limit).read_to_end(&mut v)?;
             crate::ntok::decode(&v)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
         }
@@ -2699,14 +2717,16 @@ fn compress_small(raw: &[u8]) -> io::Result<(u8, Vec<u8>)> {
 }
 
 fn decompress_small(coder: u8, raw_len: usize, coded: &[u8]) -> io::Result<Vec<u8>> {
+    let raw_len = checked_raw_len(raw_len, coded.len())?;
+    let limit = (raw_len as u64).saturating_add(1);
     let mut out = Vec::with_capacity(raw_len);
     match coder {
         MANIFEST_RAW => out.extend_from_slice(coded),
         MANIFEST_ZLIB => {
-            ZlibDecoder::new(coded).read_to_end(&mut out)?;
+            ZlibDecoder::new(coded).take(limit).read_to_end(&mut out)?;
         }
         MANIFEST_XZ => {
-            XzDecoder::new(coded).read_to_end(&mut out)?;
+            XzDecoder::new(coded).take(limit).read_to_end(&mut out)?;
         }
         _ => return Err(bad()),
     }
@@ -4018,6 +4038,15 @@ struct ArchiveChunk {
 
 fn read_archive_chunk(r: &mut Rd<'_>) -> io::Result<ArchiveChunk> {
     let index = r.u16()?;
+    if index as usize >= region::CHUNKS_PER_REGION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "chunk index {index} is outside the {}-slot Anvil table",
+                region::CHUNKS_PER_REGION
+            ),
+        ));
+    }
     let compression = r.u8()?;
     let flags = r.u8()?;
     let raw = flags & 1 != 0;
@@ -4040,8 +4069,15 @@ fn read_archive_chunk(r: &mut Rd<'_>) -> io::Result<ArchiveChunk> {
 
 fn read_regions(r: &mut Rd<'_>) -> io::Result<Vec<ArchiveRegion>> {
     let n = r.u32()? as usize;
-    if n > 1_000_000 {
-        return Err(bad());
+    // One record is 8 + 1024*4 + 8 bytes; a count that cannot fit in the
+    // remaining metadata is corrupt, and accepting it would pre-allocate and
+    // later write one file per declared region.
+    let remaining = r.b.len().saturating_sub(r.p);
+    if n > remaining / (8 + region::CHUNKS_PER_REGION * 4 + 8) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("declared {n} regions but only {remaining} metadata bytes remain"),
+        ));
     }
     let mut regions = Vec::with_capacity(n);
     for _ in 0..n {
@@ -4066,8 +4102,14 @@ fn read_regions(r: &mut Rd<'_>) -> io::Result<Vec<ArchiveRegion>> {
 
 fn read_chunks(r: &mut Rd<'_>) -> io::Result<Vec<ArchiveChunk>> {
     let n = r.u32()? as usize;
-    if n > 16_000_000 {
-        return Err(bad());
+    // Each chunk record needs at least 16 bytes (index, flags, lengths,
+    // palette entry count); reject counts the remaining bytes cannot hold.
+    let remaining = r.b.len().saturating_sub(r.p);
+    if n > remaining / 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("declared {n} chunks but only {remaining} metadata bytes remain"),
+        ));
     }
     let mut chunks = Vec::with_capacity(n);
     for _ in 0..n {
@@ -4079,8 +4121,13 @@ fn read_chunks(r: &mut Rd<'_>) -> io::Result<Vec<ArchiveChunk>> {
 /// Decode the block-state -> heightmap mask table from the metadata blob.
 fn parse_heightmap_table(r: &mut Rd<'_>) -> io::Result<HeightmapModel> {
     let n_keys = r.u32()? as usize;
-    if n_keys > 1_000_000 {
-        return Err(bad());
+    // Each entry needs a u16 length plus at least one byte of key.
+    let remaining = r.b.len().saturating_sub(r.p);
+    if n_keys > remaining / 3 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("declared {n_keys} heightmap keys but only {remaining} bytes remain"),
+        ));
     }
     let mut masks = HashMap::with_capacity(n_keys);
     for _ in 0..n_keys {
@@ -4325,8 +4372,13 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let chunks = read_chunks(&mut m)?;
 
     let n_streams = m.u32()? as usize;
-    if n_streams > 1_000_000 {
-        return Err(bad());
+    // Each stream length needs 8 bytes in the metadata that is still available.
+    let remaining = m.b.len().saturating_sub(m.p);
+    if n_streams > remaining / 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("declared {n_streams} streams but only {remaining} metadata bytes remain"),
+        ));
     }
     let mut lens = Vec::with_capacity(n_streams);
     for _ in 0..n_streams {
@@ -4345,6 +4397,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let skel_raw_len = r.u64()? as usize;
     let skel_z_len = r.u64()? as usize;
     let skel_z = r.take(skel_z_len)?;
+    checked_raw_len(skel_raw_len, skel_z.len())?;
     let skeleton = decode_skeleton(skeleton_coder, skel_raw_len, skel_z)?;
     stages.skeleton_ms = lap.elapsed().as_secs_f64() * 1000.0;
 
@@ -4356,10 +4409,18 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     };
     let palette_order = r.u32()?;
     let palette_mem = r.u32()?;
+    if palette_mem > (1 << 30) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("palette PPMd arena {} exceeds the 1 GiB limit", palette_mem),
+        ));
+    }
     let palette_raw_len = r.u64()? as usize;
     let palette_token_len = r.u64()? as usize;
     let palette_z_len = r.u64()? as usize;
     let palette_z = r.take(palette_z_len)?;
+    checked_raw_len(palette_raw_len, palette_z.len())?;
+    checked_raw_len(palette_token_len, palette_z.len())?;
     let palette_raw = if palette_raw_len == 0 {
         Vec::new()
     } else {
@@ -4408,10 +4469,18 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     };
     let biome_order = r.u32()?;
     let biome_mem = r.u32()?;
+    if biome_mem > (1 << 30) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("biome PPMd arena {} exceeds the 1 GiB limit", biome_mem),
+        ));
+    }
     let biome_raw_len = r.u64()? as usize;
     let biome_token_len = r.u64()? as usize;
     let biome_z_len = r.u64()? as usize;
     let biome_z = r.take(biome_z_len)?;
+    checked_raw_len(biome_raw_len, biome_z.len())?;
+    checked_raw_len(biome_token_len, biome_z.len())?;
     let biome_raw = if biome_raw_len == 0 {
         Vec::new()
     } else {
@@ -5203,8 +5272,13 @@ fn write_vpaq_params(w: &mut impl Write, ps: &[VpaqParams]) -> io::Result<()> {
 
 fn read_vpaq_params(r: &mut Rd<'_>) -> io::Result<Vec<VpaqParams>> {
     let n = r.u32()? as usize;
-    if n > 1_000_000 {
-        return Err(bad());
+    // Each parameter block is 8 bytes.
+    let remaining = r.b.len().saturating_sub(r.p);
+    if n > remaining / 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("declared {n} voxel-PAQ parameter blocks but only {remaining} bytes remain"),
+        ));
     }
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {
@@ -5395,8 +5469,16 @@ pub fn compare(input: &Path, decoded_dir: &Path) -> io::Result<CompareReport> {
     };
     let mut rep = CompareReport::default();
     for path in paths {
+        let Some((x, z)) = region::region_coords(&path) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} is not named r.<x>.<z>.mca; cannot compare it with a decoded region",
+                    path.display()
+                ),
+            ));
+        };
         let orig = region::read_region(&path)?;
-        let (x, z) = region::region_coords(&path).unwrap();
         let back = region::read_region(&decoded_dir.join(region::region_filename(x, z)))?;
         rep.files += 1;
         rep.chunks += orig.chunks.len();
@@ -5665,6 +5747,46 @@ pub fn cpu_search(input: &Path, opts: Options) -> io::Result<SearchReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_stream_sizes_are_bounded() {
+        // A 65 KB archive cannot declare a 4 GiB stream.
+        assert!(checked_raw_len(4 << 30, 65_000).is_err());
+        // A realistic 80x palette ratio still passes.
+        assert!(checked_raw_len(3_237_643, 44_099).is_ok());
+    }
+
+    #[test]
+    fn region_and_chunk_counts_must_fit_the_metadata() {
+        // Ten bytes cannot describe 200,000 regions.
+        let buf = [0u8; 10];
+        let mut r = Rd::new(&buf);
+        let mut with_count = Vec::new();
+        with_count.extend_from_slice(&200_000u32.to_le_bytes());
+        with_count.extend_from_slice(&buf);
+        let mut r2 = Rd::new(&with_count);
+        assert!(read_regions(&mut r2).is_err());
+
+        let mut chunks = Vec::new();
+        chunks.extend_from_slice(&1_000_000u32.to_le_bytes());
+        chunks.extend_from_slice(&buf);
+        let mut r3 = Rd::new(&chunks);
+        assert!(read_chunks(&mut r3).is_err());
+        let _ = &mut r;
+    }
+
+    #[test]
+    fn chunk_index_is_validated_against_the_anvil_table() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&2000u16.to_le_bytes()); // index
+        bytes.push(2); // compression
+        bytes.push(1); // flags
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        let mut r = Rd::new(&bytes);
+        assert!(read_archive_chunk(&mut r).is_err());
+    }
 
     #[test]
     fn palette_ppmd_reduced_memory_matches_7zip() {

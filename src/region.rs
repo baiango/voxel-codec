@@ -14,6 +14,11 @@ pub const COMPRESSION_GZIP: u8 = 1;
 pub const COMPRESSION_ZLIB: u8 = 2;
 pub const COMPRESSION_NONE: u8 = 3;
 
+/// Largest decompressed chunk NBT accepted from a region file. Vanilla chunks
+/// are a few hundred KiB at most; this rejects decompression bombs while
+/// staying far above any real chunk.
+pub const MAX_CHUNK_NBT: usize = 64 << 20;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Header {
     /// 1024 location words, exactly as stored.
@@ -50,10 +55,14 @@ fn decompress(compression: u8, payload: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
     match compression {
         COMPRESSION_GZIP => {
-            GzDecoder::new(payload).read_to_end(&mut out)?;
+            GzDecoder::new(payload)
+                .take(MAX_CHUNK_NBT as u64)
+                .read_to_end(&mut out)?;
         }
         COMPRESSION_ZLIB => {
-            ZlibDecoder::new(payload).read_to_end(&mut out)?;
+            ZlibDecoder::new(payload)
+                .take(MAX_CHUNK_NBT as u64)
+                .read_to_end(&mut out)?;
         }
         COMPRESSION_NONE => out.extend_from_slice(payload),
         other => {
@@ -62,6 +71,12 @@ fn decompress(compression: u8, payload: &[u8]) -> std::io::Result<Vec<u8>> {
                 format!("unsupported compression type {other}"),
             ));
         }
+    }
+    if out.len() >= MAX_CHUNK_NBT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("chunk decompressed to the {MAX_CHUNK_NBT}-byte limit; refusing"),
+        ));
     }
     Ok(out)
 }
@@ -188,6 +203,15 @@ pub fn write_region(
     let mut next_sector = 2usize; // first two sectors are the header
 
     for chunk in chunks.iter() {
+        if chunk.index as usize >= CHUNKS_PER_REGION {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "chunk index {} is outside the {}-slot Anvil table",
+                    chunk.index, CHUNKS_PER_REGION
+                ),
+            ));
+        }
         let compressed = compress(chunk.compression, chunk.nbt)?;
         let stored_len = compressed.len() + 1; // + compression byte
         let total = 4 + stored_len;

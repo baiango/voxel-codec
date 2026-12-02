@@ -790,10 +790,10 @@ __device__ uint64_t vpaq_encode_chunk(const uint8_t* idx, uint32_t sec_start,
                                       int* wslot, uint16_t* apm, uint16_t* iprob,
                                       uint32_t* match_table, uint16_t* ext,
                                       const int16_t* stretch, const int16_t* squash,
-                                      uint8_t* out) {
+                                      uint8_t* out, uint64_t out_cap, int* overflow) {
     vpaq_reset(p, tbase, ctx_stride, tsize, wslot, apm, iprob, match_table, ext, squash);
     RangeCounter rc;
-    rc.init(out);
+    rc.init_capped(out, out_cap, overflow);
     for (uint32_t sec = sec_start; sec < sec_end; sec++) {
         const uint8_t* below_layer =
             (sec > sec_start && below[sec])
@@ -834,10 +834,12 @@ __global__ void vpaq_bench_kernel(const uint8_t* idx, const uint16_t* palettes,
     for (int job = 0; job < n_chunks; job++) {
         unsigned long long t0 = clock64();
         uint32_t a = chunk_sec[job], b = chunk_sec[job + 1];
+        int overflow = 0;
+        uint64_t cap = (uint64_t)(b - a) * 4096ull + 64ull;
         out_lens[job] = vpaq_encode_chunk(idx, a, b, palettes, below, classes, p,
                                          tbase, ctx_stride, tsize, tmask, wslot, apm,
                                          iprob, match_table, ext, stretch, squash,
-                                         out + out_offsets[job]);
+                                         out + out_offsets[job], cap, &overflow);
         chunk_cycles[job] = clock64() - t0;
     }
 }
@@ -1003,7 +1005,8 @@ __global__ void vpaq_kernel(const uint8_t* idx, const uint16_t* palettes,
                             uint32_t* tables, int* weights, uint16_t* apms,
                             uint16_t* iprobs, uint32_t* match_tables, uint16_t* exts,
                             const int16_t* stretch,
-                            const int16_t* squash, int slots_total, int ctx_stride) {
+                            const int16_t* squash, int slots_total, int ctx_stride,
+                            int* errors) {
     int slot = blockIdx.x * blockDim.x + threadIdx.x;
     for (uint64_t wave = 0; wave < (uint64_t)n_chunks; wave += slots_total) {
         uint64_t job = wave + slot;
@@ -1019,10 +1022,12 @@ __global__ void vpaq_kernel(const uint8_t* idx, const uint16_t* palettes,
             uint32_t* match_table = match_tables + (uint64_t)slot * ctx_stride;
             uint16_t* ext = exts + (uint64_t)slot * VPAQ_EXT_N;
             uint32_t a = chunk_sec[job], b = chunk_sec[job + 1];
+            uint64_t cap = (uint64_t)(b - a) * 4096ull + 64ull;
+            errors[job] = 0;
             out_lens[job] = vpaq_encode_chunk(idx, a, b, palettes, below, classes, p,
                                              tbase, ctx_stride, tsize, tmask, wslot, apm,
                                              iprob, match_table, ext, stretch, squash,
-                                             out + out_offsets[job]);
+                                             out + out_offsets[job], cap, &errors[job]);
         }
         __syncthreads();
     }
@@ -1060,7 +1065,7 @@ __global__ void vpaq_search_kernel(const uint8_t* idx, const uint16_t* palettes,
         uint32_t a = chunk_sec[unit], b = chunk_sec[unit + 1];
         uint64_t n = vpaq_encode_chunk(idx, a, b, palettes, below, classes, p, tbase,
                                        ctx_stride, tsize, tmask, wslot, apm, iprob,
-                                       match_table, ext, stretch, squash, nullptr);
+                                       match_table, ext, stretch, squash, nullptr, 0ull, nullptr);
         sizes[job] = (unsigned long long)n;
     }
 }
@@ -1117,7 +1122,7 @@ __global__ void vpaq_search_batch_kernel(
         unsigned long long j0 = clock64();
         uint64_t n = vpaq_encode_chunk(idx, a, b, palettes, below, classes, p, tbase,
                                        ctx_stride, tsize, tmask, wslot, apm, iprob,
-                                       match_table, ext, stretch, squash, nullptr);
+                                       match_table, ext, stretch, squash, nullptr, 0ull, nullptr);
         local_busy += clock64() - j0;
         sizes[job] = n;
         local_jobs++;
@@ -1189,7 +1194,7 @@ __device__ __forceinline__ int vpaq_search_warp_lane(
     uint32_t a = chunk_sec[chunk], b = chunk_sec[chunk + 1];
     uint64_t n = vpaq_encode_chunk(idx, a, b, palettes, below, classes, p, tbase,
                                    ctx_stride, tsize, tmask, wslot, apm, iprob,
-                                   match_table, ext, stretch, squash, nullptr);
+                                   match_table, ext, stretch, squash, nullptr, 0ull, nullptr);
     sizes[chunk * (uint64_t)n_cfgs + (uint64_t)cfg] = (unsigned long long)n;
     return 1;
 }
@@ -1662,6 +1667,7 @@ extern "C" int vpaq_encode_chunks_cuda(
     uint8_t* d_out = nullptr;
     uint64_t* d_off = nullptr;
     uint64_t* d_lens = nullptr;
+    int* d_errors = nullptr;
     uint32_t* d_tables = nullptr;
     int* d_w = nullptr;
     uint16_t* d_iprob = nullptr;
@@ -1682,6 +1688,7 @@ extern "C" int vpaq_encode_chunks_cuda(
         vpaq_free_one(d_out, &first);
         vpaq_free_one(d_off, &first);
         vpaq_free_one(d_lens, &first);
+        vpaq_free_one(d_errors, &first);
         vpaq_free_one(d_tables, &first);
         vpaq_free_one(d_w, &first);
         vpaq_free_one(d_iprob, &first);
@@ -1785,6 +1792,8 @@ extern "C" int vpaq_encode_chunks_cuda(
     if ((e = cudaMalloc(&d_off, sizeof(uint64_t) * (size_t)n_chunks)) != cudaSuccess) return fail("cudaMalloc(out_offsets)", e);
     if ((e = cudaMemcpy(d_off, out_offsets, sizeof(uint64_t) * (size_t)n_chunks, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("cudaMemcpy(out_offsets)", e);
     if ((e = cudaMalloc(&d_lens, sizeof(uint64_t) * (size_t)n_chunks)) != cudaSuccess) return fail("cudaMalloc(out_lens)", e);
+    if ((e = cudaMalloc(&d_errors, sizeof(int) * (size_t)n_chunks)) != cudaSuccess) return fail("cudaMalloc(errors)", e);
+    if ((e = cudaMemset(d_errors, 0, sizeof(int) * (size_t)n_chunks)) != cudaSuccess) return fail("cudaMemset(errors)", e);
     if ((e = cudaMalloc(&d_out, out_bytes ? out_bytes : 1)) != cudaSuccess) return fail("cudaMalloc(out)", e);
     auto stretch = make_stretch();
     auto squash = make_squash();
@@ -1817,11 +1826,22 @@ extern "C" int vpaq_encode_chunks_cuda(
     if ((e = cudaMemcpy(d_params, params, sizeof(VpaqParamsC) * (size_t)n_chunks, cudaMemcpyHostToDevice)) != cudaSuccess) return fail("cudaMemcpy(params)", e);
     vpaq_kernel<<<slots / block, block>>>(d_idx, d_pal, d_below, d_cls, d_sec, n_chunks, d_params,
                                     d_out, d_off, d_lens, d_tables, d_w, d_apm, d_iprob,
-                                    d_match, d_ext, d_st, d_sq, slots, ctx_stride);
+                                    d_match, d_ext, d_st, d_sq, slots, ctx_stride, d_errors);
     if ((e = cudaGetLastError()) != cudaSuccess) return fail("kernel launch (vpaq_kernel)", e);
     if ((e = cudaDeviceSynchronize()) != cudaSuccess) return fail("cudaDeviceSynchronize", e);
     if ((e = cudaMemcpy(out, d_out, out_bytes ? out_bytes : 1, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("cudaMemcpy(out)", e);
     if ((e = cudaMemcpy(out_lens, d_lens, sizeof(uint64_t) * (size_t)n_chunks, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("cudaMemcpy(out_lens)", e);
+    {
+        std::vector<int> overflowed((size_t)n_chunks);
+        if ((e = cudaMemcpy(overflowed.data(), d_errors, sizeof(int) * (size_t)n_chunks, cudaMemcpyDeviceToHost)) != cudaSuccess) return fail("cudaMemcpy(errors)", e);
+        for (int i = 0; i < n_chunks; i++) {
+            if (overflowed[(size_t)i]) {
+                return vpaq_write_err(err, err_len,
+                    "chunk %d overran its %llu-byte output slot; refusing the stream",
+                    i, (unsigned long long)out_lens[i]);
+            }
+        }
+    }
     cudaError_t free_error = release();
     if (free_error != cudaSuccess) return fail("cudaFree", free_error);
     return 0;

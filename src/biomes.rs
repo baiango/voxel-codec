@@ -49,6 +49,11 @@ const ARRAY_CONST: u8 = 1;
 const ARRAY_RLE: u8 = 2;
 
 // Run prediction codes.
+/// Largest single array accepted from a biome token stream. A section array is
+/// 64 entries; 65536 leaves room for future formats without allowing a
+/// multi-gigabyte allocation from a few bytes.
+const MAX_ARRAY: usize = 1 << 16;
+
 const PRED_LEFT: u8 = 0;
 const PRED_UP: u8 = 1;
 const PRED_PREV: u8 = 2;
@@ -383,6 +388,10 @@ struct Rd<'a> {
 }
 
 impl<'a> Rd<'a> {
+    fn remaining(&self) -> usize {
+        self.b.len().saturating_sub(self.p)
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self.p.checked_add(n).ok_or("biomes: length overflow")?;
         if end > self.b.len() {
@@ -435,9 +444,15 @@ fn read_dict(r: &mut Rd<'_>) -> Result<Vec<String>, String> {
 
 fn read_palettes(r: &mut Rd<'_>, names: &[String]) -> Result<Vec<Vec<String>>, String> {
     let n = r.len()?;
+    if n > r.remaining() {
+        return Err("biomes: palette count exceeds the token stream".into());
+    }
     let mut out = Vec::with_capacity(n.min(1 << 20));
     for _ in 0..n {
         let count = r.len()?;
+        if count > r.remaining() {
+            return Err("biomes: palette length exceeds the token stream".into());
+        }
         let mut palette = Vec::with_capacity(count.min(1 << 20));
         for _ in 0..count {
             let id = r.varint()? as usize;
@@ -472,12 +487,18 @@ fn decode_array(
         }
         ARRAY_CONST => {
             let count = r.len()?;
+            if count > MAX_ARRAY {
+                return Err(format!("biomes: const array length {count} exceeds {MAX_ARRAY}"));
+            }
             let value = r.varint()? as u32;
             Ok::<Vec<u32>, String>(vec![value; count])
         }
         ARRAY_RLE => {
             let count = r.len()?;
-            let mut out = Vec::with_capacity(count.min(1 << 20));
+            if count > MAX_ARRAY {
+                return Err(format!("biomes: rle array length {count} exceeds {MAX_ARRAY}"));
+            }
+            let mut out = Vec::with_capacity(count);
             while out.len() < count {
                 let i = out.len();
                 let pred = r.u8()?;
@@ -638,6 +659,24 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_array_counts_are_rejected() {
+        // ARRAY_CONST followed by a varint count far above the limit.
+        let mut token = vec![ARRAY_CONST];
+        write_varint(&mut token, (MAX_ARRAY as u64) + 1);
+        write_varint(&mut token, 0);
+        let mut r = Rd { b: &token, p: 0 };
+        let last = [0u32; 64];
+        assert!(decode_array(&mut r, &[], &last).is_err());
+
+        let mut ok = vec![ARRAY_CONST];
+        write_varint(&mut ok, 64);
+        write_varint(&mut ok, 3);
+        let mut r2 = Rd { b: &ok, p: 0 };
+        let (vals, _) = decode_array(&mut r2, &[], &last).expect("64 entries are valid");
+        assert_eq!(vals.len(), 64);
+    }
     use crate::nbt::TAG_COMPOUND;
 
     fn named_biomes(fields: Vec<(String, Tag)>) -> Vec<u8> {

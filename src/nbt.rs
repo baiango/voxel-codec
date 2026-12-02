@@ -209,7 +209,10 @@ impl<'a> Reader<'a> {
             TAG_LIST => {
                 let elem_type = self.u8()?;
                 let n = non_negative(self.i32()?)?;
-                let mut items = Vec::with_capacity(n.min(1 << 20));
+                // Reserve at most a small amount up front: the length is attacker
+                // controlled, and a deep chain of large declarations must not
+                // reserve gigabytes before any element is read.
+                let mut items = Vec::with_capacity(n.min(4096));
                 for _ in 0..n {
                     items.push(self.payload(elem_type, depth + 1)?);
                 }

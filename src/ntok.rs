@@ -211,6 +211,10 @@ struct Rd<'a> {
 }
 
 impl<'a> Rd<'a> {
+    fn remaining(&self) -> usize {
+        self.b.len().saturating_sub(self.p)
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let end = self.p.checked_add(n).ok_or("ntok: length overflow")?;
         if end > self.b.len() {
@@ -248,9 +252,22 @@ struct Dec {
     strings: Vec<String>,
     fields: Vec<(String, u8)>,
     varint_ints: bool,
+    depth: usize,
 }
 
+/// Maximum container nesting accepted from a token stream, matching the NBT
+/// parser's own limit. Without it a crafted archive can overflow the stack.
+const MAX_DEPTH: usize = 512;
+
 impl Dec {
+    fn enter(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_DEPTH {
+            return Err("ntok: nesting depth exceeds 512".into());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     fn string(&mut self, r: &mut Rd<'_>) -> Result<String, String> {
         let id = r.len()?;
         if id < self.strings.len() {
@@ -324,22 +341,32 @@ impl Dec {
             }
             nbt::TAG_STRING => Tag::Str(self.string(r)?),
             nbt::TAG_LIST => {
+                self.enter()?;
                 let elem_type = r.u8()?;
                 let n = r.len()?;
+                if n > r.remaining() {
+                    return Err("ntok: list length exceeds the token stream".into());
+                }
                 let mut items = Vec::with_capacity(n.min(1 << 20));
                 for _ in 0..n {
                     items.push(self.payload(r, elem_type)?);
                 }
+                self.depth -= 1;
                 Tag::List { elem_type, items }
             }
             nbt::TAG_COMPOUND => {
+                self.enter()?;
                 let n = r.len()?;
+                if n > r.remaining() {
+                    return Err("ntok: compound length exceeds the token stream".into());
+                }
                 let mut items = Vec::with_capacity(n.min(1 << 20));
                 for _ in 0..n {
                     let (key, vty) = self.field(r)?;
                     let value = self.payload(r, vty)?;
                     items.push((key, value));
                 }
+                self.depth -= 1;
                 Tag::Compound(items)
             }
             nbt::TAG_INT_ARRAY => {
@@ -378,6 +405,7 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, String> {
         strings: Vec::new(),
         fields: Vec::new(),
         varint_ints: flags & FLAG_VARINT_INTS != 0,
+        depth: 0,
     };
     let mut out = Vec::new();
     while r.p < data.len() {
@@ -399,6 +427,20 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nesting_depth_is_capped() {
+        let mut dec = Dec {
+            strings: Vec::new(),
+            fields: Vec::new(),
+            varint_ints: false,
+            depth: 0,
+        };
+        for _ in 0..MAX_DEPTH {
+            dec.enter().expect("depth below the limit is accepted");
+        }
+        assert!(dec.enter().is_err(), "depth above the limit must be rejected");
+    }
     use crate::nbt::{TAG_COMPOUND, TAG_SHORT, TAG_STRING};
 
     fn ok(raw: &[u8], opts: Options) {
