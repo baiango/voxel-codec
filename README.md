@@ -183,47 +183,36 @@ the host stages and halved per-GPU occupancy limit the scaling.
 
 The archives are byte-identical.
 
-New World (2) at 2^13 cannot run on these 8 GB cards: its decoded/encode index
-buffer is 70,225 x 24 x 4096 = 6.9 GB, which leaves no room for the PAQ tables
-(`cudaMalloc(tables) failed: out of memory`). At 2^10 it fits:
+New World (2) does not fit these cards at 2^13; its 6.9 GB index buffer
+leaves no room for the tables. Its 2^10 results are in the next section.
+### New World (2)
 
-| GPUs | encode | decode | kernel stage | recompute | archive | mismatches |
-|---|---:|---:|---:|---:|---:|---:|
-| 1 | 416.3 s | 433.4 s | 375.4 s | 14.6 s | 162.05 MB | 0 |
-| 2 | **216.9 s** | **256.2 s** | **199.1 s** | 14.7 s | 162.05 MB | 0 |
-| speedup | **1.92×** | **1.69×** | 1.89× | — | — | — |
+`New World (2)` is 90 region files, 70,225 chunks, 4.79 GB of decompressed NBT
+and 644 MB of `.mca` files. `--vpaq-search 0`; GPU-only unless the GPUs column
+says 2.
 
-Both 1- and 2-GPU packs produce SHA `b7ea92c5…9f88`, identical to the 3090's
-2^10 archive. The one-GPU decode is wave-limited (about 2,400 slots, ~28 waves)
-while two GPUs get about 12,000 slots each (~3 waves), hence the encode scales
-better than decode. The slot allocator now re-queries free memory after the
-large buffers, so it sizes tables inside the actual remaining memory instead of
-the pre-allocation figure.
+| device | tables | GPUs | archive | encode | decode | kernel stage | recompute | mismatches |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| RTX 3090 (12.3 CPU quota) | 2^13 | 1 | 160.27 MB | 343.4 s | 355.5 s | 256.7 s | 38.8 s | 0 |
+| RTX 3090 (12.3 CPU quota) | 2^10 | 1 | 162.05 MB | 319.2 s | 349.8 s | 251.8 s | 35.3 s | 0 |
+| 2x RTX 3070 (24 CPUs) | 2^10 | 1 | 162.05 MB | 416.3 s | 433.4 s | 375.4 s | 14.6 s | 0 |
+| 2x RTX 3070 (24 CPUs) | 2^10 | 2 | 162.05 MB | **216.9 s** | **256.2 s** | **199.1 s** | 14.7 s | 0 |
+| 2x RTX 3070 speedup | | | | **1.92x** | **1.69x** | 1.89x | | |
 
-### New World (2) on RTX 3090
+The 2^13 archive is 4.02x smaller than the 644 MB region files and has SHA
+`f5551409...b06e`. All 2^10 rows have SHA `b7ea92c5...9f88`: the 3090 and both
+3070 packs produce the same archive. The 2^13 world needs a 24 GB-class GPU;
+on an 8 GB 3070 its 6.9 GB index buffer leaves no room for the tables. At 2^10
+the slot allocator sizes tables from the memory left after that buffer, so the
+8 GB cards fit.
 
-`New World (2)` is 90 region files, 70,225 chunks, 4.79 GB of decompressed
-NBT and 644 MB of `.mca` files. Measured with the current build,
-`--vpaq-search 0`, 32 requested workers under the instance's 12.3-CPU quota,
-GPU-only decode, at 2^13 and 2^10 tables:
-
-| | bytes | encode | decode | kernel stage | recompute | mismatches |
-|---|---:|---:|---:|---:|---:|---:|
-| New World (2), 2^13, RTX 3090 | 160.27 MB (24.9%) | 343.4 s | 355.5 s | 256.7 s | 38.8 s | 0 |
-| New World (2), 2^10, RTX 3090 | 162.05 MB (25.2%) | 319.2 s | 349.8 s | 251.8 s | 35.3 s | 0 |
-
-The 2^13 archive is 4.02x smaller than the 644 MB region files; SHA is
-`f5551409…b06e`. Decode is 197.6 chunks/s. That is slower per chunk than the
-7,314-chunk world on the same 3090 (242 chunks/s), even though occupancy rises
-from 2.8 to about 9.1 warps/SM. At 2^13 the 24 GB device holds roughly 24,000
-slots, so the 70,225 chunks run in three waves.
-
-The 2^10 run fits all 70,225 chunks in one wave at about 26.8 warps/SM, but it
-only improves decode by 1.6% and the kernel stage by 1.9%; archive size grows
-by 1.11% (SHA `b7ea92c5…9f88`). Encode is 7% faster. Occupancy is not the
-dominant limiter even here: the serial prepass, the per-bit table probes and
-the 35-39 s host recompute remain on the critical path. Default stays 2^13 for
-decode; 2^10 is only interesting if encode time is the priority.
+The 3090 at 2^10 fits the world in roughly one wave (about 26.8 warps/SM), but
+decode improves only 1.6% over 2^13 and the archive grows 1.11%. On the dual
+3070, one GPU at 2^10 is wave-limited (about 2,400 slots, ~28 waves) while two
+GPUs get about 12,000 slots each (~3 waves), hence encode scales 1.92x and
+decode 1.69x. The 2x3070 combination beats one 3090 at 2^10 because it has two
+independent memory systems, a smaller per-GPU working set, and 24 host CPUs
+versus the 3090's 12.3-CPU quota. It is not a single-GPU comparison.
 
 ### Previous model (v11, `flags=0`)
 
