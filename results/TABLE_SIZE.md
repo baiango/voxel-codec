@@ -3,6 +3,11 @@
 Model: default `flags=60`, `table_shift=1`, chunk scope, `--vpaq-search 0`.
 Archive size is exact bytes; tick values are wall time from `pack` / `verify`.
 
+The encode times below include the former per-category skeleton diagnostic,
+which recompressed each category separately just to print a size table. It
+cost 19.8 s per small-world encode (about 20% of CPU encode and 30% of CUDA
+encode) and has been removed. Decode times and archive sizes are unaffected.
+
 ## Full small world (12 regions, 7,314 chunks, CPU 10 threads)
 
 | table bits | entries | model/chunk | archive bytes | vs 2^17 | encode |

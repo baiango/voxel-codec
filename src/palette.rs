@@ -1,7 +1,7 @@
 //! Block-aware transform for the dedicated palette stream.
 //!
 //! The palette stream is the concatenation of every section's named
-//! `block_states` tag (see `codec::write_skeleton_categorized`). Fed to a
+//! `block_states` tag (see `codec::write_skeleton_split`). Fed to a
 //! generic coder it is mostly NBT structure, repeated block-state strings and
 //! the fixed `__data_vpaq` sentinel. This module rewrites it into a compact
 //! token stream before the bytes reach PPMd7:

@@ -64,28 +64,6 @@ const VPAQ: &str = "__data_vpaq";
 const PALETTE_PPMD_ORDER: u32 = 32;
 const PALETTE_PPMD_DEFAULT_MEM: u64 = 1 << 28;
 
-/// Skeleton field categories used by the instrumentation. The order is part
-/// of the CSV contract: append, do not reorder.
-pub const SKEL_CATEGORIES: usize = 8;
-pub const SKEL_CATEGORY_NAMES: [&str; SKEL_CATEGORIES] = [
-    "palette",
-    "biomes",
-    "heightmaps",
-    "block_light",
-    "sky_light",
-    "block_entities",
-    "entities",
-    "other",
-];
-const CAT_PALETTE: usize = 0;
-const CAT_BIOMES: usize = 1;
-const CAT_HEIGHTMAP: usize = 2;
-const CAT_BLOCK_LIGHT: usize = 3;
-const CAT_SKY_LIGHT: usize = 4;
-const CAT_BLOCK_ENTITIES: usize = 5;
-const CAT_ENTITIES: usize = 6;
-const CAT_OTHER: usize = 7;
-
 /// Vanilla order of the Heightmaps compound keys in the chunks this codec has
 /// seen. Heightmap fields are only removed when the remaining keys are already
 /// in this order, so restore can put each field back at the exact byte position
@@ -284,12 +262,6 @@ pub struct Stats {
     /// PPMd7 order and reduced memory actually used for the biome stream.
     pub biome_ppmd_order: u32,
     pub biome_ppmd_mem: u32,
-    /// Raw skeleton bytes per field category, in `SKEL_CATEGORY_NAMES` order.
-    pub skeleton_cat_raw: [usize; SKEL_CATEGORIES],
-    /// Independently coded bytes per category (same coder as the skeleton),
-    /// in `SKEL_CATEGORY_NAMES` order. Each category is compressed on its own,
-    /// so the sum is a composition estimate, not the skeleton archive size.
-    pub skeleton_cat_coded: [usize; SKEL_CATEGORIES],
     /// Chunks with at least one heightmap recomputed and removed.
     pub heightmap_omitted_chunks: usize,
     /// Chunks that had heightmaps and kept every one of them.
@@ -1084,27 +1056,12 @@ fn decode_multi(
     Ok(out)
 }
 
-/// Per-category byte ranges inside one chunk's serialized skeleton. Offsets are
-/// relative to the chunk skeleton; the packer shifts them before compressing
-/// each category independently for the instrumentation report.
-type CatRanges = [Vec<(u32, u32)>; SKEL_CATEGORIES];
-
-fn empty_cat_ranges() -> CatRanges {
-    std::array::from_fn(|_| Vec::new())
-}
-
-/// Serialize a parsed chunk exactly like `nbt::write`, while recording which
-/// byte ranges belong to each skeleton category. Every `block_states` compound
-/// is replaced by an empty compound placeholder and its exact payload bytes are
-/// returned separately for the dedicated palette stream. Every section `biomes`
-/// tag is moved the same way to the dedicated biome stream. Summing the
-/// recorded ranges still reproduces the whole (placeholder) skeleton byte for
-/// byte.
-fn write_skeleton_categorized(
-    doc: &nbt::Document,
-) -> (Vec<u8>, CatRanges, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+/// Serialize a parsed chunk exactly like `nbt::write`, while moving every
+/// section `block_states` compound and `biomes` tag to its own stream. An empty
+/// compound placeholder stays at the original position, so key order is
+/// preserved and decode can splice the exact named tag back in.
+fn write_skeleton_split(doc: &nbt::Document) -> (Vec<u8>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let mut out = Vec::new();
-    let mut ranges = empty_cat_ranges();
     let mut palettes = Vec::new();
     let mut biomes = Vec::new();
 
@@ -1114,34 +1071,21 @@ fn write_skeleton_categorized(
     let Tag::Compound(items) = &doc.root else {
         // `parse` only produces compound roots; keep a safe fallback.
         nbt::write_payload(&mut out, &doc.root);
-        ranges[CAT_OTHER].push((0, out.len() as u32));
-        return (out, ranges, palettes, biomes);
+        return (out, palettes, biomes);
     };
 
     for (key, value) in items {
         if key == "sections" {
-            let start = out.len();
             out.push(value.type_id());
             nbt::write_string(&mut out, key);
-            ranges[CAT_OTHER].push((start as u32, (out.len() - start) as u32));
 
             if let Tag::List { elem_type, items } = value {
-                let start = out.len();
                 out.push(*elem_type);
                 out.extend_from_slice(&(items.len() as i32).to_be_bytes());
-                ranges[CAT_OTHER].push((start as u32, (out.len() - start) as u32));
 
                 for section in items {
                     if let Tag::Compound(fields) = section {
                         for (field, value) in fields {
-                            let cat = match field.as_str() {
-                                "block_states" => CAT_PALETTE,
-                                "biomes" => CAT_BIOMES,
-                                "BlockLight" => CAT_BLOCK_LIGHT,
-                                "SkyLight" => CAT_SKY_LIGHT,
-                                _ => CAT_OTHER,
-                            };
-                            let start = out.len();
                             if field == "block_states" && matches!(value, Tag::Compound(_)) {
                                 // Keep the field name in place (so section key
                                 // order is preserved) but move the complete
@@ -1162,41 +1106,24 @@ fn write_skeleton_categorized(
                             } else {
                                 nbt::write_named(&mut out, field, value);
                             }
-                            ranges[cat].push((start as u32, (out.len() - start) as u32));
                         }
-                        let start = out.len();
                         out.push(nbt::TAG_END);
-                        ranges[CAT_OTHER].push((start as u32, 1));
                     } else {
-                        let start = out.len();
                         nbt::write_payload(&mut out, section);
-                        ranges[CAT_OTHER].push((start as u32, (out.len() - start) as u32));
                     }
                 }
             } else {
-                let start = out.len();
                 nbt::write_payload(&mut out, value);
-                ranges[CAT_OTHER].push((start as u32, (out.len() - start) as u32));
             }
         } else {
-            let cat = match key.as_str() {
-                "Heightmaps" => CAT_HEIGHTMAP,
-                "block_entities" => CAT_BLOCK_ENTITIES,
-                "entities" => CAT_ENTITIES,
-                _ => CAT_OTHER,
-            };
-            let start = out.len();
             nbt::write_named(&mut out, key, value);
-            ranges[cat].push((start as u32, (out.len() - start) as u32));
         }
     }
 
     if doc.root.type_id() == nbt::TAG_COMPOUND {
-        let start = out.len();
         out.push(nbt::TAG_END);
-        ranges[CAT_OTHER].push((start as u32, 1));
     }
-    (out, ranges, palettes, biomes)
+    (out, palettes, biomes)
 }
 
 /// 7-Zip `CEncProps::Normalize` for PPMd, with the ultra level's 256 MiB
@@ -2753,7 +2680,6 @@ struct LightOut {
 struct ChunkOut {
     rec: ChunkRec,
     skel: Vec<u8>,
-    cat_ranges: CatRanges,
     /// Exact `block_states` compound payloads, in section order.
     palettes: Vec<Vec<u8>>,
     /// Exact `biomes` named tags, in section order.
@@ -2779,7 +2705,6 @@ fn rewrite_chunk<F>(
 ) -> (
     ChunkRec,
     Vec<u8>,
-    CatRanges,
     Vec<Vec<u8>>,
     Vec<Vec<u8>>,
     HeightmapOut,
@@ -2862,20 +2787,17 @@ where
                 }
             }
         }
-        let (skel, cat_ranges, palettes, biomes) = write_skeleton_categorized(&doc);
+        let (skel, palettes, biomes) = write_skeleton_split(&doc);
         rec.raw = false;
         rec.skel_len = skel.len() as u32;
         debug_assert!(palettes.len() <= u16::MAX as usize);
         rec.palette_entries = palettes.len() as u16;
-        (rec, skel, cat_ranges, palettes, biomes, heightmap, light)
+        (rec, skel, palettes, biomes, heightmap, light)
     } else {
         rec.skel_len = chunk.nbt.len() as u32;
-        let mut cat_ranges = empty_cat_ranges();
-        cat_ranges[CAT_OTHER].push((0, chunk.nbt.len() as u32));
         (
             rec,
             chunk.nbt.clone(),
-            cat_ranges,
             Vec::new(),
             Vec::new(),
             HeightmapOut::default(),
@@ -2892,7 +2814,7 @@ fn encode_chunk_cpu(
 ) -> ChunkOut {
     let mut vpaq_model = crate::vpaq::VoxelModel::with_params(params);
     let mut enc = RangeEncoder::new();
-    let (rec, skel, cat_ranges, palettes, biomes, heightmap, light) =
+    let (rec, skel, palettes, biomes, heightmap, light) =
         rewrite_chunk(chunk, model, |sections| {
             let mut below = BelowTracker::default();
             for section in sections {
@@ -2905,7 +2827,6 @@ fn encode_chunk_cpu(
     ChunkOut {
         rec,
         skel,
-        cat_ranges,
         palettes,
         biomes,
         heightmap,
@@ -2931,7 +2852,7 @@ fn encode_region_cpu(
     let out = chunks
         .iter()
         .map(|chunk| {
-            let (rec, skel, cat_ranges, palettes, biomes, heightmap, light) =
+            let (rec, skel, palettes, biomes, heightmap, light) =
                 rewrite_chunk(chunk, model, |sections| {
                     let mut below = BelowTracker::default();
                     for section in sections {
@@ -2944,7 +2865,6 @@ fn encode_region_cpu(
             ChunkOut {
                 rec,
                 skel,
-                cat_ranges,
                 palettes,
                 biomes,
                 heightmap,
@@ -2968,7 +2888,7 @@ fn collect_chunk_gpu(chunk: &region::RawChunk, model: &HeightmapModel) -> ChunkO
     let mut palettes = Vec::new();
     let mut classes = Vec::new();
     let mut below_flags = Vec::new();
-    let (rec, skel, cat_ranges, palette_entries, biome_entries, heightmap, light) =
+    let (rec, skel, palette_entries, biome_entries, heightmap, light) =
         rewrite_chunk(chunk, model, |sections| {
             let mut prev_y = None;
             let mut prev_coded = false;
@@ -2990,7 +2910,6 @@ fn collect_chunk_gpu(chunk: &region::RawChunk, model: &HeightmapModel) -> ChunkO
     ChunkOut {
         rec,
         skel,
-        cat_ranges,
         palettes: palette_entries,
         biomes: biome_entries,
         heightmap,
@@ -3185,33 +3104,6 @@ fn report_queue_metrics(q: &crate::gpu::QueueMetrics, search_s: f64) {
     );
 }
 
-struct CountWriter {
-    n: usize,
-}
-
-impl Write for CountWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.n += buf.len();
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// Coded size of one category, compressed independently with the skeleton
-/// xz -9e coder. Used only for the composition report; it does not affect
-/// archives.
-fn coded_category_size(data: &[u8], ranges: &[(u32, u32)]) -> io::Result<usize> {
-    let stream =
-        Stream::new_easy_encoder(9 | (1 << 31), Check::Crc64).map_err(io::Error::other)?;
-    let mut enc = XzEncoder::new_stream(CountWriter { n: 0 }, stream);
-    for &(start, len) in ranges {
-        enc.write_all(&data[start as usize..start as usize + len as usize])?;
-    }
-    Ok(enc.finish()?.n)
-}
-
 /// Compress a region directory (or one `.mca`) into one archive.
 pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let t0 = Instant::now();
@@ -3336,7 +3228,6 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let mut regions: Vec<RegionRec> = Vec::with_capacity(raw_regions.len());
     let mut chunks: Vec<ChunkRec> = Vec::with_capacity(stats.chunks);
     let mut skeleton_blob: Vec<u8> = Vec::new();
-    let mut skel_cat_ranges: CatRanges = empty_cat_ranges();
     let mut palette_blob: Vec<u8> = Vec::new();
     let mut biome_blob: Vec<u8> = Vec::new();
     let mut vpaq_streams: Vec<Vec<u8>> = Vec::new();
@@ -3354,13 +3245,6 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     for (ri, (x, z, raw)) in raw_regions.iter().enumerate() {
         let first_chunk = chunks.len() as u32;
         for mut out in std::mem::take(&mut region_chunk_outs[ri]) {
-            let base = skeleton_blob.len();
-            for cat in 0..SKEL_CATEGORIES {
-                for &(start, len) in &out.cat_ranges[cat] {
-                    skel_cat_ranges[cat].push((base as u32 + start, len));
-                    stats.skeleton_cat_raw[cat] += len as usize;
-                }
-            }
             if out.heightmap.present {
                 if out.rec.heightmap_mask != 0 {
                     stats.heightmap_omitted_chunks += 1;
@@ -3670,12 +3554,6 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         encode_skeleton_stream(&skeleton_blob, opts.threads)?;
     stats.skeleton_token_bytes = skeleton_token_len;
     stats.skeleton_zlib_bytes = skeleton_z.len();
-    let cat_coded = crate::parallel::try_map_indexed(SKEL_CATEGORIES, opts.threads, |cat| {
-        coded_category_size(&skeleton_blob, &skel_cat_ranges[cat])
-    })?;
-    for (dst, value) in stats.skeleton_cat_coded.iter_mut().zip(cat_coded) {
-        *dst = value;
-    }
     stages.skeleton_ms = lap.elapsed().as_secs_f64() * 1000.0;
     lap = Instant::now();
 
@@ -3710,10 +3588,6 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     stats.palette_coder = Some(palette_coder);
     stats.palette_ppmd_order = palette_order;
     stats.palette_ppmd_mem = palette_mem;
-    // The palette category is no longer part of the xz skeleton. Report its
-    // actual raw/coded sizes so the per-category composition stays meaningful.
-    stats.skeleton_cat_raw[CAT_PALETTE] = palette_blob.len();
-    stats.skeleton_cat_coded[CAT_PALETTE] = palette_z.len();
     stages.palette_ms = lap.elapsed().as_secs_f64() * 1000.0;
     lap = Instant::now();
 
@@ -3746,8 +3620,6 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     stats.biome_coder = Some(biome_coder);
     stats.biome_ppmd_order = biome_order;
     stats.biome_ppmd_mem = biome_mem;
-    stats.skeleton_cat_raw[CAT_BIOMES] = biome_blob.len();
-    stats.skeleton_cat_coded[CAT_BIOMES] = biome_z.len();
     stages.biome_ms = lap.elapsed().as_secs_f64() * 1000.0;
     lap = Instant::now();
 
@@ -5337,8 +5209,6 @@ pub struct VerifyReport {
     pub biome_coder: Option<BiomeCoder>,
     pub biome_ppmd_order: u32,
     pub biome_ppmd_mem: u32,
-    pub skeleton_cat_raw: [usize; SKEL_CATEGORIES],
-    pub skeleton_cat_coded: [usize; SKEL_CATEGORIES],
     pub heightmap_omitted_chunks: usize,
     pub heightmap_kept_chunks: usize,
     pub heightmap_saved_bytes: usize,
@@ -5405,8 +5275,6 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
         biome_coder: s.biome_coder,
         biome_ppmd_order: s.biome_ppmd_order,
         biome_ppmd_mem: s.biome_ppmd_mem,
-        skeleton_cat_raw: s.skeleton_cat_raw,
-        skeleton_cat_coded: s.skeleton_cat_coded,
         heightmap_omitted_chunks: s.heightmap_omitted_chunks,
         heightmap_kept_chunks: s.heightmap_kept_chunks,
         heightmap_saved_bytes: s.heightmap_saved_bytes,

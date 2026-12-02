@@ -1,9 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use voxel_codec::codec::{
-    self, Options, PaqScope, SearchSched, Stats, SKEL_CATEGORIES, SKEL_CATEGORY_NAMES,
-};
+use voxel_codec::codec::{self, Options, PaqScope, SearchSched, Stats};
 use voxel_codec::region;
 
 fn human(n: usize) -> String {
@@ -163,14 +161,6 @@ fn report(stats: &Stats, opts: Options) {
             stats.biome_coder.map(|c| c.name()).unwrap_or("none"),
             biome_detail
         );
-        for cat in 0..SKEL_CATEGORIES {
-            println!(
-                "  {:<15} {:>10} raw  {:>10} coded",
-                SKEL_CATEGORY_NAMES[cat],
-                human(stats.skeleton_cat_raw[cat]),
-                human(stats.skeleton_cat_coded[cat])
-            );
-        }
         if stats.heightmap_omitted_chunks + stats.heightmap_kept_chunks > 0 {
             println!(
                 "heightmap omit    {}/{} chunks, {} raw saved (map {})",
@@ -741,14 +731,6 @@ fn main() -> ExitCode {
                     r.biome_coder.map(|c| c.name()).unwrap_or("none"),
                     biome_detail
                 );
-                for cat in 0..SKEL_CATEGORIES {
-                    println!(
-                        "  {:<15} {:>10} raw  {:>10} coded",
-                        SKEL_CATEGORY_NAMES[cat],
-                        human(r.skeleton_cat_raw[cat]),
-                        human(r.skeleton_cat_coded[cat])
-                    );
-                }
                 if r.heightmap_omitted_chunks + r.heightmap_kept_chunks > 0 {
                     println!(
                         "heightmap omit    {}/{} chunks, {} raw saved (map {})",
