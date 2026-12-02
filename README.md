@@ -135,15 +135,15 @@ on the benchmark box (12 available threads).
 | Minecraft zlib payloads | 32.49 MB | — | — | — | 1.62x | 1.00x |
 | Linear V1, zstd 6 (default) | 28.03 MB | Apple M4 | 1.31 s | 1.62 s | 1.88x | 1.16x |
 | Linear V1, zstd 19 | 22.48 MB | Apple M4 | 15.94 s | 1.79 s | 2.34x | 1.45x |
-| **default (v25, 2^13 tables), Apple M4 CPU** | **10.83 MB** | **Apple M4 (10 threads)** | **59.1 s** | **40.3 s** | **4.86x** | **3.00x** |
+| **default (v25, 2^13 tables), Apple M4 CPU** | **10.83 MB** | **Apple M4 (10 threads)** | **41.3 s** | **34.9 s** | **4.86x** | **3.00x** |
 | default (v25, 2^13 tables), Xeon CPU only | 10.83 MB | Xeon, 11 threads | 77.6 s | 68.5 s | 4.86x | 3.00x |
 | **default (v25, 2^13 tables), RTX 3070** | **10.83 MB** | **RTX 3070 + 11 threads** | **33.9 s** | **37.1 s** | **4.86x** | **3.00x** |
 
-The Apple M4 row predates the removal of the per-category skeleton
-diagnostic and the CUDA side-stream overlap; its encode time is conservative.
-The Xeon and RTX 3070 rows are from the current build. GPU encode overlaps
-skeleton/palette/biome/light coding with the voxel kernel; CPU encode is
-unchanged.
+All three rows are from the current build and produce the same archive
+(`e998565b…`). GPU encode overlaps skeleton/palette/biome/light coding with the
+voxel kernel; CPU encode is unchanged. The Xeon and RTX 3070 rows were measured
+with `--threads 11` on the 12-thread box, so their encode times are conservative
+by one worker; exact 12-worker numbers were not taken.
 
 ### Previous model (v11, `flags=0`)
 
