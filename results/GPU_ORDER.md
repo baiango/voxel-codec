@@ -57,5 +57,9 @@ translate one-to-one. The measured 6% is the part that survives.
 ## Not tested
 
 - persistent kernel with warp-level atomic claims;
-- cost ordering for GPU encode;
-- hybrid CPU+GPU decode (CPU-only decode is 85.4 s, GPU 40.5 s on this box).
+- cost ordering for GPU encode.
+
+Hybrid CPU+GPU decode was evaluated and removed: the optimal CPU share is
+hardware-specific (0.30 on the 3060 Ti, 0.20 on the 3090, and 0.30 regressed on
+the 3090). A fixed share is not portable, and the dynamic work queue was slower
+because the faster side drains it.
