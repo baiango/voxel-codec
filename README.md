@@ -175,8 +175,8 @@ more than one GPU.
 |---|---:|---|---:|---:|---:|---:|
 | original `.mca` files | 644.01 MB | — | — | — | 1.00x | 0.75x |
 | Minecraft zlib payloads | 483.03 MB | — | — | — | 1.33x | 1.00x |
-| Linear V1, zstd 6 | 420.56 MB | Apple M4 | — | — | 1.53x | 1.15x |
-| Linear V1, zstd 19 | 340.26 MB | Apple M4 | — | — | 1.89x | 1.42x |
+| Linear V1, zstd 6 | 420.56 MB | Apple M4 | 8.4 s | 11.1 s | 1.53x | 1.15x |
+| Linear V1, zstd 19 | 340.26 MB | Apple M4 | 138.5 s | 10.9 s | 1.89x | 1.42x |
 | **default (v25, 2^13)** | **160.27 MB** | **RTX 3090, 12.3 CPU quota** | **343.4 s** | **355.5 s** | **4.02x** | **3.01x** |
 | default (v25, 2^10) | 162.05 MB | RTX 3090, 12.3 CPU quota | 319.2 s | 349.8 s | 3.97x | 2.98x |
 | default (v25, 2^10) | 162.05 MB | 2x RTX 3070, 1 GPU, 24 threads | 416.3 s | 433.4 s | 3.97x | 2.98x |
@@ -184,8 +184,9 @@ more than one GPU.
 | default (v25, 2^13) | 160.27 MB | 4x RTX 5070 Ti, 12 threads | 245.3 s | 177.6 s | 4.02x | 3.01x |
 | default (v25, 2^10) | 162.05 MB | 4x RTX 5070 Ti, 12 threads | 248.1 s | 178.1 s | 3.97x | 2.98x |
 
-The 2^13 archive SHA is `f5551409…b06e`; all 2^10 rows are
-`b7ea92c5…9f88`. The 2^13 world needs a 24 GB-class GPU: on an 8 GB 3070 its
+The Linear rows were measured with `LinearTools/convert_region_files.py` on
+the 10-core M4: encode is `mca2linear`, decode is `linear2mca`. The 2^13
+archive SHA is `f5551409…b06e`; all 2^10 rows are `b7ea92c5…9f88`. The 2^13 world needs a 24 GB-class GPU: on an 8 GB 3070 its
 6.9 GB index buffer leaves no room for the tables. At 2^10 the slot allocator
 sizes tables from the memory left after that buffer, so the 8 GB cards fit.
 
