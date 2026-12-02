@@ -104,8 +104,9 @@ independent warps or the serial work per chunk, not repacking the same 229
 warps.
 
 CPU-only decode on the same box is 85.4 s (9 threads, 0 mismatches); GPU decode
-is 40.5 s. A 68/32 GPU/CPU split would be roughly 27-28 s if the two pipelines
-overlap cleanly. That has not been implemented.
+is 40.5 s. The hybrid split was implemented and swept: best CPU share 0.30 of
+coded bytes gives 31.0 s, byte-exact; 8 workers is worse. Only improvements
+(adaptive share, per-region split, different merge) are worth proposing now.
 
 Cost ordering by actual coded stream length was also tested. On the full world
 it reduced decode from 40.5 s to 38.0 s (kernel 34.3 s to 31.7 s), byte-exact.

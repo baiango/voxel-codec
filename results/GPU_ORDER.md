@@ -57,5 +57,8 @@ translate one-to-one. The measured 6% is the part that survives.
 ## Not tested
 
 - persistent kernel with warp-level atomic claims;
-- cost ordering for GPU encode;
-- hybrid CPU+GPU decode (CPU-only decode is 85.4 s, GPU 40.5 s on this box).
+- cost ordering for GPU encode.
+
+Hybrid CPU+GPU decode has since been implemented and measured separately:
+best share 0.30 of coded bytes gives 31.0 s versus 38.3 s GPU-only. See
+[`HYBRID_DECODE.md`](HYBRID_DECODE.md).

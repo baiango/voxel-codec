@@ -145,6 +145,10 @@ voxel kernel; CPU encode is unchanged. The Xeon and RTX 3070 rows were measured
 with `--threads 11` on the 12-thread box, so their encode times are conservative
 by one worker; exact 12-worker numbers were not taken.
 
+On the RTX 3060 Ti (9 threads), hybrid CPU+GPU decode (`VOXC_HYBRID=0.30`)
+takes 31.0 s versus 38.3 s for GPU-only decode of the same archive. Details in
+[`results/HYBRID_DECODE.md`](results/HYBRID_DECODE.md).
+
 ### Previous model (v11, `flags=0`)
 
 Kept for comparison; these are not the current default.
