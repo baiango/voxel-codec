@@ -4774,11 +4774,38 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                 // Chunks are decoded one per lane, so a warp must not mix model
                 // configurations. Group equal configurations and pad each group
                 // to a whole warp; padding entries are decoded and discarded.
-                let group = scope == PaqScope::Chunk
+                // Cost ordering only pays when warps outnumber SMs: below that
+                // every warp gets its own SM and the permutation just adds
+                // copies. The env override forces it either way.
+                let auto_cost_order = {
+                    let warp = crate::gpu::vpaq_device_warp_size(&lib, 0)?.max(1);
+                    let sms = crate::gpu::vpaq_device_sms(&lib, 0)?.max(1);
+                    n_chunks.div_ceil(warp) > sms
+                };
+                let cost_order = match std::env::var("VOXC_GPU_ORDER") {
+                    Ok(v) if v == "1" => true,
+                    Ok(v) if v == "0" => false,
+                    Ok(v) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("VOXC_GPU_ORDER must be 0 or 1, got {v:?}"),
+                        ))
+                    }
+                    Err(std::env::VarError::NotPresent) => auto_cost_order,
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            e.to_string(),
+                        ))
+                    }
+                };
+                let group_enabled =
+                    std::env::var("VOXC_GPU_GROUP").as_deref() != Ok("0");
+                let reorder = scope == PaqScope::Chunk
                     && n_chunks > 1
-                    && std::env::var("VOXC_GPU_GROUP").as_deref() != Ok("0")
-                    && decode_params.windows(2).any(|w| w[0] != w[1]);
-                let decoded = if !group {
+                    && group_enabled
+                    && (cost_order || decode_params.windows(2).any(|w| w[0] != w[1]));
+                let decoded = if !reorder {
                     decode_multi(
                         &lib,
                         &stream_slices,
@@ -4798,7 +4825,16 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                         let (x, y) = (&decode_params[a], &decode_params[b]);
                         let kx = (x.flags, x.table_bits, x.ctx_mask, x.table_shift, x.weight_shift, x.weight_init);
                         let ky = (y.flags, y.table_bits, y.ctx_mask, y.table_shift, y.weight_shift, y.weight_init);
-                        kx.cmp(&ky)
+                        let cfg = kx.cmp(&ky);
+                        if cfg != std::cmp::Ordering::Equal || !cost_order {
+                            return cfg;
+                        }
+                        // Most expensive chunks first, so a warp does not mix
+                        // 3.7 KiB streams with 50 B streams.
+                        stream_slices[b]
+                            .len()
+                            .cmp(&stream_slices[a].len())
+                            .then_with(|| a.cmp(&b))
                     });
                     let mut padded: Vec<usize> = Vec::with_capacity(n_chunks + warp);
                     let mut start = 0usize;
