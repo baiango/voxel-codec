@@ -250,6 +250,78 @@ impl<'a> Reader<'a> {
             t => return Err(NbtError(format!("unknown tag type {t}"))),
         })
     }
+
+    fn skip_string(&mut self) -> Result<()> {
+        let n = self.i16()?;
+        if n < 0 {
+            return Err(NbtError("negative string length".into()));
+        }
+        self.take(n as usize)?;
+        Ok(())
+    }
+
+    /// Advance over a payload without allocating it. Used to index concatenated
+    /// named-tag streams (biomes, palettes) cheaply.
+    fn skip_payload(&mut self, ty: u8, depth: u32) -> Result<()> {
+        if depth > 512 {
+            return Err(NbtError("nesting too deep".into()));
+        }
+        match ty {
+            TAG_BYTE => { self.take(1)?; }
+            TAG_SHORT => { self.take(2)?; }
+            TAG_INT | TAG_FLOAT => { self.take(4)?; }
+            TAG_LONG | TAG_DOUBLE => { self.take(8)?; }
+            TAG_BYTE_ARRAY => {
+                let n = non_negative(self.i32()?)?;
+                self.take(n)?;
+            }
+            TAG_STRING => self.skip_string()?,
+            TAG_LIST => {
+                let elem = self.u8()?;
+                let n = non_negative(self.i32()?)?;
+                if elem == TAG_END && n != 0 {
+                    return Err(NbtError("non-empty TAG_End list".into()));
+                }
+                for _ in 0..n {
+                    self.skip_payload(elem, depth + 1)?;
+                }
+            }
+            TAG_COMPOUND => loop {
+                let t = self.u8()?;
+                if t == TAG_END {
+                    break;
+                }
+                self.skip_string()?;
+                self.skip_payload(t, depth + 1)?;
+            },
+            TAG_INT_ARRAY => {
+                let n = non_negative(self.i32()?)?;
+                let bytes = n.checked_mul(4).ok_or_else(|| NbtError("length overflow".into()))?;
+                self.take(bytes)?;
+            }
+            TAG_LONG_ARRAY => {
+                let n = non_negative(self.i32()?)?;
+                let bytes = n.checked_mul(8).ok_or_else(|| NbtError("length overflow".into()))?;
+                self.take(bytes)?;
+            }
+            t => return Err(NbtError(format!("unknown tag type {t}"))),
+        }
+        Ok(())
+    }
+}
+
+/// Skip one named tag at `*pos`, returning its name. The payload is not
+/// materialised; use this to index streams without allocating each tag.
+pub fn skip_named(buf: &[u8], pos: &mut usize) -> Result<String> {
+    let mut r = Reader { buf, pos: *pos };
+    let t = r.u8()?;
+    if t == TAG_END {
+        return Err(NbtError("unexpected TAG_End in named tag stream".into()));
+    }
+    let name = r.string()?;
+    r.skip_payload(t, 0)?;
+    *pos = r.pos;
+    Ok(name)
 }
 
 fn non_negative(n: i32) -> Result<usize> {

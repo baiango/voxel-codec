@@ -54,7 +54,7 @@ const MAGIC: &[u8; 4] = b"VOXC";
 /// v24 compresses the archive header tables (voxel-PAQ parameters, region
 /// table, chunk table, stream lengths and the heightmap mask table) as one
 /// metadata blob, and moves the stream lengths next to those tables.
-const VERSION: u8 = 25;
+const VERSION: u8 = 29;
 const VPAQ: &str = "__data_vpaq";
 
 /// 7-Zip's PPMd ultra preset uses order 32. Its `CEncProps::Normalize`
@@ -160,9 +160,27 @@ impl SearchSched {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoxelCodec {
+    Paq,
+    Cnn,
+}
+
+impl Default for VoxelCodec {
+    fn default() -> Self { VoxelCodec::Paq }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     pub paq_scope: PaqScope,
+    /// Voxel stream coder: the existing voxel-PAQ or the full causal CNN.
+    pub voxel_codec: VoxelCodec,
+    /// External CNN model pack (CNNP). None uses the embedded single model.
+    pub cnn_model_pack: Option<&'static str>,
+    /// CNN models to try per chunk; the smallest stream wins. Stored id is 1 byte.
+    pub cnn_try: usize,
+    /// Score every Nth voxel when picking the CNN model (1 = exact).
+    pub cnn_score_stride: usize,
     /// Encode the per-chunk PAQ streams with the CUDA library named by
     /// `VOXC_PAQ_LIB`. Requires the `cuda` feature and chunk scope.
     pub gpu: bool,
@@ -188,6 +206,10 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             paq_scope: PaqScope::Chunk,
+            voxel_codec: VoxelCodec::Paq,
+            cnn_model_pack: None,
+            cnn_try: 1,
+            cnn_score_stride: 4,
             gpu: false,
             vpaq_params: VpaqParams::default(),
             vpaq_search: 16,
@@ -412,6 +434,8 @@ struct ChunkRec {
     skel_len: u32,
     /// Number of named `block_states` tags moved to the palette stream.
     palette_entries: u16,
+    /// CNN model id; 0 for PAQ or the first/only model.
+    cnn_model: u8,
 }
 
 struct RegionRec {
@@ -548,6 +572,30 @@ fn section_y(section: &Tag) -> Option<i64> {
 /// `FLAG_BLOCK_CLASS`. Entries without a parseable block-state key fall back to
 /// `other`; encoder and decoder both read the palette from the stored NBT, so
 /// the fallback is symmetric.
+/// Block name as the model's vocabulary sees it: the `Name` field, or the
+/// value of a legacy empty-key compound (Sunrise writes air that way). The
+/// training tokenizer applies the same rule.
+fn palette_name(tag: &Tag) -> Option<String> {
+    match tag {
+        Tag::Str(s) => Some(s.clone()),
+        Tag::Int(n) => Some(format!("id:{n}")),
+        Tag::Compound(items) => {
+            if let Some((_, v)) = items.iter().find(|(k, _)| k.is_empty()) {
+                v.as_str().map(|s| s.to_string())
+            } else if let Some((_, v)) = items.iter().find(|(k, _)| k == "Name") {
+                v.as_str().map(|s| s.to_string())
+            } else if items.iter().any(|(k, _)| k == "id") {
+                // Property-bearing entries (the `id` + `properties` form) are
+                // the empty vocabulary token in the trainer, not their name.
+                Some(String::new())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn palette_classes(palette: &[Tag]) -> Vec<u8> {
     palette
         .iter()
@@ -759,6 +807,7 @@ fn restore_section(
     section: &mut Tag,
     decoder: &mut VoxelSource<'_>,
     below: Option<&Layer>,
+    cnn_model: u8,
 ) -> Result<Option<Layer>, String> {
     let Some(bc) = section.get_mut("block_states") else {
         return Ok(None);
@@ -787,7 +836,8 @@ fn restore_section(
         } else {
             Vec::new()
         };
-        decoder.decode_voxel(palette_list.len(), &classes, below)?
+        let names: Vec<Option<String>> = palette_list.iter().map(palette_name).collect();
+        decoder.decode_voxel(palette_list.len(), &classes, below, &names, cnn_model)?
     };
     let bits = packed_bits(palette_list.len());
     items[pos] = (
@@ -805,6 +855,10 @@ enum VoxelSource<'a> {
     Coded {
         model: crate::vpaq::VoxelModel,
         decoder: RangeDecoder<'a>,
+    },
+    Cnn {
+        decoder: RangeDecoder<'a>,
+        pack: &'a crate::cnn::ModelPack,
     },
     Predecoded {
         data: &'a [u8],
@@ -825,12 +879,28 @@ impl VoxelSource<'_> {
         palette_len: usize,
         palette_classes: &[u8],
         below: Option<&Layer>,
+        palette_names: &[Option<String>],
+        cnn_model: u8,
     ) -> Result<Section, String> {
         match self {
             VoxelSource::Coded { model, decoder } => {
                 let mut out = [0u8; VOL];
                 model.decode_section(palette_len, palette_classes, below, decoder, &mut out);
                 Ok(out)
+            }
+            VoxelSource::Cnn { decoder, pack } => {
+                let mut map = [crate::cnn::air_id(); 256];
+                for (i, n) in palette_names.iter().enumerate() {
+                    if let Some(n) = n {
+                        if let Some(g) = crate::cnn::global_id(n) {
+                            map[i] = g;
+                        }
+                    }
+                }
+                let model = pack.models.get(cnn_model as usize)
+                    .ok_or_else(|| "bad CNN model id".to_string())?;
+                crate::cnn::decode_section_with(model, decoder, palette_len, &map)
+                    .ok_or_else(|| "invalid CNN voxel stream".to_string())
             }
             VoxelSource::Predecoded { data, pos } => {
                 let end = pos.checked_add(VOL).ok_or("voxel buffer overflow")?;
@@ -2531,7 +2601,10 @@ struct LightArrayOut {
 
 struct LightChunkModel {
     arrays: [Vec<LightArrayOut>; LIGHT_TYPES],
-    context: LightData,
+    /// The light context is recomputed from this chunk when the stream is
+    /// built, instead of retaining ~300 KB per chunk during encode.
+    ri: usize,
+    ci: usize,
 }
 
 /// Encode one type's arrays: the count, a contiguous flag, and either one base
@@ -2674,9 +2747,6 @@ struct LightOut {
     mismatches: [usize; LIGHT_TYPES],
     mask: u8,
     arrays: [Vec<LightArrayOut>; LIGHT_TYPES],
-    /// Recomputed light and its side data; the dedicated residual model needs
-    /// it at decode as well.
-    context: Option<LightData>,
 }
 
 struct ChunkOut {
@@ -2691,6 +2761,7 @@ struct ChunkOut {
     /// Range-coded stream for the CPU chunk scope. A region-scope stream is
     /// shared by all of a region's chunks and returned by `encode_region_cpu`.
     stream: Option<Vec<u8>>,
+    cnn_model: u8,
     vpaq_indices: Vec<u8>,
     vpaq_palettes: Vec<u16>,
     vpaq_classes: Vec<u8>,
@@ -2724,6 +2795,7 @@ where
         nbt_len: chunk.nbt.len() as u32,
         skel_len: 0,
         palette_entries: 0,
+        cnn_model: 0,
     };
 
     let parsed = nbt::parse(&chunk.nbt).ok().filter(|doc| {
@@ -2784,9 +2856,6 @@ where
                 light.mask = mask;
                 light.arrays = arrays;
                 light.mismatches = mismatches;
-                if mask != 0 {
-                    light.context = Some(data);
-                }
             }
         }
         let (skel, palettes, biomes) = write_skeleton_split(&doc);
@@ -2809,11 +2878,209 @@ where
 }
 
 /// Encode one chunk with its own model and stream (chunk scope).
+/// One section's CNN inputs: the local indices, palette length and local->global
+/// name map. Collected once, then encoded with each candidate model.
+struct CnnPlan {
+    section: usize,
+    data_idx: usize,
+    indices: [u8; VOL],
+    palette_len: usize,
+    map: [u8; 256],
+}
+
+fn cnn_plan(section: &Tag, si: usize) -> Option<CnnPlan> {
+    let bc = section.get("block_states")?;
+    let Tag::Compound(items) = bc else { return None; };
+    let (data_idx, indices, _bits, palette_len) = section_data_index(items)?;
+    let palette_list = items
+        .iter()
+        .find(|(k, _)| k == "palette")
+        .map(|(_, v)| v)
+        .and_then(Tag::as_list)?;
+    if palette_len < 2 || palette_len > 256 {
+        return None;
+    }
+    let mut map = [crate::cnn::air_id(); 256];
+    for (i, t) in palette_list.iter().enumerate() {
+        if let Some(name) = palette_name(t) {
+            if let Some(g) = crate::cnn::global_id(&name) {
+                map[i] = g;
+            }
+        }
+    }
+    Some(CnnPlan { section: si, data_idx, indices, palette_len, map })
+}
+
+/// Sections of a raw chunk that the CNN would encode. Used by the CUDA
+/// scorer; the encoder builds the same plans again in `rewrite_chunk`.
+fn cnn_plans_for_chunk(chunk: &region::RawChunk) -> Vec<CnnPlan> {
+    let Ok(doc) = nbt::parse(&chunk.nbt) else {
+        return Vec::new();
+    };
+    let mut plans = Vec::new();
+    if let Some(sections) = doc.root.get("sections").and_then(Tag::as_list) {
+        for (si, section) in sections.iter().enumerate() {
+            if let Some(plan) = cnn_plan(section, si) {
+                plans.push(plan);
+            }
+        }
+    }
+    plans
+}
+
+fn cnn_placeholder(sections: &mut [Tag], p: &CnnPlan) {
+    let Some(bc) = sections[p.section].get_mut("block_states") else { return; };
+    let Tag::Compound(items) = bc else { return; };
+    if p.data_idx < items.len() {
+        items[p.data_idx] = (VPAQ.to_string(), Tag::Byte(0));
+    }
+}
+
+/// Encode one section with the embedded single model (region scope).
+fn plan_cnn(section: &mut Tag, enc: &mut RangeEncoder) -> bool {
+    let Some(plan) = cnn_plan(section, 0) else { return false; };
+    crate::cnn::encode_section_local(&plan.indices, plan.palette_len, &plan.map, enc);
+    let Some(bc) = section.get_mut("block_states") else { return false; };
+    let Tag::Compound(items) = bc else { return false; };
+    if plan.data_idx < items.len() {
+        items[plan.data_idx] = (VPAQ.to_string(), Tag::Byte(0));
+    }
+    true
+}
+
+/// Chunk scope: collect the sections once, try `try_n` pack models, keep the
+/// smallest stream and store its id in the chunk record.
+fn encode_chunk_cnn(
+    chunk: &region::RawChunk,
+    model: &HeightmapModel,
+    pack: &crate::cnn::ModelPack,
+    try_n: usize,
+    forced: Option<u8>,
+) -> ChunkOut {
+    let mut best: Option<(u8, Vec<u8>)> = None;
+    let (rec, skel, palettes, biomes, heightmap, light) =
+        rewrite_chunk(chunk, model, |sections| {
+            let plans: Vec<CnnPlan> = sections
+                .iter()
+                .enumerate()
+                .filter_map(|(si, s)| cnn_plan(s, si))
+                .collect();
+            let (first, n) = match forced {
+                Some(m) => (m as usize, 1usize),
+                None => (0usize, try_n.clamp(1, pack.models.len())),
+            };
+            for m in first..first + n {
+                let mut enc = RangeEncoder::new();
+                for p in &plans {
+                    crate::cnn::encode_section_with(
+                        &pack.models[m], &p.indices, p.palette_len, &p.map, &mut enc,
+                    );
+                }
+                let bytes = enc.finish();
+                if best.as_ref().map_or(true, |(_, b)| bytes.len() < b.len()) {
+                    best = Some((m as u8, bytes));
+                }
+            }
+            for p in &plans {
+                cnn_placeholder(sections, p);
+            }
+        });
+    let (cnn_model, stream) = best.unwrap_or((0, Vec::new()));
+    let mut rec = rec;
+    rec.cnn_model = cnn_model;
+    ChunkOut {
+        rec,
+        skel,
+        palettes,
+        biomes,
+        heightmap,
+        light,
+        stream: Some(stream),
+        cnn_model,
+        vpaq_indices: Vec::new(),
+        vpaq_palettes: Vec::new(),
+        vpaq_classes: Vec::new(),
+        vpaq_below: Vec::new(),
+    }
+}
+
+/// Chunk scope with the voxel stream already range-encoded on the GPU.
+fn encode_chunk_cnn_stream(
+    chunk: &region::RawChunk,
+    model: &HeightmapModel,
+    stream: Vec<u8>,
+    cnn_model: u8,
+) -> ChunkOut {
+    let (mut rec, skel, palettes, biomes, heightmap, light) =
+        rewrite_chunk(chunk, model, |sections| {
+            let plans: Vec<CnnPlan> = sections
+                .iter()
+                .enumerate()
+                .filter_map(|(si, s)| cnn_plan(s, si))
+                .collect();
+            for p in &plans {
+                cnn_placeholder(sections, p);
+            }
+        });
+    rec.cnn_model = cnn_model;
+    ChunkOut {
+        rec,
+        skel,
+        palettes,
+        biomes,
+        heightmap,
+        light,
+        stream: Some(stream),
+        cnn_model,
+        vpaq_indices: Vec::new(),
+        vpaq_palettes: Vec::new(),
+        vpaq_classes: Vec::new(),
+        vpaq_below: Vec::new(),
+    }
+}
+
+fn encode_region_cnn(chunks: &[region::RawChunk], model: &HeightmapModel) -> (Vec<ChunkOut>, Vec<u8>) {
+    let mut enc = RangeEncoder::new();
+    let out = chunks
+        .iter()
+        .map(|chunk| {
+            let (rec, skel, palettes, biomes, heightmap, light) =
+                rewrite_chunk(chunk, model, |sections| {
+                    for section in sections {
+                        plan_cnn(section, &mut enc);
+                    }
+                });
+            ChunkOut {
+                rec,
+                skel,
+                palettes,
+                biomes,
+                heightmap,
+                light,
+                stream: None,
+                cnn_model: 0,
+                vpaq_indices: Vec::new(),
+                vpaq_palettes: Vec::new(),
+                vpaq_classes: Vec::new(),
+                vpaq_below: Vec::new(),
+            }
+        })
+        .collect();
+    (out, enc.finish())
+}
+
 fn encode_chunk_cpu(
     chunk: &region::RawChunk,
     params: VpaqParams,
     model: &HeightmapModel,
+    codec: VoxelCodec,
+    cnn_pack: Option<&crate::cnn::ModelPack>,
+    cnn_try: usize,
+    cnn_forced: Option<u8>,
 ) -> ChunkOut {
+    if codec == VoxelCodec::Cnn {
+        return encode_chunk_cnn(chunk, model, cnn_pack.expect("CNN pack"), cnn_try, cnn_forced);
+    }
     let mut vpaq_model = crate::vpaq::VoxelModel::with_params(params);
     let mut enc = RangeEncoder::new();
     let (rec, skel, palettes, biomes, heightmap, light) =
@@ -2834,6 +3101,7 @@ fn encode_chunk_cpu(
         heightmap,
         light,
         stream: Some(enc.finish()),
+        cnn_model: 0,
         vpaq_indices: Vec::new(),
         vpaq_palettes: Vec::new(),
         vpaq_classes: Vec::new(),
@@ -2848,7 +3116,13 @@ fn encode_region_cpu(
     chunks: &[region::RawChunk],
     params: VpaqParams,
     model: &HeightmapModel,
+    codec: VoxelCodec,
+    _cnn_pack: Option<&crate::cnn::ModelPack>,
+    _cnn_try: usize,
 ) -> (Vec<ChunkOut>, Vec<u8>) {
+    if codec == VoxelCodec::Cnn {
+        return encode_region_cnn(chunks, model);
+    }
     let mut vpaq_model = crate::vpaq::VoxelModel::with_params(params);
     let mut enc = RangeEncoder::new();
     let out = chunks
@@ -2872,6 +3146,7 @@ fn encode_region_cpu(
                 heightmap,
                 light,
                 stream: None,
+                cnn_model: 0,
                 vpaq_indices: Vec::new(),
                 vpaq_palettes: Vec::new(),
                 vpaq_classes: Vec::new(),
@@ -2917,6 +3192,7 @@ fn collect_chunk_gpu(chunk: &region::RawChunk, model: &HeightmapModel) -> ChunkO
         heightmap,
         light,
         stream: None,
+        cnn_model: 0,
         vpaq_indices: indices,
         vpaq_palettes: palettes,
         vpaq_classes: classes,
@@ -3142,6 +3418,7 @@ fn encode_side_streams(
     heightmap_chunks: Vec<(u8, hres::ChunkRecord, Box<[[i32; 256]; hres::TYPES]>)>,
     light_meta_blob: Vec<u8>,
     light_chunks: Vec<LightChunkModel>,
+    raw_regions: Vec<(i32, i32, region::RawRegion)>,
     threads: usize,
 ) -> io::Result<SideStreams> {
     let mut lap = Instant::now();
@@ -3262,20 +3539,35 @@ fn encode_side_streams(
         |ti| -> io::Result<Vec<u8>> {
             let (ty, start, end) = light_tasks[ti];
             let mut enc = lres::LightEncoder::new(ty);
+            let mut cur_ci = usize::MAX;
+            let mut cur_light: Option<LightData> = None;
             for idx in start..end {
                 let (ci, ai) = flat_ref[ty as usize][idx];
+                if ci != cur_ci {
+                    let lc = &chunk_ref[ci];
+                    let raw_chunk = &raw_regions[lc.ri].2.chunks[lc.ci];
+                    let doc = nbt::parse(&raw_chunk.nbt).map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+                    })?;
+                    let light = compute_light_data(&doc).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "cannot recompute light")
+                    })?;
+                    cur_light = Some(light);
+                    cur_ci = ci;
+                }
+                let light = cur_light.as_ref().expect("light context");
                 let chunk = &chunk_ref[ci];
                 let array = &chunk.arrays[ty as usize][ai];
-                let section_y = chunk.context.ys.get(array.si).copied().ok_or_else(|| {
+                let section_y = light.ys.get(array.si).copied().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "bad light section")
                 })?;
-                let off = (section_y - chunk.context.min_y) as usize * LIGHT_VOXELS;
+                let off = (section_y - light.min_y) as usize * LIGHT_VOXELS;
                 let ctx = lres::ArrayCtx {
                     ty,
-                    values: &chunk.context.values[ty as usize],
-                    emission: &chunk.context.emission,
-                    top: &chunk.context.top,
-                    min_y: chunk.context.min_y,
+                    values: &light.values[ty as usize],
+                    emission: &light.emission,
+                    top: &light.top,
+                    min_y: light.min_y,
                     section_y,
                     off,
                 };
@@ -3366,7 +3658,24 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         .map(|((x, z, _), raw)| (x, z, raw))
         .collect();
 
-    let gpu_chunk = opts.gpu && opts.paq_scope == PaqScope::Chunk;
+    let cnn_pack = if opts.voxel_codec == VoxelCodec::Cnn {
+        if opts.paq_scope == PaqScope::Region && opts.cnn_model_pack.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CNN model packs need --paq-scope chunk",
+            ));
+        }
+        Some(match opts.cnn_model_pack {
+            Some(p) => crate::cnn::ModelPack::load(Path::new(p))?,
+            None => crate::cnn::single_pack_owned(),
+        })
+    } else {
+        None
+    };
+    let cnn_try = opts.cnn_try.max(1).min(cnn_pack.as_ref().map_or(1, |p| p.models.len()));
+    let cnn_pack_ref = cnn_pack.as_ref();
+    let gpu_chunk =
+        opts.gpu && opts.voxel_codec == VoxelCodec::Paq && opts.paq_scope == PaqScope::Chunk;
     #[cfg(not(feature = "cuda"))]
     if gpu_chunk {
         return Err(io::Error::new(
@@ -3403,6 +3712,88 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         }
     }
 
+    // CUDA model scoring: rank the --cnn-try candidates by ideal bits on the
+    // GPU, then range-encode only the winner on the CPU.
+    #[allow(unused_mut)]
+    let mut cnn_best: Option<Vec<u8>> = None;
+    #[allow(unused_mut)]
+    let mut cnn_gpu_streams: Option<Vec<Vec<u8>>> = None;
+    #[cfg(feature = "cuda")]
+    if opts.voxel_codec == VoxelCodec::Cnn && opts.gpu {
+        if opts.paq_scope != PaqScope::Chunk {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CNN GPU encode needs chunk scope",
+            ));
+        }
+        let pack_bytes = match opts.cnn_model_pack {
+            Some(p) => std::fs::read(p)?,
+            None => crate::cnn::single_pack_bytes(),
+        };
+        let lib_path = gpu_lib_path().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "CNN GPU encode needs --gpu-lib (or VOXC_PAQ_LIB)",
+            )
+        })?;
+        // Build plans and encode in batches. A 70k-chunk world would
+        // otherwise need a 7 GB section-index table on top of the NBT.
+        const BATCH: usize = 2048;
+        let mut all_models = vec![0u8; jobs.len()];
+        let mut all_streams: Vec<Vec<u8>> = Vec::with_capacity(jobs.len());
+        for (bi, batch) in jobs.chunks(BATCH).enumerate() {
+            let base = bi * BATCH;
+            let mut indices: Vec<u8> = Vec::new();
+            let mut plens: Vec<u16> = Vec::new();
+            let mut maps: Vec<[u8; 256]> = Vec::new();
+            let mut secs: Vec<u32> = vec![0];
+            for (_, raw) in batch {
+                for plan in cnn_plans_for_chunk(raw) {
+                    indices.extend_from_slice(&plan.indices);
+                    plens.push(plan.palette_len as u16);
+                    maps.push(plan.map);
+                }
+                secs.push(plens.len() as u32);
+            }
+            let models = if cnn_try > 1 {
+                crate::cnn_gpu::score(
+                    &pack_bytes,
+                    &indices,
+                    &plens,
+                    &maps,
+                    &secs,
+                    cnn_try,
+                    &lib_path,
+                    0,
+                    opts.cnn_score_stride,
+                )?
+            } else {
+                vec![0u8; batch.len()]
+            };
+            let streams = crate::cnn_gpu::encode_chunks(
+                &pack_bytes,
+                &indices,
+                &plens,
+                &maps,
+                &secs,
+                &models,
+                &lib_path,
+                0,
+            )?;
+            all_models[base..base + batch.len()].copy_from_slice(&models);
+            all_streams.extend(streams);
+        }
+        cnn_best = Some(all_models);
+        cnn_gpu_streams = Some(all_streams);
+    }
+    #[cfg(not(feature = "cuda"))]
+    if opts.voxel_codec == VoxelCodec::Cnn && opts.gpu {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CNN GPU encode needs a build with --features cuda",
+        ));
+    }
+
     let mut region_chunk_outs: Vec<Vec<ChunkOut>> =
         (0..raw_regions.len()).map(|_| Vec::new()).collect();
     let mut region_streams: Vec<Vec<u8>> = Vec::new();
@@ -3427,16 +3818,31 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         }
     } else if opts.paq_scope == PaqScope::Region {
         let parts = crate::parallel::map_indexed(raw_regions.len(), opts.threads, |ri| {
-            encode_region_cpu(&raw_regions[ri].2.chunks, opts.vpaq_params, &model)
+            encode_region_cpu(&raw_regions[ri].2.chunks, opts.vpaq_params, &model, opts.voxel_codec, cnn_pack_ref, cnn_try)
         });
         for (ri, (outs, stream)) in parts.into_iter().enumerate() {
             region_chunk_outs[ri] = outs;
             region_streams.push(stream);
         }
     } else {
-        let outs = crate::parallel::map_indexed(jobs.len(), opts.threads, |i| {
-            encode_chunk_cpu(jobs[i].1, opts.vpaq_params, &model)
-        });
+        let outs = if let Some(streams) = cnn_gpu_streams.as_ref() {
+            let models = cnn_best.as_ref().expect("GPU CNN encode has model ids");
+            crate::parallel::map_indexed(jobs.len(), opts.threads, |i| {
+                encode_chunk_cnn_stream(jobs[i].1, &model, streams[i].clone(), models[i])
+            })
+        } else {
+            crate::parallel::map_indexed(jobs.len(), opts.threads, |i| {
+                encode_chunk_cpu(
+                    jobs[i].1,
+                    opts.vpaq_params,
+                    &model,
+                    opts.voxel_codec,
+                    cnn_pack_ref,
+                    cnn_try,
+                    cnn_best.as_ref().map(|v| v[i]),
+                )
+            })
+        };
         for ((ri, _), out) in jobs.iter().zip(outs) {
             region_chunk_outs[*ri].push(out);
         }
@@ -3461,7 +3867,9 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
 
     for (ri, (x, z, raw)) in raw_regions.iter().enumerate() {
         let first_chunk = chunks.len() as u32;
-        for mut out in std::mem::take(&mut region_chunk_outs[ri]) {
+        let outs = std::mem::take(&mut region_chunk_outs[ri]);
+        debug_assert_eq!(outs.len(), raw.chunks.len());
+        for (ci, (mut out, _raw_chunk)) in outs.into_iter().zip(raw.chunks.iter()).enumerate() {
             if out.heightmap.present {
                 if out.rec.heightmap_mask != 0 {
                     stats.heightmap_omitted_chunks += 1;
@@ -3492,15 +3900,11 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                     stats.light_mismatch_values += out.light.mismatches.iter().sum::<usize>();
                     put_var_u32(&mut light_residual_blob, out.light.residual.len() as u32);
                     light_residual_blob.extend_from_slice(&out.light.residual);
-                    let context = out
-                        .light
-                        .context
-                        .take()
-                        .expect("omitted light has a recomputed context");
                     push_light_meta(&mut light_meta_blob, out.rec.light_mask, &out.light.arrays);
                     light_chunks.push(LightChunkModel {
                         arrays: std::mem::take(&mut out.light.arrays),
-                        context,
+                        ri,
+                        ci,
                     });
                 } else {
                     stats.light_kept_chunks += 1;
@@ -3572,6 +3976,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
             heightmap_chunks,
             light_meta_blob,
             light_chunks,
+            raw_regions,
             threads,
         )
     });
@@ -3584,7 +3989,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let vpaq_units: Vec<u32> = vpaq_chunk_sections.clone();
     #[allow(unused_mut)]
     let mut vpaq_chunk_params: Vec<VpaqParams> = Vec::new();
-    if opts.gpu && opts.paq_scope == PaqScope::Chunk {
+    if opts.gpu && opts.voxel_codec == VoxelCodec::Paq && opts.paq_scope == PaqScope::Chunk {
         #[cfg(not(feature = "cuda"))]
         {
             return Err(io::Error::new(
@@ -3883,6 +4288,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         put_u32(&mut meta_raw, c.nbt_len)?;
         put_u32(&mut meta_raw, c.skel_len)?;
         meta_raw.extend_from_slice(&c.palette_entries.to_le_bytes());
+        meta_raw.push(c.cnn_model);
     }
     put_u32(&mut meta_raw, vpaq_streams.len() as u32)?;
     for s in &vpaq_streams {
@@ -3903,6 +4309,11 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         PaqScope::Chunk => 0,
         PaqScope::Region => 1,
     }])?;
+    w.write_all(&[match opts.voxel_codec {
+        VoxelCodec::Paq => 0,
+        VoxelCodec::Cnn => 1,
+    }])?;
+    put_u64(&mut w, cnn_pack_ref.map_or(0, |p| p.hash))?;
     w.write_all(&[skeleton_coder])?;
     w.write_all(&[meta_coder])?;
     put_u64(&mut w, meta_raw.len() as u64)?;
@@ -4030,6 +4441,7 @@ struct ArchiveChunk {
     nbt_len: u32,
     skel_len: u32,
     palette_entries: u16,
+    cnn_model: u8,
 }
 
 fn read_archive_chunk(r: &mut Rd<'_>) -> io::Result<ArchiveChunk> {
@@ -4051,6 +4463,7 @@ fn read_archive_chunk(r: &mut Rd<'_>) -> io::Result<ArchiveChunk> {
     let nbt_len = r.u32()?;
     let skel_len = r.u32()?;
     let palette_entries = r.u16()?;
+    let cnn_model = r.u8()?;
     Ok(ArchiveChunk {
         index,
         compression,
@@ -4060,6 +4473,7 @@ fn read_archive_chunk(r: &mut Rd<'_>) -> io::Result<ArchiveChunk> {
         nbt_len,
         skel_len,
         palette_entries,
+        cnn_model,
     })
 }
 
@@ -4255,7 +4669,7 @@ fn prepare_chunk(
             for section in sections {
                 let y = section_y(section);
                 let layer = below.layer(y);
-                let top = restore_section(section, source, layer)?;
+                let top = restore_section(section, source, layer, rec.cnn_model)?;
                 below.advance(y, top);
             }
         }
@@ -4341,6 +4755,27 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         0 => PaqScope::Chunk,
         1 => PaqScope::Region,
         _ => return Err(bad()),
+    };
+    let codec = match r.u8()? {
+        0 => VoxelCodec::Paq,
+        1 => VoxelCodec::Cnn,
+        _ => return Err(bad()),
+    };
+    let pack_hash64 = r.u64()?;
+    let cnn_pack: Option<crate::cnn::ModelPack> = if codec == VoxelCodec::Cnn {
+        let pack = match opts.cnn_model_pack {
+            Some(p) => crate::cnn::ModelPack::load(Path::new(p))?,
+            None => crate::cnn::single_pack_owned(),
+        };
+        if pack.hash != pack_hash64 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "archive CNN model pack does not match the supplied pack",
+            ));
+        }
+        Some(pack)
+    } else {
+        None
     };
     let skeleton_coder = r.u8()?;
     if skeleton_coder > 3 {
@@ -4686,7 +5121,10 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     #[allow(unused_mut)]
     let mut gpu_vpaq: Option<(Vec<u8>, Vec<u32>)> = None;
     #[cfg(feature = "cuda")]
-    if scope == PaqScope::Chunk && std::env::var("VOXC_GPU_DECODE").as_deref() != Ok("0") {
+    if codec == VoxelCodec::Paq
+        && scope == PaqScope::Chunk
+        && std::env::var("VOXC_GPU_DECODE").as_deref() != Ok("0")
+    {
         if let Some(lib) = gpu_lib_path() {
             let need_classes = vpaq_params.iter().any(|p| p.flags & FLAG_BLOCK_CLASS != 0);
             let mut palettes: Vec<u16> = Vec::new();
@@ -4916,6 +5354,137 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         }
     }
 
+    #[allow(unused_mut)]
+    let mut gpu_cnn: Option<(Vec<u8>, Vec<u32>)> = None;
+    #[cfg(feature = "cuda")]
+    if codec == VoxelCodec::Cnn && opts.gpu && scope == PaqScope::Region {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CNN GPU decode needs chunk scope",
+        ));
+    }
+    #[cfg(feature = "cuda")]
+    if codec == VoxelCodec::Cnn && opts.gpu && scope == PaqScope::Chunk {
+        let Some(pack_path) = opts.cnn_model_pack else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CNN GPU decode needs --cnn-model-pack",
+            ));
+        };
+        let pack_bytes = std::fs::read(pack_path)?;
+        let lib_path = gpu_lib_path().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "CNN GPU decode needs --gpu-lib (or VOXC_PAQ_LIB)",
+            )
+        })?;
+        let mut skel_offsets = Vec::with_capacity(n_chunks + 1);
+        skel_offsets.push(0usize);
+        for c in &chunks {
+            let end = skel_offsets
+                .last()
+                .copied()
+                .unwrap()
+                .checked_add(c.skel_len as usize)
+                .ok_or_else(bad)?;
+            if end > skeleton.len() {
+                return Err(bad());
+            }
+            skel_offsets.push(end);
+        }
+        let prepass_started = Instant::now();
+        let per_chunk = crate::parallel::try_map_indexed(
+            n_chunks,
+            opts.threads,
+            |gci| -> io::Result<(Vec<u16>, Vec<[u8; 256]>)> {
+                let c = &chunks[gci];
+                let mut plens: Vec<u16> = Vec::new();
+                let mut maps: Vec<[u8; 256]> = Vec::new();
+                if !c.raw {
+                    let skel = &skeleton[skel_offsets[gci]..skel_offsets[gci + 1]];
+                    let mut doc = nbt::parse(skel)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                    let (pa, pb) = palette_records[gci].ok_or_else(bad)?;
+                    restore_palettes(&mut doc, &palette_raw[pa..pb])
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    if let Some(sections) = doc.root.get("sections").and_then(Tag::as_list) {
+                        for section in sections {
+                            let Some(Tag::Compound(items)) = section.get("block_states") else {
+                                continue;
+                            };
+                            if !items.iter().any(|(k, t)| k == VPAQ && matches!(t, Tag::Byte(_))) {
+                                continue;
+                            }
+                            let Some(palette) = items
+                                .iter()
+                                .find(|(k, _)| k == "palette")
+                                .map(|(_, v)| v)
+                                .and_then(Tag::as_list)
+                            else {
+                                return Err(bad());
+                            };
+                            let len = palette.len();
+                            if !(2..=256).contains(&len) {
+                                return Err(bad());
+                            }
+                            let mut map = [crate::cnn::air_id(); 256];
+                            for (i, t) in palette.iter().enumerate() {
+                                let name = palette_name(t);
+                                if let Some(name) = name {
+                                    if let Some(g) = crate::cnn::global_id(&name) {
+                                        map[i] = g;
+                                    }
+                                }
+                            }
+                            plens.push(len as u16);
+                            maps.push(map);
+                        }
+                    }
+                }
+                Ok((plens, maps))
+            },
+        )?;
+        if std::env::var("VOXC_PROFILE").is_ok() {
+            eprintln!("cnn prepass {:?}", prepass_started.elapsed());
+        }
+        let mut maps: Vec<[u8; 256]> = Vec::new();
+        let mut plens: Vec<u16> = Vec::new();
+        let mut models: Vec<u8> = Vec::with_capacity(n_chunks);
+        let mut secs: Vec<u32> = Vec::with_capacity(n_chunks + 1);
+        secs.push(0);
+        for (gci, (cl, cm)) in per_chunk.into_iter().enumerate() {
+            models.push(chunks[gci].cnn_model);
+            plens.extend(cl);
+            maps.extend(cm);
+            secs.push(plens.len() as u32);
+        }
+        let jobs: Vec<crate::cnn_gpu::Job<'_>> = (0..n_chunks)
+            .map(|gci| {
+                let a = secs[gci] as usize;
+                let b = secs[gci + 1] as usize;
+                crate::cnn_gpu::Job {
+                    model: models[gci],
+                    stream: stream_slices[gci],
+                    palette_lens: &plens[a..b],
+                    maps: &maps[a..b],
+                }
+            })
+            .collect();
+        let kernel_started = Instant::now();
+        let decoded = crate::cnn_gpu::decode(&pack_bytes, &jobs, &lib_path, 0)?;
+        if std::env::var("VOXC_PROFILE").is_ok() {
+            eprintln!("cnn kernel {:?}", kernel_started.elapsed());
+        }
+        gpu_cnn = Some((decoded, secs));
+    }
+    #[cfg(not(feature = "cuda"))]
+    if codec == VoxelCodec::Cnn && opts.gpu {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CNN GPU decode needs a build with --features cuda",
+        ));
+    }
+
     if regions
         .iter()
         .any(|r| r.first.checked_add(r.n).map_or(true, |e| e > chunks.len()))
@@ -4943,12 +5512,13 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     // The biome stream has no per-chunk count table: every non-raw skeleton
     // carries one placeholder per moved `biomes` field, so a cheap scan finds
     // each chunk's slice without adding bytes to the archive.
-    let mut biome_records: Vec<Option<(usize, usize)>> = Vec::with_capacity(n_chunks);
-    let mut biome_pos = 0usize;
-    for (i, c) in chunks.iter().enumerate() {
-        if c.raw {
-            biome_records.push(None);
-            continue;
+    // Counting biomes needs a full skeleton parse per chunk; do that in
+    // parallel, then walk the biome stream serially (parse_named only skips
+    // the payloads, so this part is cheap).
+    let biome_count_started = Instant::now();
+    let biome_counts = crate::parallel::try_map_indexed(n_chunks, opts.threads, |i| -> io::Result<usize> {
+        if chunks[i].raw {
+            return Ok(0usize);
         }
         let skel = &skeleton[skel_offsets[i]..skel_offsets[i + 1]];
         let doc = nbt::parse(skel)
@@ -4961,9 +5531,22 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                 }
             }
         }
+        Ok(count)
+    })?;
+    if std::env::var("VOXC_PROFILE").is_ok() {
+        eprintln!("biome count {:?}", biome_count_started.elapsed());
+    }
+    let biome_scan_started = Instant::now();
+    let mut biome_records: Vec<Option<(usize, usize)>> = Vec::with_capacity(n_chunks);
+    let mut biome_pos = 0usize;
+    for (i, count) in biome_counts.iter().enumerate() {
+        if chunks[i].raw {
+            biome_records.push(None);
+            continue;
+        }
         let start = biome_pos;
-        for _ in 0..count {
-            let (name, _) = nbt::parse_named(&biome_raw, &mut biome_pos)
+        for _ in 0..*count {
+            let name = nbt::skip_named(&biome_raw, &mut biome_pos)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
             if name != "biomes" {
                 return Err(bad());
@@ -4973,6 +5556,9 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     }
     if biome_pos != biome_raw.len() {
         return Err(bad());
+    }
+    if std::env::var("VOXC_PROFILE").is_ok() {
+        eprintln!("biome scan {:?}", biome_scan_started.elapsed());
     }
     stages.biome_index_ms = lap.elapsed().as_secs_f64() * 1000.0;
     lap = Instant::now();
@@ -5008,9 +5594,13 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                 } else {
                     vpaq_params[ri]
                 };
-                let mut source = VoxelSource::Coded {
-                    model: crate::vpaq::VoxelModel::with_params(region_params),
-                    decoder: RangeDecoder::new(stream_slices[ri]),
+                let mut source = if codec == VoxelCodec::Cnn {
+                    VoxelSource::Cnn { decoder: RangeDecoder::new(stream_slices[ri]), pack: cnn_pack.as_ref().unwrap() }
+                } else {
+                    VoxelSource::Coded {
+                        model: crate::vpaq::VoxelModel::with_params(region_params),
+                        decoder: RangeDecoder::new(stream_slices[ri]),
+                    }
                 };
                 let mut out = Vec::with_capacity(reg.n);
                 for gci in reg.first..reg.first + reg.n {
@@ -5041,7 +5631,13 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
         let parts = crate::parallel::try_map_indexed(n_chunks, threads, |gci| {
             let c = &chunks[gci];
             let skel = &skeleton[skel_offsets[gci]..skel_offsets[gci + 1]];
-            let mut source = if let Some(data) = gpu_chunk_for(gci) {
+            let mut source = if codec == VoxelCodec::Cnn {
+                if let Some((data, offs)) = &gpu_cnn {
+                    VoxelSource::Predecoded { data, pos: offs[gci] as usize * VOL }
+                } else {
+                    VoxelSource::Cnn { decoder: RangeDecoder::new(stream_slices[gci]), pack: cnn_pack.as_ref().unwrap() }
+                }
+            } else if let Some(data) = gpu_chunk_for(gci) {
                 VoxelSource::Predecoded { data, pos: 0 }
             } else {
                 let chunk_params = if vpaq_params.len() == 1 {
@@ -5412,7 +6008,7 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
     let t_cmp = Instant::now();
     let archive = temp_path("voxc");
     let out_dir = temp_path("decoded");
-    let s = pack(input, &archive, opts)?;
+    let s = pack(input, &archive, opts.clone())?;
     let d = unpack(&archive, &out_dir, opts)?;
 
     let cmp = compare(input, &out_dir)?;
@@ -5982,6 +6578,7 @@ mod tests {
             put_u32(&mut raw, 10 + c as u32).unwrap();
             put_u32(&mut raw, 20 + c as u32).unwrap();
             raw.extend_from_slice(&1u16.to_le_bytes());
+            raw.push(0); // cnn_model
         }
         put_u32(&mut raw, 2).unwrap();
         put_u64(&mut raw, 5).unwrap();

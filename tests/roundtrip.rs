@@ -162,6 +162,7 @@ fn cross_section_below_archive_round_trips() {
             vpaq_search_chunks: 0,
             vpaq_search_sched: voxel_codec::codec::SearchSched::Queue,
             threads: 0,
+            ..Options::default()
         };
         codec::pack(&dir, &archive, opts).unwrap();
         codec::unpack(&archive, &out, opts).unwrap();
@@ -203,6 +204,7 @@ fn threaded_archives_are_byte_identical() {
             vpaq_search_chunks: 0,
             vpaq_search_sched: voxel_codec::codec::SearchSched::Queue,
             threads: 0,
+            ..Options::default()
         };
         let serial = dir.join(format!("serial-{}.voxc", scope as u8));
         let threaded = dir.join(format!("threaded-{}.voxc", scope as u8));
@@ -272,6 +274,7 @@ fn vpaq_archive_round_trips_a_synthetic_world() {
             vpaq_search_chunks: 0,
             vpaq_search_sched: voxel_codec::codec::SearchSched::Queue,
             threads: 0,
+            ..Options::default()
         };
         codec::pack(&dir, &archive, opts).unwrap();
         codec::unpack(&archive, &out, opts).unwrap();
@@ -349,6 +352,7 @@ fn heightmap_opts() -> Options {
         vpaq_search_chunks: 0,
         vpaq_search_sched: SearchSched::Queue,
         threads: 0,
+        ..Options::default()
     }
 }
 
@@ -1056,6 +1060,7 @@ fn nbt_token_skeleton_archive_round_trips() {
         vpaq_search_chunks: 0,
         vpaq_search_sched: SearchSched::Queue,
         threads: 0,
+        ..Options::default()
     };
     let stats = codec::pack(&dir, &archive, opts).unwrap();
     assert!(
@@ -1182,24 +1187,24 @@ fn corrupt_and_truncated_archives_are_rejected() {
 
     // Unknown metadata coder.
     let mut bad = bytes.clone();
-    let meta_coder = bad[7];
+    let meta_coder = bad[16];
     assert!(meta_coder <= 2);
-    bad[7] = 0xff;
+    bad[16] = 0xff;
     fs::write(&bad_path, &bad).unwrap();
     assert!(codec::unpack(&bad_path, &out, opts).is_err());
 
     // Absurd metadata raw length must be rejected before allocation.
     let mut bad = bytes.clone();
-    bad[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+    bad[17..25].copy_from_slice(&u64::MAX.to_le_bytes());
     fs::write(&bad_path, &bad).unwrap();
     assert!(codec::unpack(&bad_path, &out, opts).is_err());
 
     // Corrupt payload inside the coded metadata blob (checksum detects it).
-    let coded_len = u64::from_le_bytes(bytes[16..24].try_into().unwrap()) as usize;
+    let coded_len = u64::from_le_bytes(bytes[25..33].try_into().unwrap()) as usize;
     if meta_coder != 0 {
         assert!(coded_len > 0);
         let mut bad = bytes.clone();
-        let pos = 24 + coded_len / 2;
+        let pos = 33 + coded_len / 2;
         bad[pos] ^= 0xff;
         fs::write(&bad_path, &bad).unwrap();
         assert!(codec::unpack(&bad_path, &out, opts).is_err());
@@ -1215,11 +1220,13 @@ fn corrupt_and_truncated_archives_are_rejected() {
         7,
         8,
         12,
+        15,
         16,
-        23,
-        24,
-        24 + coded_len,
-        24 + coded_len + 8,
+        17,
+        25,
+        33,
+        33 + coded_len,
+        33 + coded_len + 8,
         bytes.len() / 2,
         bytes.len() - 1,
     ];

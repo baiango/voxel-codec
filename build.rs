@@ -104,6 +104,7 @@ fn build_cuda(out_dir: &Path) {
     let arch = std::env::var("VOXC_CUDA_ARCH").unwrap_or_else(|_| "native".to_string());
     let lib = out_dir.join("libpaq_cuda.so");
     println!("cargo:rerun-if-changed=gpu/paq_cuda.cu");
+    println!("cargo:rerun-if-changed=gpu/cnn_cuda.cu");
     println!("cargo:rerun-if-changed=gpu/vpaq_layout.h");
     let output = std::process::Command::new(&nvcc)
         .args(["-O3", "-shared", "-Xcompiler", "-fPIC", "-arch"])
@@ -113,6 +114,7 @@ fn build_cuda(out_dir: &Path) {
         .arg("-o")
         .arg(&lib)
         .arg("gpu/paq_cuda.cu")
+        .arg("gpu/cnn_cuda.cu")
         .output()
         .unwrap_or_else(|e| panic!("cannot run nvcc: {e}"));
     if !output.status.success() {

@@ -3,7 +3,14 @@
 
 # Local sample data and generated archives (large binaries)
 /worlds/
+/selected_regions/
+__pycache__/
 *.voxc
+
+# Generated CNN training artifacts. The model pack is tracked because it is a
+# reusable 5 MB artifact (not embedded in archives); only the region list is
+# generated per training run.
+/region_selection.json
 *.boxes
 *.so
 *.mca

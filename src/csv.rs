@@ -151,7 +151,7 @@ impl<'a> Record<'a> {
     }
 }
 
-fn effective_threads(opts: Options) -> usize {
+fn effective_threads(opts: &Options) -> usize {
     if opts.threads == 0 {
         1
     } else {
@@ -206,7 +206,7 @@ pub fn format_row(rec: &Record<'_>) -> String {
             .unwrap_or_default(),
     );
     field(&mut s, scope_name(rec.opts.paq_scope));
-    field_num(&mut s, effective_threads(rec.opts));
+    field_num(&mut s, effective_threads(&rec.opts));
     field(&mut s, &gpu_devices);
     field(&mut s, rec.opts.vpaq_search_sched.name());
     field_num(&mut s, m.search_configs);

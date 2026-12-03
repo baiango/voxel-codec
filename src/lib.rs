@@ -1,4 +1,7 @@
 pub mod biomes;
+pub mod cnn;
+#[cfg(feature = "cuda")]
+pub mod cnn_gpu;
 pub mod codec;
 pub mod csv;
 #[cfg(feature = "cuda")]

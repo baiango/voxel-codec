@@ -16,8 +16,14 @@ Minecraft zlib payloads and 52.59 MB of `.mca` files, verified byte-exact. Stand
 heightmaps and section light arrays are recomputed from decoded blocks; only a
 coded residual is kept.
 
-The archive path is voxel-PAQ only. CUDA is used only for voxel-PAQ
-encode/decode/search.
+The default archive path is voxel-PAQ. The opt-in full causal CNN codec
+(`--voxel-codec cnn --cnn-model-pack pack.bin`) is selected per archive; CUDA
+accelerates model selection, the voxel range encode, and decode. With the
+external 256-model pack and stride-4 scoring, `New World` is **10.13 MB** in
+153 s encode and 11 s GPU decode; one model is 10.67 MB in 21 s. Both are
+byte-exact and smaller than the 10.83 MB PAQ archive. On the 70,225-chunk
+`New World (2)`, the 256-model archive is **150.06 MB** vs 160.27 MB for
+PAQ. Archive version 29 is the only version accepted.
 
 A **chunk** below means one Minecraft chunk (a 16 x height x 16 NBT column),
 not a 16^3 section. The voxel model operates per section; PAQ scopes and GPU
@@ -129,6 +135,9 @@ Minecraft 26.3 (`DataVersion` 5023), 12 region files, 7,314 chunks,
 measured on an Apple M4. The Xeon and RTX 3070 rows are from the current build
 on the benchmark box (12 available threads).
 
+The rows below labelled `v25` are historical measurements from those builds.
+The current build writes and accepts **v29 only**; legacy archives are rejected.
+
 | | bytes | device | encode | decode | vs region files | vs zlib payload |
 |---|---:|---|---:|---:|---:|---:|
 | original `.mca` files | 52.59 MB | — | — | — | 1.00x | 0.62x |
@@ -144,10 +153,16 @@ on the benchmark box (12 available threads).
 | **default (v25, 2^13 tables), 2x RTX 3070** | **10.83 MB** | **2x RTX 3070 + 24 threads** | **20.1 s** | **24.6 s** | **4.86x** | **3.00x** |
 | default (v25, 2^13 tables), RTX 5070 Ti | 10.83 MB | RTX 5070 Ti + 12 threads | 26.3 s | 32.2 s | 4.86x | 3.00x |
 | **default (v25, 2^13 tables), 4x RTX 5070 Ti** | **10.83 MB** | **4x RTX 5070 Ti + 12 threads** | **23.8 s** | **27.3 s** | **4.86x** | **3.00x** |
+| CNN, 256 models (`--cnn-try 256`, stride 4, v29 table) | 10.13 MB | RTX 3080 Ti + 14 threads | 153 s | 11 s | 5.19x | 3.21x |
+| CNN, 1 model (`--cnn-try 1`, v29 table) | 10.67 MB | RTX 3080 Ti + 14 threads | 21 s | 11 s | 4.93x | 3.05x |
+| CNN, 256 models (`--cnn-try 256`, stride 4, CUDA encode) | 10.13 MB | RTX 3090, 5.3 vCPU | 189 s | 12 s | 5.19x | 3.21x |
+| CNN, 1 model (`--cnn-try 1`, CUDA encode) | 10.67 MB | RTX 3090, 5.3 vCPU | 28 s | 11 s | 4.93x | 3.05x |
 
-The default rows are from the current build and produce the same archive
-(`e998565b…`). GPU encode overlaps skeleton/palette/biome/light coding with the
-voxel kernel; CPU encode is unchanged. The Xeon row was measured with `--threads 11`
+The default rows are historical v25 measurements and produce the same archive
+(`e998565b…`). The current build writes and accepts v29 only; the CNN rows are
+v29 archives. For voxel-PAQ, GPU encode overlaps skeleton/palette/biome/light
+coding with the voxel kernel; the CNN path runs the CUDA range encoder on the
+voxel stream and uses the CPU threads for the side streams. The Xeon row was measured with `--threads 11`
 on the 12-thread box; the RTX 3070 row uses 24 threads. The RTX 3060 Ti row requested 10
 threads under a 9.6-CPU quota; the CLI prints 9 because
 `available_parallelism()` floors the quota, but the worker pools received the
@@ -163,6 +178,8 @@ scales 1.65x encode / 1.43x decode, and the 2x3070 row scales 1.64x / 1.38x.
 Decode scales less because each GPU gets half the warps while the host stages
 stay fixed. On the 16 GB 5070 Ti one card already fits the 7,314-chunk world in
 one wave, so four cards only improve 1.10x encode / 1.18x decode.
+
+The CNN rows use the tracked external pack `assets/cnn_pack_256.bin` (5.1 MB, not embedded in the archive) and `--voxel-codec cnn --cnn-model-pack`. The CUDA encoder runs one warp per chunk: all lanes evaluate the causal CNN and lane 0 arithmetic-codes the known symbols. The same kernel writes the v29 adaptive duplicate-palette table. Model selection is also on the GPU (every 4th voxel), and the 14 CPU threads handle the xz/PPMd side streams. Exact scoring (`--cnn-score-stride 1`) is 10,108,021 B, only 0.2% smaller than stride 4, and takes much longer. The one-model row skips model selection entirely. The CUDA range encode itself is ~2 s; the 256-model encode time is dominated by the ~139 s scoring pass. The 3080 Ti rows use `--threads 14` (28 logical CPUs, 13.44-CPU quota); the 3090 rows use `--threads 5` (5.3-vCPU quota). The lower CPU quota slows the side streams, not the CUDA encoder. All four archives are byte-exact.
 
 ### New World (2)
 
@@ -183,6 +200,13 @@ more than one GPU.
 | **default (v25, 2^10)** | **162.05 MB** | **2x RTX 3070, 2 GPUs, 24 threads** | **216.9 s** | **256.2 s** | **3.97x** | **2.98x** |
 | default (v25, 2^13) | 160.27 MB | 4x RTX 5070 Ti, 12 threads | 245.3 s | 177.6 s | 4.02x | 3.01x |
 | default (v25, 2^10) | 162.05 MB | 4x RTX 5070 Ti, 12 threads | 248.1 s | 178.1 s | 3.97x | 2.98x |
+| CNN, 256 models (`--cnn-try 256`, stride 4, CUDA encode) | **150.06 MB** | RTX 3090, 5.3 vCPU | 3068 s | 467 s | 4.29x | 3.22x |
+| CNN, 1 model (`--cnn-try 1`, CUDA encode) | 184.09 MB | RTX 3090, 5.3 vCPU | 670 s | 429 s | 3.50x | 2.62x |
+
+The CNN rows use the tracked 256-model pack, stride-4 scoring, and the CUDA
+range encoder on a 24 GB 3090 with a 5.3-vCPU quota (`--threads 5`). Both are
+byte-exact. The 256-model archive is **6.4% smaller** than the 160.27 MB PAQ
+default; the 1-model archive is 14.9% larger.
 
 The Linear rows were measured with `LinearTools/convert_region_files.py` on
 the 10-core M4: encode is `mca2linear`, decode is `linear2mca`. The 2^13
@@ -651,9 +675,9 @@ metadata is 28,066 -> 5,173 B on `r.0.0` and 219,109 -> 33,193 B on the world
 (the stored section includes the 1-byte coder and two 8-byte lengths). A repeat
 pack with 3 threads instead of 10 produced the same archive bytes.
 
-Only v25 archives are accepted: any other version byte is rejected with
-`unsupported archive version`, so an archive written before the metadata change
-must be re-packed from its source region files. Corrupt metadata coders,
+Only v29 archives are accepted: any other version byte is rejected with
+`unsupported archive version`, so an archive written by an older build must be
+re-packed from its source region files. Corrupt metadata coders,
 damaged coded payloads and truncations at every header/stream boundary return
 an error instead of panicking. Tests cover empty, single-region and
 multi-region metadata tables, all-zero and sparse timestamp tables, and exact

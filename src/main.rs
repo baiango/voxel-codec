@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use voxel_codec::codec::{self, Options, PaqScope, SearchSched, Stats};
+use voxel_codec::codec::{self, Options, PaqScope, SearchSched, Stats, VoxelCodec};
 use voxel_codec::region;
 
 fn human(n: usize) -> String {
@@ -383,10 +383,14 @@ fn usage() {
          \x20 voxel-codec search <region-dir|file.mca> [options]\n\
          \n\
          OPTIONS:\n\
+         \x20 --voxel-codec paq|cnn     voxel stream coder (default paq)\n\
+         \x20 --cnn-model-pack <path>   external CNNP model pack (256 int8 models max)\n\
+         \x20 --cnn-try <n>             CNN models to try per chunk (default 1)\n\
+         \x20 --cnn-score-stride <n>    score every Nth voxel for CNN model choice (default 4; 1 = exact)\n\
          \x20 --paq-scope chunk|region   PAQ model reset per chunk or per region\n\
          \x20                            (default chunk)\n\
-         \x20 --gpu-lib <libpaq_cuda.so>  use CUDA for voxel-PAQ encode/decode/search\n\
-         \x20 --gpus <n>                devices to use for --gpu-lib (default 1)\n\
+         \x20 --gpu-lib <libpaq_cuda.so>  use CUDA for voxel-PAQ encode/decode/search and CNN encode/decode\n\
+         \x20 --gpus <n>                PAQ devices for --gpu-lib (default 1; CNN uses device 0)\n\
          \x20 --vpaq-search <n>         configs per chunk (default 16, 0 off)\n\
          \x20 --vpaq-search-units <n>   limit chunks searched (default 0 = whole world)\n\
          \x20 --vpaq-search-sched <s>   queue (global atomic job queue, default) or\n\
@@ -467,6 +471,30 @@ fn parse_options(
                 i += 1;
                 let v = args.get(i).ok_or("--search-all-csv needs a path")?;
                 search_all_csv = Some(PathBuf::from(v));
+            }
+            "--cnn-model-pack" => {
+                i += 1;
+                let v = args.get(i).ok_or("--cnn-model-pack needs a path")?;
+                opts.cnn_model_pack = Some(Box::leak(v.clone().into_boxed_str()));
+            }
+            "--cnn-try" => {
+                i += 1;
+                let v = args.get(i).ok_or("--cnn-try needs a number")?;
+                opts.cnn_try = v.parse().map_err(|_| "bad --cnn-try")?;
+            }
+            "--cnn-score-stride" => {
+                i += 1;
+                let v = args.get(i).ok_or("--cnn-score-stride needs a number")?;
+                opts.cnn_score_stride = v.parse().map_err(|_| "bad --cnn-score-stride")?;
+            }
+            "--voxel-codec" => {
+                i += 1;
+                let v = args.get(i).ok_or("--voxel-codec needs paq|cnn")?;
+                opts.voxel_codec = match v.as_str() {
+                    "paq" => VoxelCodec::Paq,
+                    "cnn" => VoxelCodec::Cnn,
+                    _ => return Err(format!("unknown voxel codec {v}")),
+                };
             }
             "--paq-scope" => {
                 i += 1;
