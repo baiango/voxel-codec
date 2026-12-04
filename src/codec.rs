@@ -63,6 +63,18 @@ const VPAQ: &str = "__data_vpaq";
 /// single file. The chosen memory is stored in the archive.
 const PALETTE_PPMD_ORDER: u32 = 32;
 const PALETTE_PPMD_DEFAULT_MEM: u64 = 1 << 28;
+// Bounds for untrusted archive metadata. A legitimate world is far below
+// these; they keep a tiny crafted archive from sizing large tables.
+const MAX_REGIONS: usize = 4096;
+const MAX_CHUNKS: usize = 1 << 20;
+const MAX_STREAMS: usize = 1 << 20;
+const MAX_LIGHT_ENTRIES: usize = 8 << 20;
+const MAX_SKELETON_RAW: usize = 1 << 30;
+const MAX_PALETTE_RAW: usize = 256 << 20;
+const MAX_BIOME_RAW: usize = 128 << 20;
+const MAX_METADATA_RAW: usize = 512 << 20;
+const MAX_LIGHT_MANIFEST_RAW: usize = 64 << 20;
+const MAX_PPMD_MEM: u32 = 1 << 28;
 
 /// Vanilla order of the Heightmaps compound keys in the chunks this codec has
 /// seen. Heightmap fields are only removed when the remaining keys are already
@@ -1304,7 +1316,16 @@ fn encode_skeleton_stream(raw: &[u8], threads: usize) -> io::Result<(u8, Vec<u8>
 const MAX_STREAM_RATIO: usize = 4096;
 
 fn checked_raw_len(raw_len: usize, coded_len: usize) -> io::Result<usize> {
-    let limit = coded_len.saturating_mul(MAX_STREAM_RATIO).max(1 << 20);
+    checked_raw_len_ratio(raw_len, coded_len, MAX_STREAM_RATIO)
+}
+
+/// Palette and biome streams compress ~70-170x on the benchmark worlds. A
+/// 1024x ceiling still admits highly repetitive worlds but rejects the
+/// multi-thousand-x streams used to justify large PPMd arenas.
+const MAX_PALETTE_STREAM_RATIO: usize = 1024;
+
+fn checked_raw_len_ratio(raw_len: usize, coded_len: usize, ratio: usize) -> io::Result<usize> {
+    let limit = coded_len.saturating_mul(ratio).max(1 << 20);
     if raw_len > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1343,8 +1364,9 @@ fn decode_skeleton(coder: u8, raw_len: usize, z: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 fn decode_palette_xz(data: &[u8], raw_len: usize) -> io::Result<Vec<u8>> {
+    let limit = (raw_len as u64).saturating_add(1);
     let mut out = Vec::new();
-    XzDecoder::new(data).read_to_end(&mut out)?;
+    XzDecoder::new(data).take(limit).read_to_end(&mut out)?;
     if out.len() != raw_len {
         return Err(bad());
     }
@@ -3200,13 +3222,6 @@ fn collect_chunk_gpu(chunk: &region::RawChunk, model: &HeightmapModel) -> ChunkO
     }
 }
 
-fn temp_path(kind: &str) -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("voxel-codec-{}-{n}.{kind}", std::process::id()))
-}
-
 /// Sample `nvidia-smi` while the search kernels run. Returns average SM
 /// utilisation per GPU. A/B runs use this to report both GPUs' busy time.
 #[cfg(feature = "cuda")]
@@ -3649,8 +3664,13 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
             targets.push((x, z, path.clone()));
         }
     }
+    let nbt_budget = std::sync::atomic::AtomicUsize::new(0);
     let raws = crate::parallel::try_map_indexed(targets.len(), opts.threads, |i| {
-        region::read_region(&targets[i].2)
+        region::read_region_budget(
+            &targets[i].2,
+            &nbt_budget,
+            region::MAX_TOTAL_NBT,
+        )
     })?;
     let raw_regions: Vec<(i32, i32, region::RawRegion)> = targets
         .into_iter()
@@ -3665,10 +3685,17 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
                 "CNN model packs need --paq-scope chunk",
             ));
         }
-        Some(match opts.cnn_model_pack {
+        let pack = match opts.cnn_model_pack {
             Some(p) => crate::cnn::ModelPack::load(Path::new(p))?,
             None => crate::cnn::single_pack_owned(),
-        })
+        };
+        if pack.models.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CNN model pack has no models",
+            ));
+        }
+        Some(pack)
     } else {
         None
     };
@@ -4483,7 +4510,7 @@ fn read_regions(r: &mut Rd<'_>) -> io::Result<Vec<ArchiveRegion>> {
     // remaining metadata is corrupt, and accepting it would pre-allocate and
     // later write one file per declared region.
     let remaining = r.b.len().saturating_sub(r.p);
-    if n > remaining / (8 + region::CHUNKS_PER_REGION * 4 + 8) {
+    if n > MAX_REGIONS || n > remaining / (8 + region::CHUNKS_PER_REGION * 4 + 8) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("declared {n} regions but only {remaining} metadata bytes remain"),
@@ -4515,7 +4542,7 @@ fn read_chunks(r: &mut Rd<'_>) -> io::Result<Vec<ArchiveChunk>> {
     // Each chunk record needs at least 16 bytes (index, flags, lengths,
     // palette entry count); reject counts the remaining bytes cannot hold.
     let remaining = r.b.len().saturating_sub(r.p);
-    if n > remaining / 16 {
+    if n > MAX_CHUNKS || n > remaining / 16 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("declared {n} chunks but only {remaining} metadata bytes remain"),
@@ -4789,7 +4816,9 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let meta_z_len = r.u64()? as usize;
     // Reject absurd raw lengths before allocating; the tables compress to
     // a few percent, so even a 0.1% ratio stays far below this bound.
-    if meta_raw_len > buf.len().saturating_mul(4096).max(1 << 20) {
+    if meta_raw_len > buf.len().saturating_mul(4096).max(1 << 20)
+        || meta_raw_len > MAX_METADATA_RAW
+    {
         return Err(bad());
     }
     let meta_z = r.take(meta_z_len)?;
@@ -4805,7 +4834,7 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let n_streams = m.u32()? as usize;
     // Each stream length needs 8 bytes in the metadata that is still available.
     let remaining = m.b.len().saturating_sub(m.p);
-    if n_streams > remaining / 8 {
+    if n_streams > MAX_STREAMS || n_streams > remaining / 8 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("declared {n_streams} streams but only {remaining} metadata bytes remain"),
@@ -4828,6 +4857,12 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let skel_raw_len = r.u64()? as usize;
     let skel_z_len = r.u64()? as usize;
     let skel_z = r.take(skel_z_len)?;
+    if skel_raw_len > MAX_SKELETON_RAW {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("skeleton stream {skel_raw_len} exceeds the {MAX_SKELETON_RAW}-byte limit"),
+        ));
+    }
     checked_raw_len(skel_raw_len, skel_z.len())?;
     let skeleton = decode_skeleton(skeleton_coder, skel_raw_len, skel_z)?;
     stages.skeleton_ms = lap.elapsed().as_secs_f64() * 1000.0;
@@ -4840,18 +4875,31 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     };
     let palette_order = r.u32()?;
     let palette_mem = r.u32()?;
-    if palette_mem > (1 << 30) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("palette PPMd arena {} exceeds the 1 GiB limit", palette_mem),
-        ));
-    }
     let palette_raw_len = r.u64()? as usize;
     let palette_token_len = r.u64()? as usize;
+    if palette_raw_len > MAX_PALETTE_RAW || palette_token_len > MAX_PALETTE_RAW {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("palette stream exceeds the {MAX_PALETTE_RAW}-byte limit"),
+        ));
+    }
+    let expected_mem = if palette_raw_len == 0 {
+        0
+    } else {
+        palette_ppmd_mem(palette_raw_len)
+    };
+    if palette_mem > MAX_PPMD_MEM || palette_mem != expected_mem {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "palette PPMd arena {palette_mem} does not match {expected_mem} for {palette_raw_len} bytes"
+            ),
+        ));
+    }
     let palette_z_len = r.u64()? as usize;
     let palette_z = r.take(palette_z_len)?;
-    checked_raw_len(palette_raw_len, palette_z.len())?;
-    checked_raw_len(palette_token_len, palette_z.len())?;
+    checked_raw_len_ratio(palette_raw_len, palette_z.len(), MAX_PALETTE_STREAM_RATIO)?;
+    checked_raw_len_ratio(palette_token_len, palette_z.len(), MAX_PALETTE_STREAM_RATIO)?;
     let palette_raw = if palette_raw_len == 0 {
         Vec::new()
     } else {
@@ -4900,18 +4948,31 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     };
     let biome_order = r.u32()?;
     let biome_mem = r.u32()?;
-    if biome_mem > (1 << 30) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("biome PPMd arena {} exceeds the 1 GiB limit", biome_mem),
-        ));
-    }
     let biome_raw_len = r.u64()? as usize;
     let biome_token_len = r.u64()? as usize;
+    if biome_raw_len > MAX_BIOME_RAW || biome_token_len > MAX_BIOME_RAW {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("biome stream exceeds the {MAX_BIOME_RAW}-byte limit"),
+        ));
+    }
+    let expected_mem = if biome_raw_len == 0 {
+        0
+    } else {
+        palette_ppmd_mem(biome_raw_len)
+    };
+    if biome_mem > MAX_PPMD_MEM || biome_mem != expected_mem {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "biome PPMd arena {biome_mem} does not match {expected_mem} for {biome_raw_len} bytes"
+            ),
+        ));
+    }
     let biome_z_len = r.u64()? as usize;
     let biome_z = r.take(biome_z_len)?;
-    checked_raw_len(biome_raw_len, biome_z.len())?;
-    checked_raw_len(biome_token_len, biome_z.len())?;
+    checked_raw_len_ratio(biome_raw_len, biome_z.len(), MAX_PALETTE_STREAM_RATIO)?;
+    checked_raw_len_ratio(biome_token_len, biome_z.len(), MAX_PALETTE_STREAM_RATIO)?;
     let biome_raw = if biome_raw_len == 0 {
         Vec::new()
     } else {
@@ -4942,6 +5003,14 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let light_manifest_coder = r.u8()?;
     let light_manifest_raw_len = r.u64()? as usize;
     let light_manifest_z_len = r.u64()? as usize;
+    if light_manifest_raw_len > MAX_LIGHT_MANIFEST_RAW {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "light manifest {light_manifest_raw_len} exceeds the {MAX_LIGHT_MANIFEST_RAW}-byte limit"
+            ),
+        ));
+    }
     let light_manifest_z = r.take(light_manifest_z_len)?;
     let light_manifest_raw = decompress_small(
         light_manifest_coder,
@@ -4950,6 +5019,8 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     )?;
     let mut light_metas: Vec<Option<LightMeta>> = (0..n_chunks).map(|_| None).collect();
     let mut lmr = Rd::new(&light_manifest_raw);
+    let limit = n_chunks.saturating_mul(256).min(MAX_LIGHT_ENTRIES);
+    let mut total_entries = 0usize;
     for (i, c) in chunks.iter().enumerate() {
         if !c.has_light {
             continue;
@@ -4962,12 +5033,16 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
             mask,
             ..LightMeta::default()
         };
-        let limit = n_chunks.saturating_mul(256);
         if mask & 0b10 != 0 {
             let head = get_var_u32(&mut lmr)? as usize;
             let n = head >> 1;
             let contiguous = head & 1 != 0;
+            let remaining = lmr.b.len().saturating_sub(lmr.p);
             if n == 0 || n > limit {
+                return Err(bad());
+            }
+            total_entries = total_entries.checked_add(n).ok_or_else(bad)?;
+            if total_entries > MAX_LIGHT_ENTRIES {
                 return Err(bad());
             }
             if contiguous {
@@ -4980,6 +5055,10 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                     meta.arrays[1].push((base + k, pos));
                 }
             } else {
+                if n > remaining / 2 {
+                    return Err(bad());
+                }
+                meta.arrays[1].try_reserve(n).map_err(|_| bad())?;
                 for _ in 0..n {
                     let si = get_var_u32(&mut lmr)? as usize;
                     let pos = get_var_u32(&mut lmr)? as usize;
@@ -4996,10 +5075,16 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                     let pos0 = get_var_u32(&mut lmr)? as usize;
                     let bitmap = u32::from_le_bytes(lmr.take(4)?.try_into().unwrap());
                     let n_exc = get_var_u32(&mut lmr)? as usize;
-                    if n_exc > limit {
+                    let remaining = lmr.b.len().saturating_sub(lmr.p);
+                    if n_exc > limit || n_exc > remaining / 2 {
                         return Err(bad());
                     }
-                    let mut exceptions = Vec::with_capacity(n_exc);
+                    total_entries = total_entries.checked_add(n_exc).ok_or_else(bad)?;
+                    if total_entries > MAX_LIGHT_ENTRIES {
+                        return Err(bad());
+                    }
+                    let mut exceptions = Vec::new();
+                    exceptions.try_reserve(n_exc).map_err(|_| bad())?;
                     for _ in 0..n_exc {
                         let si = get_var_u32(&mut lmr)? as usize;
                         let pos = get_var_u32(&mut lmr)? as usize;
@@ -5033,9 +5118,15 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                 }
                 1 => {
                     let n = get_var_u32(&mut lmr)? as usize;
-                    if n == 0 || n > limit {
+                    let remaining = lmr.b.len().saturating_sub(lmr.p);
+                    if n == 0 || n > limit || n > remaining / 2 {
                         return Err(bad());
                     }
+                    total_entries = total_entries.checked_add(n).ok_or_else(bad)?;
+                    if total_entries > MAX_LIGHT_ENTRIES {
+                        return Err(bad());
+                    }
+                    meta.arrays[0].try_reserve(n).map_err(|_| bad())?;
                     for _ in 0..n {
                         let si = get_var_u32(&mut lmr)? as usize;
                         let pos = get_var_u32(&mut lmr)? as usize;
@@ -6006,8 +6097,13 @@ pub struct VerifyReport {
 /// for byte. Timestamps and the present-chunk set are compared too.
 pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
     let t_cmp = Instant::now();
-    let archive = temp_path("voxc");
-    let out_dir = temp_path("decoded");
+    // Private, randomly named directory; TempDir removes it on every exit path.
+    let tmp = tempfile::Builder::new()
+        .prefix("voxel-codec-")
+        .tempdir()
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot create temp dir: {e}")))?;
+    let archive = tmp.path().join("archive.voxc");
+    let out_dir = tmp.path().join("decoded");
     let s = pack(input, &archive, opts.clone())?;
     let d = unpack(&archive, &out_dir, opts)?;
 
@@ -6069,8 +6165,6 @@ pub fn verify(input: &Path, opts: Options) -> io::Result<VerifyReport> {
         ..VerifyReport::default()
     };
     rep.compare_ms = t_cmp.elapsed().as_secs_f64() * 1000.0;
-    let _ = fs::remove_file(&archive);
-    let _ = fs::remove_dir_all(&out_dir);
     Ok(rep)
 }
 

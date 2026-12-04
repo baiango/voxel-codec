@@ -53,6 +53,10 @@ const ARRAY_RLE: u8 = 2;
 /// 64 entries; 65536 leaves room for future formats without allowing a
 /// multi-gigabyte allocation from a few bytes.
 const MAX_ARRAY: usize = 1 << 16;
+const MAX_PATTERNS: usize = 1 << 16;
+const MAX_PATTERN_BYTES: usize = 128 << 20;
+const MAX_TAGS: usize = 1 << 24;
+const MAX_FIELDS: usize = 1 << 16;
 
 const PRED_LEFT: u8 = 0;
 const PRED_UP: u8 = 1;
@@ -556,13 +560,20 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, String> {
     let palettes = read_palettes(&mut r, &names)?;
 
     let n_tags = r.len()?;
+    if n_tags > data.len() || n_tags > MAX_TAGS {
+        return Err("biomes: tag count exceeds the token stream".into());
+    }
     let mut tags: Vec<(String, Tag)> = Vec::with_capacity(n_tags.min(1 << 20));
     let mut patterns: Vec<Vec<u32>> = Vec::new();
+    let mut pattern_bytes = 0usize;
     let mut last: Vec<u32> = Vec::new();
     for _ in 0..n_tags {
         match r.u8()? {
             TAG_STRUCT => {
                 let n_fields = r.len()?;
+                if n_fields > r.b.len().saturating_sub(r.p) || n_fields > MAX_FIELDS {
+                    return Err("biomes: field count exceeds the token stream".into());
+                }
                 let mut tokens: Vec<FieldToken> = Vec::with_capacity(n_fields.min(1 << 20));
                 for _ in 0..n_fields {
                     match r.u8()? {
@@ -576,6 +587,14 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, String> {
                         FIELD_DATA => {
                             let (vals, is_new) = decode_array(&mut r, &patterns, &last)?;
                             if is_new {
+                                pattern_bytes = pattern_bytes
+                                    .checked_add(vals.len().saturating_mul(4))
+                                    .ok_or("biomes: pattern size overflow")?;
+                                if patterns.len() >= MAX_PATTERNS
+                                    || pattern_bytes > MAX_PATTERN_BYTES
+                                {
+                                    return Err("biomes: pattern table exceeds its limit".into());
+                                }
                                 patterns.push(vals.clone());
                             }
                             last = vals.clone();

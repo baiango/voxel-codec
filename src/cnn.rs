@@ -56,63 +56,67 @@ pub struct Model {
 }
 
 impl Model {
-    fn parse_from(b: &[u8]) -> Model {
-        let mut p = 0usize;
-        assert_eq!(&b[p..p + 4], b"CNNC");
-        p += 4;
-        assert_eq!(b[p], 1);
-        p += 1;
-        let u32_at = |p: &mut usize| {
-            let v = u32::from_le_bytes(b[*p..*p + 4].try_into().unwrap());
+    fn parse_from(b: &[u8]) -> Option<Model> {
+        if b.len() != ARTIFACT.len() || &b[0..4] != b"CNNC" || b[4] != 1 {
+            return None;
+        }
+        let mut p = 5usize;
+        let u32_at = |p: &mut usize| -> Option<u32> {
+            let v = u32::from_le_bytes(b.get(*p..*p + 4)?.try_into().ok()?);
             *p += 4;
-            v
+            Some(v)
         };
-        let v = u32_at(&mut p) as usize;
-        let e = u32_at(&mut p) as usize;
-        let t = u32_at(&mut p) as usize;
-        let cout = u32_at(&mut p) as usize;
-        let npad = u32_at(&mut p) as usize;
-        let reserved = u32_at(&mut p);
+        let v = u32_at(&mut p)? as usize;
+        let e = u32_at(&mut p)? as usize;
+        let t = u32_at(&mut p)? as usize;
+        let cout = u32_at(&mut p)? as usize;
+        let npad = u32_at(&mut p)? as usize;
+        let reserved = u32_at(&mut p)?;
         let sm_shift = reserved & 0xff;
-        assert_eq!((v, e, t, cout, npad), (V, E, T, COUT, NPAD));
-        let sm = i64::from_le_bytes(b[p..p + 8].try_into().unwrap());
+        if (v, e, t, cout, npad) != (V, E, T, COUT, NPAD) || sm_shift > 63 {
+            return None;
+        }
+        let sm = i64::from_le_bytes(b.get(p..p + 8)?.try_into().ok()?);
         p += 8;
-        let inv_ln2 = i64::from_le_bytes(b[p..p + 8].try_into().unwrap());
+        let inv_ln2 = i64::from_le_bytes(b.get(p..p + 8)?.try_into().ok()?);
         p += 8;
+        if sm <= 0 || inv_ln2 <= 0 {
+            return None;
+        }
         let mut exp2 = Vec::with_capacity(257);
         for _ in 0..257 {
-            exp2.push(u32::from_le_bytes(b[p..p + 4].try_into().unwrap()));
+            exp2.push(u32::from_le_bytes(b.get(p..p + 4)?.try_into().ok()?));
             p += 4;
         }
-        let emb = b[p..p + V * E]
+        let emb = b.get(p..p + V * E)?
             .iter()
             .map(|&b| b as i8)
             .collect();
         p += V * E;
-        let conv = b[p..p + T * E * COUT]
+        let conv = b.get(p..p + T * E * COUT)?
             .iter()
             .map(|&b| b as i8)
             .collect();
         p += T * E * COUT;
         let mut cb = Vec::with_capacity(COUT);
         for _ in 0..COUT {
-            cb.push(i32::from_le_bytes(b[p..p + 4].try_into().unwrap()));
+            cb.push(i32::from_le_bytes(b.get(p..p + 4)?.try_into().ok()?));
             p += 4;
         }
-        let out = b[p..p + COUT * NPAD]
+        let out = b.get(p..p + COUT * NPAD)?
             .iter()
             .map(|&b| b as i8)
             .collect();
         p += COUT * NPAD;
         let mut ob = Vec::with_capacity(NPAD);
         for _ in 0..NPAD {
-            ob.push(i64::from_le_bytes(b[p..p + 8].try_into().unwrap()));
+            ob.push(i64::from_le_bytes(b.get(p..p + 8)?.try_into().ok()?));
             p += 8;
         }
-        Model { sm, sm_shift, inv_ln2, exp2, emb, conv, cb, out, ob }
+        Some(Model { sm, sm_shift, inv_ln2, exp2, emb, conv, cb, out, ob })
     }
     fn parse() -> Model {
-        Self::parse_from(ARTIFACT)
+        Self::parse_from(ARTIFACT).expect("embedded CNN model")
     }
 
     /// Logits for the voxel at (x,y,z), from the tokens already decoded in the
@@ -512,11 +516,11 @@ impl ModelPack {
         if b.len() < 8 || &b[..4] != b"CNNP" { return None; }
         let n = u32::from_le_bytes(b[4..8].try_into().ok()?) as usize;
         let rec = ARTIFACT.len();
-        if b.len() != 8 + n.checked_mul(rec)? { return None; }
+        if n == 0 || n > 256 || b.len() != 8 + n.checked_mul(rec)? { return None; }
         let mut models = Vec::with_capacity(n);
         for i in 0..n {
             let off = 8 + i * rec;
-            models.push(Model::parse_from(&b[off..off + rec]));
+            models.push(Model::parse_from(&b[off..off + rec])?);
         }
         Some(ModelPack { models, hash: pack_hash(b) })
     }
@@ -557,6 +561,24 @@ pub fn single_pack_owned() -> ModelPack {
 mod tests {
     use super::*;
     use crate::range::{RangeDecoder, RangeEncoder};
+
+    #[test]
+    fn malformed_model_pack_is_rejected() {
+        let good = single_pack_bytes();
+        assert!(ModelPack::from_bytes(&good).is_some());
+
+        let mut bad_magic = good.clone();
+        bad_magic[8] = b'X';
+        assert!(ModelPack::from_bytes(&bad_magic).is_none());
+
+        let mut bad_shift = good.clone();
+        bad_shift[8 + 25] = 0xff; // reserved low byte is sm_shift
+        assert!(ModelPack::from_bytes(&bad_shift).is_none());
+
+        let mut empty = b"CNNP".to_vec();
+        empty.extend_from_slice(&0u32.to_le_bytes());
+        assert!(ModelPack::from_bytes(&empty).is_none());
+    }
 
     #[test]
     #[ignore]

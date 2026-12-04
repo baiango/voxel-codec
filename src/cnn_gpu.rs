@@ -10,7 +10,7 @@ use std::path::Path;
 use libloading::{Library, Symbol};
 
 const SECTION_BYTES: usize = 4096;
-const LAYOUT: u64 = 0x434e_4e44_0004; // "CNND" v4
+const LAYOUT: u64 = 0x434e_4e44_0005; // "CNND" v5
 
 pub struct Job<'a> {
     pub model: u8,
@@ -64,6 +64,12 @@ pub fn encode_chunks(
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "CNN model ids do not match the chunk count",
+        ));
+    }
+    if let Some((i, &id)) = model_ids.iter().enumerate().find(|&(_, &id)| id as usize >= pack_models) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("CNN chunk {i} model id {id} is outside the {pack_models}-model pack"),
         ));
     }
     if n_chunks == 0 {
@@ -211,6 +217,12 @@ pub fn decode(
         let len = u32::try_from(j.stream.len()).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidInput, "CNN chunk stream exceeds 4 GiB")
         })?;
+        if j.model as usize >= n_models as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("CNN chunk model id {} is outside the {}-model pack", j.model, n_models),
+            ));
+        }
         soff.push(off);
         slen.push(len);
         streams.extend_from_slice(j.stream);

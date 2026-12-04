@@ -75,7 +75,7 @@ __global__ void cnn_decode_kernel(
     const unsigned int *slen, const unsigned char *model_ids,
     const unsigned int *chunk_secs,
     const unsigned short *plens, const unsigned char *maps,
-    unsigned char *out, int n_chunks)
+    unsigned char *out, unsigned int *bad, int n_chunks)
 {
     int wg = blockIdx.x;
     if (wg >= n_chunks) return;
@@ -246,6 +246,9 @@ __global__ void cnn_decode_kernel(
                     if (bit) lo = mid; else hi = mid;
                 }
                 int sym = lo;
+                if (sym >= pl) {
+                    if (lane == 0) *bad = 1;
+                }
                 int idx = x + SEC * (z + SEC * y);
                 out[sec * VOL + idx] = (unsigned char)sym;
                 tok[idx] = map[sym];
@@ -535,7 +538,14 @@ extern "C" int cnn_encode_chunks(
     unsigned int *out_lens, unsigned char *out, unsigned int cap,
     int n_chunks, int n_sections, int device, char *err, int err_len)
 {
-    if (n_chunks < 0 || n_sections < 0 || cap == 0) return 10;
+    if (n_chunks < 0 || n_sections < 0 || cap == 0 || n_models == 0) return 10;
+    for (int i = 0; i < n_chunks; i++) {
+        if ((unsigned int)model_ids[i] >= n_models) {
+            snprintf(err, err_len, "chunk %d CNN model id %u is outside the %u-model pack",
+                     i, (unsigned int)model_ids[i], n_models);
+            return 10;
+        }
+    }
     cudaError_t ce = cudaSetDevice(device);
     if (ce != cudaSuccess) { snprintf(err, err_len, "cudaSetDevice: %s", cudaGetErrorString(ce)); return 11; }
     ModelGpu *h = (ModelGpu *)malloc(sizeof(ModelGpu) * (size_t)n_models);
@@ -604,7 +614,14 @@ extern "C" int cnn_decode_chunks(
     unsigned char *out, int n_chunks, int n_sections,
     int device, char *err, int err_len)
 {
-    if (n_chunks < 0 || n_sections < 0) return 10;
+    if (n_chunks < 0 || n_sections < 0 || n_models == 0) return 10;
+    for (int i = 0; i < n_chunks; i++) {
+        if ((unsigned int)model_ids[i] >= n_models) {
+            snprintf(err, err_len, "chunk %d CNN model id %u is outside the %u-model pack",
+                     i, (unsigned int)model_ids[i], n_models);
+            return 10;
+        }
+    }
     cudaError_t ce = cudaSetDevice(device);
     if (ce != cudaSuccess) { snprintf(err, err_len, "cudaSetDevice: %s", cudaGetErrorString(ce)); return 11; }
     ModelGpu *h = (ModelGpu *)malloc(sizeof(ModelGpu) * (size_t)n_models);
@@ -614,7 +631,7 @@ extern "C" int cnn_decode_chunks(
 
     ModelGpu *d_models = nullptr;
     unsigned char *d_streams = nullptr, *d_ids = nullptr, *d_maps = nullptr, *d_out = nullptr;
-    unsigned int *d_soff = nullptr, *d_slen = nullptr, *d_secs = nullptr;
+    unsigned int *d_soff = nullptr, *d_slen = nullptr, *d_secs = nullptr, *d_bad = nullptr;
     unsigned short *d_plens = nullptr;
     size_t stream_bytes = 0;
     for (int i = 0; i < n_chunks; i++) {
@@ -630,6 +647,8 @@ extern "C" int cnn_decode_chunks(
     ce = cudaMalloc(&d_plens, sizeof(unsigned short) * (size_t)n_sections); if (ce) goto fail;
     ce = cudaMalloc(&d_maps, (size_t)n_sections * 256); if (ce) goto fail;
     ce = cudaMalloc(&d_out, (size_t)n_sections * VOL); if (ce) goto fail;
+    ce = cudaMalloc(&d_bad, sizeof(unsigned int)); if (ce) goto fail;
+    ce = cudaMemset(d_bad, 0, sizeof(unsigned int)); if (ce) goto fail;
 
     ce = cudaMemcpy(d_models, h, sizeof(ModelGpu) * (size_t)n_models, cudaMemcpyHostToDevice); if (ce) goto fail;
     if (stream_bytes) { ce = cudaMemcpy(d_streams, streams, stream_bytes, cudaMemcpyHostToDevice); if (ce) goto fail; }
@@ -646,24 +665,40 @@ extern "C" int cnn_decode_chunks(
     {
         size_t shbytes = 4096 + 32 * 4 + V * 8 + V * 8 + 129 * 8 + 257 * 8 + 256 + 256 * 4 + 4 + 256 * 2 + 256 * 4;
         cnn_decode_kernel<<<n_chunks, 32, shbytes>>>(
-            d_models, d_streams, d_soff, d_slen, d_ids, d_secs, d_plens, d_maps, d_out, n_chunks);
+            d_models, d_streams, d_soff, d_slen, d_ids, d_secs, d_plens, d_maps,
+            d_out, d_bad, n_chunks);
         ce = cudaGetLastError();
         if (ce != cudaSuccess) goto fail;
         ce = cudaDeviceSynchronize();
         if (ce != cudaSuccess) goto fail;
     }
+    {
+        unsigned int h_bad = 0;
+        ce = cudaMemcpy(&h_bad, d_bad, sizeof(unsigned int), cudaMemcpyDeviceToHost);
+        if (ce) goto fail;
+        if (h_bad) {
+            snprintf(err, err_len, "decoded CNN symbol is outside its palette");
+            cudaFree(d_models); cudaFree(d_streams); cudaFree(d_soff); cudaFree(d_slen);
+            cudaFree(d_ids); cudaFree(d_secs); cudaFree(d_plens); cudaFree(d_maps);
+            cudaFree(d_out); cudaFree(d_bad);
+            free(h);
+            return 10;
+        }
+    }
     ce = cudaMemcpy(out, d_out, (size_t)n_sections * VOL, cudaMemcpyDeviceToHost);
     if (ce) goto fail;
 
     cudaFree(d_models); cudaFree(d_streams); cudaFree(d_soff); cudaFree(d_slen);
-    cudaFree(d_ids); cudaFree(d_secs); cudaFree(d_plens); cudaFree(d_maps); cudaFree(d_out);
+    cudaFree(d_ids); cudaFree(d_secs); cudaFree(d_plens); cudaFree(d_maps);
+    cudaFree(d_out); cudaFree(d_bad);
     free(h);
     return 0;
 
 fail:
     snprintf(err, err_len, "cuda: %s", cudaGetErrorString(ce));
     cudaFree(d_models); cudaFree(d_streams); cudaFree(d_soff); cudaFree(d_slen);
-    cudaFree(d_ids); cudaFree(d_secs); cudaFree(d_plens); cudaFree(d_maps); cudaFree(d_out);
+    cudaFree(d_ids); cudaFree(d_secs); cudaFree(d_plens); cudaFree(d_maps);
+    cudaFree(d_out); cudaFree(d_bad);
     free(h);
     return 20;
 }
@@ -853,5 +888,5 @@ fail:
 }
 
 extern "C" unsigned long long cnn_layout_hash_cuda() {
-    return 0x434e4e440004ull; // "CNND" v4 (gpu encode)
+    return 0x434e4e440005ull; // "CNND" v5 (model-id and palette bounds)
 }
