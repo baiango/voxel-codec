@@ -2,9 +2,10 @@
 
 Sampled the hybrid decode with `/usr/bin/sample` on the dense `r.0.-1`
 region (1,024 chunks), one decode thread, 1 ms sampling interval. This isolates
-the model work from thread scheduling. The profile was taken with the previous
-16-context default; new archives now default to 8 contexts (`0x00ff`), which
-removes roughly 20-25% of decode time at a small size cost.
+the model work from thread scheduling. The profile was taken with the
+16-context model. New hybrid archives default to 8 contexts (`0x00ff`), which
+removes roughly 20-25% of decode time at a small size cost; plain PAQ keeps
+16 contexts.
 
 ## Flat profile
 
@@ -68,7 +69,7 @@ cost.
 |---:|---:|---:|---:|---:|
 | 65535 | 16 (old default) | 2,905,438 | — | 29.1 s |
 | 1023 | 10 | 2,918,159 | +0.44% | 28.8 s |
-| 255 | **8 (new default)** | 2,920,634 | +0.52% | 23.1 s |
+| 255 | **8 (hybrid default)** | 2,920,634 | +0.52% | 23.1 s |
 | 63 | 6 | 2,931,299 | +0.89% | 25.0 s |
 | 15 | 4 | 2,950,988 | +1.57% | 20.1 s |
 | 7 | 3 | 2,973,222 | +2.33% | 24.7 s |
@@ -90,12 +91,12 @@ indirect cost dominates and the extra size is not worth it.
 3. **Table `logit(p)` for the hybrid mixer.** `p` is an integer 1..4095, so
    `ln(p/(1-p))` can be precomputed with the same f64 operations. Replaces two
    `ln` per bit, ~3%.
-4. **Use the smaller default `ctx_mask` for new archives.** Done: new
-   archives use the first 8 contexts (`0x00ff`). On the full-world hybrid this
-   costs +0.16% size and saves roughly 25% of decode; on plain PAQ it costs
-   +3.7% but cuts encode from 63.5 s to 48.7 s and decode from 48.5 s to
-   38.1 s. The decoder accepts any archived mask, so old archives are
-   unaffected.
+4. **Use the smaller default `ctx_mask` for new hybrid archives.** Done: the
+   hybrid path defaults to the first 8 contexts (`0x00ff`) unless
+   `--vpaq-params ctx_mask=...` is explicit. Plain PAQ keeps 16 contexts; the
+   8-context PAQ option is 11,225,903 B versus 10,827,036 B (+3.7%), but encode
+   drops 63.5 s -> 48.7 s and decode 48.5 s -> 38.1 s. The decoder accepts any
+   archived mask, so old archives are unaffected.
 5. **Then revisit the CNN side**, which is still ~43%: reuse the 13 tap
    vectors across the 32 output channels, and vectorise the 71-way prefix.
    After the PAQ work above, the CNN becomes the majority of decode time.

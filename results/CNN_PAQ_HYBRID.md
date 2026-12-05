@@ -42,9 +42,10 @@ not generalize. Full `New World`:
 | voxel-PAQ | 10,827,036 | 88 s | 31 s | yes |
 
 The default 8-context hybrid is **1.2% smaller than the 256-model CNN** and
-**10.8% smaller than the new 8-context PAQ default** (11,225,903 B). The
-previous 16-context hybrid was 9,994,247 B, 1.33% below CNN and 7.69% below
-the 16-context PAQ archive. It uses model 0 only; no per-chunk CNN selection
+**7.5% smaller than the 16-context PAQ default** (10,827,036 B). The previous
+16-context hybrid was 9,994,247 B, 1.33% below CNN and 7.69% below PAQ. The
+8-context PAQ option (11,225,903 B) is available with
+`--vpaq-params ctx_mask=255`. It uses model 0 only; no per-chunk CNN selection
 was run. The embedded-model hybrid is 1.0% larger than PAQ on the full world,
 confirming that the `r.0.0` embedded result was same-region overfit.
 
@@ -103,9 +104,9 @@ NBT side streams; the 32 -> 71 output head stays in int64 and was not the
 bottleneck after the conv change. AArch64 without `dotprod`, and all other
 targets, keep the scalar implementation.
 
-The 8-context default is a speed/size decision: on the dense region it costs
-+0.52% archive size for about 20-25% less decode, and on the full-world hybrid
-it costs +0.16%. Plain PAQ pays more: 11,225,903 B at 8 contexts versus
-10,827,036 B at 16 (+3.7%), but decode falls from 48.5 s to 38.1 s and encode
-from 63.5 s to 48.7 s on the same build. The archive stores `ctx_mask`, so any
-older 16-context archive still decodes with all sixteen.
+The 8-context default is hybrid-only: on the dense region it costs +0.52%
+archive size for about 20-25% less decode, and on the full-world hybrid it
+costs +0.16%. Plain PAQ keeps the 16-context default; the 8-context PAQ option
+is 11,225,903 B versus 10,827,036 B (+3.7%), but encode falls from 63.5 s to
+48.7 s and decode from 48.5 s to 38.1 s on the same build. The archive stores
+`ctx_mask`, so both defaults and any older archive decode unchanged.

@@ -32,15 +32,17 @@ pub const LAYER: usize = SEC * SEC;
 pub type Section = [u8; VOL];
 pub type Layer = [u8; LAYER];
 /// Every context slot the model understands, used for validation of archived
-/// masks. Old 16-context archives still decode with this full mask.
+/// masks and as the plain-PAQ default. Old 16-context archives decode with
+/// this full mask.
 const CTX_BITS: u16 = 0xFFFF;
 
-/// Default context mask for new archives: the first eight contexts
+/// Default context mask for new hybrid archives: the first eight contexts
 /// (palette, left, below, back, left+below+back, left+below+run, left+below,
 /// below+back). On the dense `r.0.-1` region this costs +0.52% archive size
-/// and saves about 20% of decode time versus all sixteen contexts. The mask is
-/// stored in the archive, so 16-context archives keep decoding as before.
-pub const DEFAULT_CTX_MASK: u16 = 0x00FF;
+/// and saves about 20% of decode time versus all sixteen contexts. Plain PAQ
+/// keeps `CTX_BITS`; the mask is stored in the archive, so both remain
+/// decodable.
+pub const HYBRID_CTX_MASK: u16 = 0x00FF;
 
 /// `flags` bits. Bits 0..5 are the original APM, class-mixer, adaptive-rate,
 /// hash-tag, indirect and occupancy switches. Bits 6..8 add the match model,
@@ -513,9 +515,10 @@ pub struct VpaqParams {
     pub table_bits: u8,
     /// Bitmask selecting contexts 0..15: palette, left, below, back,
     /// left+below+back, left+below+run, left+below, below+back, left+run,
-    /// y, y+palette, x-2, y-2, z-2, below-left, left+back. New archives
-    /// default to the first eight (`DEFAULT_CTX_MASK`); the mask is stored in
-    /// the archive, so any subset remains decodable.
+    /// y, y+palette, x-2, y-2, z-2, below-left, left+back. New hybrid
+    /// archives default to the first eight (`HYBRID_CTX_MASK`); plain PAQ
+    /// defaults to all sixteen. The mask is stored in the archive, so any
+    /// subset remains decodable.
     pub ctx_mask: u16,
     /// `p += (target - p) >> table_shift`.
     pub table_shift: u8,
@@ -541,7 +544,7 @@ impl Default for VpaqParams {
             // fastest CPU/CUDA runs. Smaller tables cost size quickly; larger
             // ones only add reset traffic and latency.
             table_bits: 13,
-            ctx_mask: DEFAULT_CTX_MASK,
+            ctx_mask: CTX_BITS,
             // The count-dependent rate makes a faster base shift profitable:
             // fresh slots start at 1 and confident ones settle at 3.
             table_shift: 1,
@@ -1615,7 +1618,7 @@ mod tests {
         assert!(counts.iter().any(|&n| n <= 8));
         assert!(cfgs.iter().all(|p| p.flags == ENCODE_FLAGS));
         assert!(cfgs.iter().all(|p| p.gpu_compatible()));
-        assert_eq!(cfgs[0].ctx_mask, DEFAULT_CTX_MASK);
+        assert_eq!(cfgs[0].ctx_mask, 0xFFFF);
     }
 
     #[test]

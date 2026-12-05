@@ -22,12 +22,11 @@ accelerates model selection, the voxel range encode, and decode. The opt-in
 per-voxel hybrid (`--voxel-codec hybrid`) mixes PAQ and a CNN at every bit
 with eight per-bit-position mixers. Its PAQ/mixer stays on the CPU; on macOS
 the 13-tap CNN convolution runs on the Metal GPU as an exact int8 -> int32
-GEMM (scalar fallback everywhere else). New archives default to the first
-eight PAQ contexts (`ctx_mask=0x00ff`); the mask is stored, so 16-context
-archives still decode. With the 256-pack model 0 it is **10.01 MB** on
-`New World` (1.2% below the 256-model CNN, 10.8% below the new 8-context
-PAQ default), in **166 s** encode with Metal versus 395 s for the scalar
-path. With the
+GEMM (scalar fallback everywhere else). New hybrid archives default to the
+first eight PAQ contexts (`ctx_mask=0x00ff`); plain PAQ keeps all sixteen,
+and the mask is stored, so both remain decodable. With the 256-pack model 0
+it is **10.01 MB** on `New World` (1.2% below the 256-model CNN, 7.5% below
+PAQ), in **166 s** encode with Metal versus 395 s for the scalar path. With the
 external 256-model pack and stride-4 scoring, `New World` is **10.13 MB** in
 153 s encode and 11 s GPU decode; one model is 10.67 MB in 21 s. Both are
 byte-exact and smaller than the 10.83 MB PAQ archive. On the 70,225-chunk
@@ -191,12 +190,13 @@ Decode scales less because each GPU gets half the warps while the host stages
 stay fixed. On the 16 GB 5070 Ti one card already fits the 7,314-chunk world in
 one wave, so four cards only improve 1.10x encode / 1.18x decode.
 
-New archives default to `ctx_mask=0x00ff` (8 contexts). The mask is stored in
-the archive, so older 16-context archives still decode unchanged. On
-`New World` the current-build 8-context PAQ archive is 11,225,903 B versus
-10,827,036 B for 16 contexts (+3.7%), with encode 48.7 s vs 63.5 s and decode
-38.1 s vs 48.5 s (8 threads). The 8-context hybrid costs only +0.16% size and
-decodes about 25% faster than its 16-context version.
+New hybrid archives default to `ctx_mask=0x00ff` (8 contexts); plain PAQ stays
+at `0xffff` (16). The mask is stored in the archive, so both kinds of archive
+decode unchanged. On `New World` the 8-context hybrid is 10,010,548 B versus
+9,994,247 B (+0.16%) and decodes about 25% faster. The 8-context PAQ option is
+still available with `--vpaq-params ctx_mask=255`: 11,225,903 B versus
+10,827,036 B (+3.7%), but encode drops 63.5 s -> 48.7 s and decode
+48.5 s -> 38.1 s (8 threads).
 
 The CNN rows use the tracked external pack `assets/cnn_pack_256.bin` (5.1 MB, not embedded in the archive) and `--voxel-codec cnn --cnn-model-pack`. The CUDA encoder runs one warp per chunk: all lanes evaluate the causal CNN and lane 0 arithmetic-codes the known symbols. The same kernel writes the v29 adaptive duplicate-palette table. Model selection is also on the GPU (every 4th voxel), and the 14 CPU threads handle the xz/PPMd side streams. Exact scoring (`--cnn-score-stride 1`) is 10,108,021 B, only 0.2% smaller than stride 4, and takes much longer. The one-model row skips model selection entirely. The CUDA range encode itself is ~2 s; the 256-model encode time is dominated by the ~139 s scoring pass. The 3080 Ti rows use `--threads 14` (28 logical CPUs, 13.44-CPU quota); the 3090 rows use `--threads 5` (5.3-vCPU quota). The lower CPU quota slows the side streams, not the CUDA encoder. All four archives are byte-exact.
 
@@ -215,8 +215,8 @@ identical logits and byte-identical archives.
 On full `New World` with the 256 pack model 0 and the default 8 contexts it is
 **10,010,548 B** in **166 s** encode with Metal (the 16-context scalar path was
 395 s) and about **100 s** decode with the AArch64 dot-product kernel (338 s
-scalar), byte-exact; that is 1.2% below the 256-model CNN and 10.8% below the
-new 8-context PAQ default. The previous 16-context hybrid was 9,994,247 B and
+scalar), byte-exact; that is 1.2% below the 256-model CNN and 7.5% below
+PAQ. The previous 16-context hybrid was 9,994,247 B and
 decoded in 107 s. On NW3
 `r.0.0` with the embedded CNN it is 740,199 B in 27 s / 28 s; that embedded
 model is NW3-overfit and loses to PAQ on the full world. On the dense

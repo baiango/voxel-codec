@@ -410,7 +410,8 @@ fn usage() {
 fn parse_vpaq_params(
     v: &str,
     mut p: voxel_codec::vpaq::VpaqParams,
-) -> Result<voxel_codec::vpaq::VpaqParams, String> {
+) -> Result<(voxel_codec::vpaq::VpaqParams, bool), String> {
+    let mut ctx_mask_explicit = false;
     for item in v.split(',') {
         let (k, val) = item
             .split_once('=')
@@ -418,7 +419,10 @@ fn parse_vpaq_params(
         let n: i64 = val.parse().map_err(|_| format!("bad value for {k}"))?;
         match k {
             "table_bits" => p.table_bits = n as u8,
-            "ctx_mask" => p.ctx_mask = n as u16,
+            "ctx_mask" => {
+                p.ctx_mask = n as u16;
+                ctx_mask_explicit = true;
+            }
             "table_shift" => p.table_shift = n as u8,
             "weight_shift" => p.weight_shift = n as u8,
             "weight_init" => p.weight_init = n as i32,
@@ -434,7 +438,7 @@ fn parse_vpaq_params(
             "legacy voxel-PAQ flag bits are decode-only; new archives use flags=60".into(),
         );
     }
-    Ok(p)
+    Ok((p, ctx_mask_explicit))
 }
 
 fn parse_options(
@@ -530,7 +534,9 @@ fn parse_options(
             "--vpaq-params" => {
                 i += 1;
                 let v = args.get(i).ok_or("--vpaq-params needs k=v,...")?;
-                opts.vpaq_params = parse_vpaq_params(v, opts.vpaq_params)?;
+                let (params, explicit) = parse_vpaq_params(v, opts.vpaq_params)?;
+                opts.vpaq_params = params;
+                opts.vpaq_ctx_mask_explicit |= explicit;
                 opts.vpaq_search = 0;
             }
             "--gpu-lib" => {

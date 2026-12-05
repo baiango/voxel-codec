@@ -200,6 +200,9 @@ pub struct Options {
     pub gpu: bool,
     /// Voxel-PAQ model parameters.
     pub vpaq_params: VpaqParams,
+    /// True when `--vpaq-params` explicitly set `ctx_mask`. Hybrid otherwise
+    /// uses `HYBRID_CTX_MASK`; plain PAQ always uses the full mask.
+    pub vpaq_ctx_mask_explicit: bool,
     /// With `gpu`, test this many voxel-PAQ configurations on each searched
     /// chunk and encode each chunk with its winner. Zero uses `vpaq_params`.
     pub vpaq_search: u32,
@@ -226,6 +229,7 @@ impl Default for Options {
             cnn_score_stride: 4,
             gpu: false,
             vpaq_params: VpaqParams::default(),
+            vpaq_ctx_mask_explicit: false,
             vpaq_search: 16,
             vpaq_search_chunks: 0,
             vpaq_search_sched: SearchSched::Queue,
@@ -3735,9 +3739,18 @@ fn encode_side_streams(
     })
 }
 
+/// Apply the hybrid-only default context mask unless the caller set one
+/// explicitly with `--vpaq-params ctx_mask=...`.
+fn apply_hybrid_ctx_mask(opts: &mut Options) {
+    if opts.voxel_codec == VoxelCodec::Hybrid && !opts.vpaq_ctx_mask_explicit {
+        opts.vpaq_params.ctx_mask = crate::vpaq::HYBRID_CTX_MASK;
+    }
+}
+
 /// Compress a region directory (or one `.mca`) into one archive.
 pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     let mut opts = opts;
+    apply_hybrid_ctx_mask(&mut opts);
     let t0 = Instant::now();
     let mut stages = StageTimes::default();
     let mut lap;
@@ -6618,6 +6631,35 @@ pub fn cpu_search(input: &Path, opts: Options) -> io::Result<SearchReport> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hybrid_ctx_mask_default_and_override() {
+        let mut opts = Options {
+            voxel_codec: VoxelCodec::Hybrid,
+            ..Options::default()
+        };
+        apply_hybrid_ctx_mask(&mut opts);
+        assert_eq!(opts.vpaq_params.ctx_mask, crate::vpaq::HYBRID_CTX_MASK);
+
+        let mut opts = Options {
+            voxel_codec: VoxelCodec::Hybrid,
+            vpaq_ctx_mask_explicit: true,
+            vpaq_params: VpaqParams {
+                ctx_mask: 0xffff,
+                ..VpaqParams::default()
+            },
+            ..Options::default()
+        };
+        apply_hybrid_ctx_mask(&mut opts);
+        assert_eq!(opts.vpaq_params.ctx_mask, 0xffff);
+
+        let mut opts = Options {
+            voxel_codec: VoxelCodec::Paq,
+            ..Options::default()
+        };
+        apply_hybrid_ctx_mask(&mut opts);
+        assert_eq!(opts.vpaq_params.ctx_mask, 0xffff);
+    }
 
     #[test]
     fn declared_stream_sizes_are_bounded() {
