@@ -2,7 +2,9 @@
 
 Sampled the hybrid decode with `/usr/bin/sample` on the dense `r.0.-1`
 region (1,024 chunks), one decode thread, 1 ms sampling interval. This isolates
-the model work from thread scheduling.
+the model work from thread scheduling. The profile was taken with the previous
+16-context default; new archives now default to 8 contexts (`0x00ff`), which
+removes roughly 20-25% of decode time at a small size cost.
 
 ## Flat profile
 
@@ -34,9 +36,9 @@ Grouped:
 1. **Eight binary decisions per voxel.** Every context, mixer and table update
    runs once per bit, so the per-bit cost is multiplied by 8.
 2. **17 probability tables plus the indirect and occupancy models.** The
-   default `ctx_mask = 0xffff` enables all 16 base contexts. `predict` performs
-   18 hashed lookups per bit; `update` trains 17 of them and updates the
-   indirect state.
+   profiled `ctx_mask = 0xffff` enabled all 16 base contexts; new archives
+   default to the first 8. `predict` performs 18 hashed lookups per bit;
+   `update` trains 17 of them and updates the indirect state.
 3. **Each lookup is a hash + a random table access.**
    `tkey` does two 64-bit multiplies, an xor and shifts. The tables are
    `2^13` entries x 4 B = 32 KB each; 18 tables is ~576 KB, so the accesses
@@ -64,9 +66,9 @@ cost.
 
 | `ctx_mask` | base contexts | archive bytes | vs full | decode |
 |---:|---:|---:|---:|---:|
-| 65535 | 16 | 2,905,438 | — | 29.1 s |
+| 65535 | 16 (old default) | 2,905,438 | — | 29.1 s |
 | 1023 | 10 | 2,918,159 | +0.44% | 28.8 s |
-| 255 | 8 | 2,920,634 | +0.52% | 23.1 s |
+| 255 | **8 (new default)** | 2,920,634 | +0.52% | 23.1 s |
 | 63 | 6 | 2,931,299 | +0.89% | 25.0 s |
 | 15 | 4 | 2,950,988 | +1.57% | 20.1 s |
 | 7 | 3 | 2,973,222 | +2.33% | 24.7 s |
@@ -88,12 +90,15 @@ indirect cost dominates and the extra size is not worth it.
 3. **Table `logit(p)` for the hybrid mixer.** `p` is an integer 1..4095, so
    `ln(p/(1-p))` can be precomputed with the same f64 operations. Replaces two
    `ln` per bit, ~3%.
-4. **Choose a smaller default `ctx_mask` for new hybrid archives** (8 or 4
-   contexts). Bigger effect than 1-3, but it trades size and requires
-   re-encoding; the decoder already accepts the archived mask.
+4. **Use the smaller default `ctx_mask` for new archives.** Done: new
+   archives use the first 8 contexts (`0x00ff`). On the full-world hybrid this
+   costs +0.16% size and saves roughly 25% of decode; on plain PAQ it costs
+   +3.7% but cuts encode from 63.5 s to 48.7 s and decode from 48.5 s to
+   38.1 s. The decoder accepts any archived mask, so old archives are
+   unaffected.
 5. **Then revisit the CNN side**, which is still ~43%: reuse the 13 tap
    vectors across the 32 output channels, and vectorise the 71-way prefix.
    After the PAQ work above, the CNN becomes the majority of decode time.
 
 The first three are implementation-only changes and should keep archives
-byte-identical; the fourth is a speed/size policy decision.
+byte-identical; the fourth is now implemented as the default.

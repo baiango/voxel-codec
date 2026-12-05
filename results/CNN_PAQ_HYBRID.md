@@ -33,17 +33,20 @@ not generalize. Full `New World`:
 
 | coder | archive | encode | decode | byte-exact |
 |---|---:|---:|---:|---|
-| **hybrid, 256 pack model 0, Metal conv + dotprod decode** | **9,994,247** | **158 s** | **107 s** | **yes** |
-| hybrid, 256 pack model 0, scalar | 9,994,247 | 395 s | 338 s | yes |
+| **hybrid, default 8 contexts, 256 pack model 0, Metal conv + dotprod decode** | **10,010,548** | **166 s** | **~100 s** | **yes** |
+| hybrid, 16 contexts, 256 pack model 0, Metal conv + dotprod decode | 9,994,247 | 158 s | 107 s | yes |
+| hybrid, 16 contexts, 256 pack model 0, scalar | 9,994,247 | 395 s | 338 s | yes |
 | hybrid, embedded CNN | 10,939,655 | 517 s | 367 s | yes |
 | CNN 256, best per chunk | 10,128,763 | 153 s | 11 s | yes |
 | CNN, 1 model | 10,666,418 | 670 s | 429 s | yes |
 | voxel-PAQ | 10,827,036 | 88 s | 31 s | yes |
 
-The 256-pack hybrid is **1.33% smaller than the 256-model CNN** and **7.69%
-smaller than PAQ**. It uses model 0 only; no per-chunk CNN selection was run.
-The embedded-model hybrid is 1.0% larger than PAQ on the full world, confirming
-that the `r.0.0` embedded result was same-region overfit.
+The default 8-context hybrid is **1.2% smaller than the 256-model CNN** and
+**10.8% smaller than the new 8-context PAQ default** (11,225,903 B). The
+previous 16-context hybrid was 9,994,247 B, 1.33% below CNN and 7.69% below
+the 16-context PAQ archive. It uses model 0 only; no per-chunk CNN selection
+was run. The embedded-model hybrid is 1.0% larger than PAQ on the full world,
+confirming that the `r.0.0` embedded result was same-region overfit.
 
 ## Metal convolution (encode)
 
@@ -66,10 +69,11 @@ Conv-only benchmark, 64,000 sections (the full-world CNN workload), Apple M4:
 | custom SME2 `SMOPA` | SIGILL | blocked by macOS |
 
 The integrated encoder calls Metal once per section and leaves the rest of the
-hybrid unchanged. Full `New World` encode is **158 s**, 2.5x faster than the
-395 s scalar path, with the same 9,994,247-byte archive and SHA-256 as the
-scalar build. A dense 1,024-chunk region (`r.0.-1`) is 42.7 s versus 115.5 s
-forced-scalar, byte-identical, and its unpack/compare is byte-exact.
+hybrid unchanged. Full `New World` encode is **166 s** with the default 8
+contexts (158 s with the previous 16-context model), about 2.4x faster than
+the 16-context scalar path. The 8-context archive is **10,010,548 B**; Metal
+and scalar produce the same bytes. The dense `r.0.-1` region is 37.1 s (8
+contexts) versus 42.7 s (16 contexts) and 115.5 s forced-scalar, byte-exact.
 `VOXC_METAL=0` forces the scalar path; `VOXC_METAL=1` requires Metal. On
 non-macOS targets the scalar path is used automatically.
 
@@ -89,10 +93,19 @@ sum is 6.8M, so int32 cannot overflow.
 | scalar i64 | 28.9 ms | 1x |
 | AArch64 `sdot` | 1.87 ms | 15.5x |
 
-Full `New World` decode drops from **338 s to 107 s** (3.15x) with 8 threads,
-byte-exact. The dense `r.0.-1` region drops from **172 s to 29 s** (5.9x).
-The same dispatcher also accelerates the pure CNN codec's CPU decode. The
-remaining decode time is the PAQ model, range coder and NBT side streams; the
-32 -> 71 output head stays in int64 and was not the bottleneck after the conv
-change. AArch64 without `dotprod`, and all other targets, keep the scalar
-implementation.
+Full `New World` decode drops from **338 s** scalar to about **100 s** with
+the default 8-context model (3.0-3.5x; the previous 16-context dot-product
+model was 107 s in one run and 130 s in a back-to-back run). The dense
+`r.0.-1` region drops from **172 s** scalar to **23-27 s** at 8 contexts
+(29 s at 16 contexts). The same dispatcher also accelerates the pure CNN
+codec's CPU decode. The remaining decode time is the PAQ model, range coder and
+NBT side streams; the 32 -> 71 output head stays in int64 and was not the
+bottleneck after the conv change. AArch64 without `dotprod`, and all other
+targets, keep the scalar implementation.
+
+The 8-context default is a speed/size decision: on the dense region it costs
++0.52% archive size for about 20-25% less decode, and on the full-world hybrid
+it costs +0.16%. Plain PAQ pays more: 11,225,903 B at 8 contexts versus
+10,827,036 B at 16 (+3.7%), but decode falls from 48.5 s to 38.1 s and encode
+from 63.5 s to 48.7 s on the same build. The archive stores `ctx_mask`, so any
+older 16-context archive still decodes with all sixteen.
