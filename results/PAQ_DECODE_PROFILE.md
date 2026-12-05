@@ -153,27 +153,36 @@ The hash microbenchmark is kept as an ignored test:
 cargo test --release --lib bench_paq_hash -- --ignored --nocapture
 ```
 
-### Why not hardware CRC32?
+### Why not CRC32 or xxHash?
 
-I measured a CRC32C variant on the same loop: **CRC32C ~0.61 ns**, versus
-**`tkey` ~0.80-0.88 ns** on stable runs. So the hardware hash is about
-1.3-1.4x faster, but that saves only ~2-3 ns/bit out of 122 ns (~2% of
-decode). It was not adopted for three reasons:
+Measured on the same single-`u64` lookup:
 
-1. **Archive determinism.** The hash deliberately chooses the table slot.
-   Encoder and decoder must compute exactly the same slot on every target.
-   Calling a hardware instruction only exists on some CPUs; using it would
-   require a new archive version or a stored hash-mode plus a software
-   fallback, and all current archives would have to be re-encoded to match.
-2. **Hash quality.** CRC32C is linear over GF(2); the multiplicative mix gives
-   better avalanche for packed integer contexts. With only a 12-bit tag, a
-   worse distribution means more collisions and potentially larger archives.
-3. **Small end-to-end win.** The hash is ~6-9% of decode; a 1.3x hash speedup
-   is ~2%. The fixed 30-input mixer and occupancy/indirect overhead are larger
-   and do not require changing the archive format.
+| hash | time |
+|---|---:|
+| current `tkey` | **0.73-0.83 ns** |
+| hardware CRC32C | **0.54-0.58 ns** |
+| xxHash64, 8-byte short path | **1.33-1.60 ns** |
 
-A CRC32C hash-mode could be added as a new archive version if the ~2% is worth
-the compatibility and re-encoding cost, but it is not a drop-in change.
+CRC32C is ~1.3-1.5x faster; xxHash64 is about **2x slower**. Neither was
+adopted.
+
+**CRC32C** is faster, but it is hardware-specific and linear over GF(2), and
+the hash determines the table slot: using it would require a new archive
+version or hash-mode, a software fallback, and re-encoding. The end-to-end win
+is only ~2%.
+
+**xxHash64** is portable, so the cross-platform objection does not apply, but
+it is slower here because it is designed for long byte streams: the 8-byte
+short path still runs the round, the `rotl(27)` update, and the avalanche
+(5 multiplies, 2 rotates, several xors). It would also change every table slot
+and therefore require a new archive version. XXH3 is the short-input variant;
+it was not benchmarked, but the current two-multiply mix is already ~0.8 ns, so
+there is little room for a meaningful end-to-end gain.
+
+The multiplicative `tkey` is already near the minimum for a single packed
+integer, is portable, and keeps every archive byte-compatible. A CRC32C or
+xxHash hash-mode could be added as a new archive version if the ~2% is worth
+the format and re-encoding cost, but it is not a drop-in change.
 
 ## Recommended order of work
 

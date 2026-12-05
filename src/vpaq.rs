@@ -2102,6 +2102,41 @@ mod tests {
             "tkey {tkey_ns:.2} ns, prob_input {prob_ns:.2} ns, predict(1) {p1:.2} ns, predict(8) {p8:.2} ns, predict(16) {p16:.2} ns, predict(8,default) {p8_real:.2} ns, per-context(8) {per8:.2} ns, per-context(16) {per16:.2} ns"
         );
 
+        // xxHash64, short-input path for a single 8-byte lane.
+        #[inline]
+        fn xxh64_u64(data: u64, seed: u64) -> u64 {
+            const P1: u64 = 0x9E37_79B1_85EB_CA87;
+            const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+            const P3: u64 = 0x1656_67B1_9E37_79F9;
+            const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+            const P5: u64 = 0x27D4_EB2F_1656_67C5;
+            let mut h = seed.wrapping_add(P5).wrapping_add(8);
+            let lane = data.to_le();
+            let k1 = lane.wrapping_mul(P2).rotate_left(31).wrapping_mul(P1);
+            h ^= k1;
+            h = h.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+            h ^= h >> 33;
+            h = h.wrapping_mul(P2);
+            h ^= h >> 29;
+            h = h.wrapping_mul(P3);
+            h ^= h >> 32;
+            h
+        }
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for i in 0..n {
+            let slot = (i & 15) as usize;
+            let prefix = (i as u32 & 0xff) | 1;
+            let data = ctx[slot] ^ ((prefix as u64) << 40) ^ ((slot as u64) << 48);
+            let h = xxh64_u64(data, 0);
+            let idx = ((h >> 19) & 0x1FFF) as usize;
+            let tag = ((h >> 7) & 0xFFF) as u32;
+            acc = acc.wrapping_add(idx ^ tag as usize);
+        }
+        let xx_ns = t0.elapsed().as_secs_f64() * 1e9 / n as f64;
+        black_box(acc);
+        eprintln!("xxh64 {xx_ns:.2} ns (tkey/xx {:.2}x)", tkey_ns / xx_ns);
+
         #[cfg(target_arch = "aarch64")]
         {
             #[target_feature(enable = "crc")]
