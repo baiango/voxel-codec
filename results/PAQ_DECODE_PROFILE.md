@@ -61,25 +61,39 @@ samples. The cost is the model evaluation.
 
 ## Context-mask trade-off
 
-Dense `r.0.-1`, 1,024 chunks, 8 threads, same dot-product build. Archive sizes
-are exact; decode times are single runs and include the fixed CNN/side-stream
-cost.
+Dense `r.0.-1`, 1,024 chunks, 8 threads, **current build**. Archive sizes are
+exact; decode times are best-of-two runs because the machine is thermally
+noisy.
 
-| `ctx_mask` | base contexts | archive bytes | vs full | decode |
+| `ctx_mask` | base contexts | archive bytes | vs 16 | decode |
 |---:|---:|---:|---:|---:|
-| 65535 | 16 (old default) | 2,905,438 | — | 29.1 s |
-| 1023 | 10 | 2,918,159 | +0.44% | 28.8 s |
-| 255 | **8 (hybrid default)** | 2,920,634 | +0.52% | 23.1 s |
-| 63 | 6 | 2,931,299 | +0.89% | 25.0 s |
-| 15 | 4 | 2,950,988 | +1.57% | 20.1 s |
-| 7 | 3 | 2,973,222 | +2.33% | 24.7 s |
-| 3 | 2 | 3,065,382 | +5.50% | 19.7 s |
-| 1 | 1 | 3,099,103 | +6.66% | 19.0 s |
+| 65535 | 16 | 2,905,438 | — | 14.5 s |
+| 1023 | 10 | 2,918,159 | +0.44% | — |
+| 255 | **8 (hybrid default)** | 2,920,634 | +0.52% | 12.2 s |
+| 63 | 6 | 2,931,299 | +0.89% | 11.3 s |
+| 15 | 4 | 2,950,988 | +1.57% | 11.6 s |
+| 7 | 3 | 2,973,222 | +2.33% | — |
+| 3 | 2 | 3,065,382 | +5.50% | — |
+| 1 | 1 | 3,099,103 | +6.66% | 10.7 s |
 
-The non-monotonic points are single-run scheduling noise. The reliable shape is
-that 8 contexts costs about 0.5% size for ~20% decode, and 4 contexts costs
-about 1.6% size for ~31% decode. Below four contexts the fixed CNN/occupancy/
-indirect cost dominates and the extra size is not worth it.
+The earlier pre-optimization measurements were 29.1/23.1/20.1 s for 16/8/4
+contexts. After the slot/table/prefix/conv changes, the fixed CNN and
+side-stream cost is a larger share, so reducing contexts buys less: **16 to 8
+is still worth it (~16% decode for +0.52% size), but 8 to 4 is only ~5% on the
+dense region for +1.04% size.** The 8-context default remains the sweet spot.
+
+Full `New World`, current build:
+
+| contexts | archive bytes | decode, 8 threads |
+|---:|---:|---:|
+| 16 | 9,994,247 | 58.8–62.8 s |
+| **8 (default)** | **10,010,548** | **48.2–53.0 s** |
+| 4 | 10,051,966 | 56.2 s (single run) |
+
+On the full world, 8 contexts is ~15–20% faster than 16 for **+0.16%** size.
+Four contexts costs another +0.41% but did not clearly beat 8 in the noisy
+full-world runs. So the default stays at 8; dropping to 4 is no longer an
+attractive trade.
 
 ## Current hybrid default (8 contexts, after optimizations)
 
