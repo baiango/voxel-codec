@@ -81,6 +81,45 @@ that 8 contexts costs about 0.5% size for ~20% decode, and 4 contexts costs
 about 1.6% size for ~31% decode. Below four contexts the fixed CNN/occupancy/
 indirect cost dominates and the extra size is not worth it.
 
+## Current hybrid default (8 contexts)
+
+Re-sampled the dense `r.0.-1` archive with the new hybrid default
+(`ctx_mask=0x00ff`, 2,920,634 B), one decode thread, 1 ms interval. The
+sampler inflates wall time; the clean one-thread decode is **87.2 s**.
+
+| symbol | samples | share |
+|---|---:|---:|
+| `Model::logits_dotprod` | 2,316 | 27% |
+| `VoxelModel::train_prob` | 1,603 | 19% |
+| `VoxelModel::update` (own) | 1,118 | 13% |
+| `Model::prefix` | 1,015 | 12% |
+| `VoxelModel::predict` | 970 | 11% |
+| `SectionPredictor::p0` | 354 | 4% |
+| `log` | 234 | 3% |
+| `exp` | 217 | 3% |
+| `decode_section_impl` | 185 | 2% |
+| `memset` + `memmove` | 248 | 3% |
+| `CnnMixer::p0` | 89 | 1% |
+| light/heightmap/other | ~80 | 1% |
+
+Grouped: **PAQ ~49%**, **CNN ~49%**, memory/side streams ~2%. `update` including
+its `train_prob` calls is 32% of the total. The 8-context default cut PAQ's
+share from ~53% (16 contexts) to ~49%, so `logits_dotprod` is now the single
+hottest function at 27%.
+
+Thread scaling on the same dense archive (clean runs, not sampled):
+
+| threads | decode | speedup |
+|---:|---:|---:|
+| 1 | 87.2 s | 1.00x |
+| 2 | 44.1 s | 1.98x |
+| 4 | 26.6 s | 3.28x |
+| 8 | 17.3 s | 5.04x |
+
+The 8-thread run uses about 5.6 cores on the M4; the serial range coder,
+side streams and memory bandwidth limit scaling. On the full `New World`
+world, 8-thread hybrid decode is roughly 97-118 s depending on thermal state.
+
 ## Recommended order of work
 
 1. **Reuse `predict`'s table slots in `update`.** Store `(index, tag, entry)`
