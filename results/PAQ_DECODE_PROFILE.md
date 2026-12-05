@@ -184,6 +184,23 @@ integer, is portable, and keeps every archive byte-compatible. A CRC32C or
 xxHash hash-mode could be added as a new archive version if the ~2% is worth
 the format and re-encoding cost, but it is not a drop-in change.
 
+### Negative result: active-input mixer
+
+I tried precomputing `active: [u8; NIN]` from `ctx_mask`/flags and looping over
+`active[..n_active]` in both `predict`'s dot product and `update`'s weight
+update. It is exact — inactive `st` entries are zero and their weights never
+change — and it slightly improved the isolated `predict` microbenchmark, but it
+regressed real decode:
+
+| threads | fixed 30-input loop | active list |
+|---:|---:|---:|
+| 1 | 51.2 s | 51.7 s |
+| 8 | 10.65 s | 11.15 s |
+
+LLVM fully unrolls/vectorizes the constant 30-element loop; the active list
+adds an index load per iteration and blocks that unrolling. The inactive terms
+are cheap zero multiplies. Reverted.
+
 ## Recommended order of work
 
 1. **Reuse `predict`'s table slots in `update`.** Done. Full-world plain-PAQ
