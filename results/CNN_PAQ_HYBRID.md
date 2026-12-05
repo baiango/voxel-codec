@@ -109,3 +109,26 @@ in 40.3 s and decodes in 25.5 s (8 threads) at the same 10,827,036 B. The
 8-context PAQ option is 11,225,903 B (+3.7%) and remains available for a faster
 stream. The archive stores `ctx_mask`, so both defaults and any older archive
 decode unchanged.
+
+### Per-chunk CNN model selection (negative)
+
+The hybrid decoder already accepts a per-chunk `cnn_model` id, and the CNN
+codec gains 5% from selecting among the 256 pack models. I tried per-chunk
+selection for the hybrid using a sampled CNN likelihood score (every 64th
+voxel, summed probability of the true token), then encoded the chunk once with
+the winning model.
+
+| workload | model 0 | selected |
+|---|---:|---:|
+| dense `r.0.-1` | 2,920,634 | 2,920,634 (model 0 for every chunk) |
+| full `New World` | 10,010,548 | 10,124,711 (**+1.14%**) |
+
+Full-world encode also rose from 78.3 s to 197.7 s. The CNN-only likelihood
+does not correlate with the hybrid-coded size: specialized CNN models fit the
+CNN probability better but mix worse with PAQ, and the general model 0 is
+better for the hybrid. Reverted; the hybrid keeps model 0.
+
+An exact selection that tries full hybrid encodes for each candidate would
+avoid a regression (it can always keep model 0), but at 256 models it is far
+too expensive. A 2-4 model exact try is possible, but model 0 already wins on
+the dense region and the upside is unlikely to justify the cost.
