@@ -121,6 +121,12 @@ On the full `New World` world, the same build encodes in **78.3 s** and
 decodes in **42.7 s** with 8 threads, byte-exact and with the same
 10,010,548-byte archive.
 
+A single-thread sample of the full `New World` decode has the same shape:
+`logits_dotprod` 29%, `predict` 26%, `update` 19%, `local_prefix` 8.5%,
+`decode_section_impl` 4%, memory/side streams ~6%. Grouped: **PAQ ~52%**,
+**CNN ~43%**, other ~5%. The dense region is therefore a good proxy for the
+full-world hot path; it just has a higher share of coded voxels.
+
 ## Recommended order of work
 
 1. **Reuse `predict`'s table slots in `update`.** Done. Full-world plain-PAQ
