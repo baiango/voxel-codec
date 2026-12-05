@@ -127,6 +127,32 @@ A single-thread sample of the full `New World` decode has the same shape:
 **CNN ~43%**, other ~5%. The dense region is therefore a good proxy for the
 full-world hot path; it just has a higher share of coded voxels.
 
+### Hash cost
+
+Dense `r.0.-1` has 12,634 coded sections = 413,990,912 bits. The clean
+one-thread decode is 50.5 s, or **122 ns/bit**. Microbenchmark
+(`bench_paq_hash`, release, hot tables):
+
+| operation | time |
+|---|---:|
+| `tkey` hash alone | **0.8-1.0 ns** |
+| `tkey` + table load + stretch (`prob_input`) | **1.1-1.4 ns** |
+| `predict`, 1 context + mixer + squash | 17-25 ns |
+| `predict`, 8 contexts, default flags | 36-41 ns |
+
+The hybrid does about **10 hashes per bit** (8 contexts + occupancy +
+indirect), roughly **8-10 ns/bit**, or **6-9% of decode** and about **20-25%
+of `predict`**. The hash is not the bottleneck: it is two 64-bit multiplies
+(~3-4 cycles), and the table load is mostly hidden. The fixed 30-input
+mixer/`Prediction` bookkeeping is 17-25 ns/bit, and occupancy + indirect add
+another ~10-17 ns/bit. That is where further PAQ work would pay.
+
+The hash microbenchmark is kept as an ignored test:
+
+```text
+cargo test --release --lib bench_paq_hash -- --ignored --nocapture
+```
+
 ## Recommended order of work
 
 1. **Reuse `predict`'s table slots in `update`.** Done. Full-world plain-PAQ

@@ -2042,4 +2042,65 @@ mod tests {
         assert_eq!(after_reset, first);
         assert_eq!(fresh_bytes, first);
     }
+
+    #[test]
+    #[ignore]
+    fn bench_paq_hash() {
+        use std::hint::black_box;
+        let mut ctx = [0u64; NIN - 1];
+        for (i, c) in ctx.iter_mut().enumerate() {
+            *c = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678;
+        }
+        let n = 20_000_000u64;
+        let base = VoxelModel::with_params(VpaqParams::default());
+
+        let t0 = std::time::Instant::now();
+        let mut acc = 0usize;
+        for i in 0..n {
+            let slot = (i & 15) as usize;
+            let prefix = (i as u32 & 0xff) | 1;
+            let (idx, tag) = base.tkey(slot, ctx[slot] ^ i, prefix);
+            acc = acc.wrapping_add(idx ^ tag as usize);
+        }
+        let tkey_ns = t0.elapsed().as_secs_f64() * 1e9 / n as f64;
+        black_box(acc);
+
+        let mut slots = [0u64; NIN];
+        let t0 = std::time::Instant::now();
+        let mut acc = 0i64;
+        for i in 0..n {
+            let prefix = (i as u32 & 0xff) | 1;
+            acc += base.prob_input(0, &ctx, prefix, &mut slots) as i64;
+        }
+        let prob_ns = t0.elapsed().as_secs_f64() * 1e9 / n as f64;
+        black_box(acc);
+
+        let measure = |mask: u16, flags: u16| {
+            let m = VoxelModel::with_params(VpaqParams {
+                ctx_mask: mask,
+                flags,
+                ..VpaqParams::default()
+            });
+            let t0 = std::time::Instant::now();
+            let mut acc = 0i64;
+            for i in 0..n {
+                let prefix = (i as u32 & 0xff) | 1;
+                let pred = m.predict(&ctx, (i & 7) as usize, prefix, 0, 0, 0, 0);
+                acc += pred.p as i64;
+            }
+            let ns = t0.elapsed().as_secs_f64() * 1e9 / n as f64;
+            black_box(acc);
+            ns
+        };
+        let p1 = measure(1, 0);
+        let p8 = measure(0x00ff, 0);
+        let p16 = measure(0xffff, 0);
+        let p8_real = measure(0x00ff, DEFAULT_FLAGS);
+        let per8 = (p8 - p1) / 7.0;
+        let per16 = (p16 - p8) / 8.0;
+        eprintln!(
+            "tkey {tkey_ns:.2} ns, prob_input {prob_ns:.2} ns, predict(1) {p1:.2} ns, predict(8) {p8:.2} ns, predict(16) {p16:.2} ns, predict(8,default) {p8_real:.2} ns, per-context(8) {per8:.2} ns, per-context(16) {per16:.2} ns, hash share {:.0}%",
+            tkey_ns / per8 * 100.0
+        );
+    }
 }
