@@ -144,11 +144,23 @@ pub(crate) fn stretch(p: i32) -> i32 {
     stretch_table()[p.clamp(0, 4095) as usize]
 }
 
+fn squash_table() -> &'static [i32; 4096] {
+    use std::sync::OnceLock;
+    static T: OnceLock<[i32; 4096]> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [0i32; 4096];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let x = (i as i32 - 2048) as f64 / 256.0;
+            let v = 4096.0 / (1.0 + (-x).exp());
+            *slot = (v.round() as i32).clamp(1, 4095);
+        }
+        t
+    })
+}
+
 #[inline]
 pub(crate) fn squash(x: i32) -> i32 {
-    let x = x.clamp(-2047, 2047) as f64 / 256.0;
-    let v = 4096.0 / (1.0 + (-x).exp());
-    (v.round() as i32).clamp(1, 4095)
+    squash_table()[(x.clamp(-2047, 2047) + 2048) as usize]
 }
 
 #[cfg(test)]

@@ -26,7 +26,8 @@ GEMM (scalar fallback everywhere else). New hybrid archives default to the
 first eight PAQ contexts (`ctx_mask=0x00ff`); plain PAQ keeps all sixteen,
 and the mask is stored, so both remain decodable. With the 256-pack model 0
 it is **10.01 MB** on `New World` (1.2% below the 256-model CNN, 7.5% below
-PAQ), in **166 s** encode with Metal versus 395 s for the scalar path. With the
+PAQ), in **78 s** encode with Metal and **43 s** decode, versus 395 s / 338 s
+for the scalar path. With the
 external 256-model pack and stride-4 scoring, `New World` is **10.13 MB** in
 153 s encode and 11 s GPU decode; one model is 10.67 MB in 21 s. Both are
 byte-exact and smaller than the 10.83 MB PAQ archive. On the 70,225-chunk
@@ -165,9 +166,9 @@ The current build writes and accepts **v29 only**; legacy archives are rejected.
 | CNN, 1 model (`--cnn-try 1`, v29 table) | 10.67 MB | RTX 3080 Ti + 14 threads | 21 s | 11 s | 4.93x | 3.05x |
 | CNN, 256 models (`--cnn-try 256`, stride 4, CUDA encode) | 10.13 MB | RTX 3090, 5.3 vCPU | 189 s | 12 s | 5.19x | 3.21x |
 | CNN, 1 model (`--cnn-try 1`, CUDA encode) | 10.67 MB | RTX 3090, 5.3 vCPU | 28 s | 11 s | 4.93x | 3.05x |
-| **CNN-PAQ hybrid (default 8 contexts, 256-pack model 0, Metal conv + dotprod decode)** | **10.01 MB** | **Apple M4, 8 threads** | **166 s** | **~100 s** | **5.25x** | **3.24x** |
-| CNN-PAQ hybrid (16 contexts, 256-pack model 0, Metal conv + dotprod decode) | 9.99 MB | Apple M4, 8 threads | 158 s | 107 s | 5.26x | 3.25x |
-| CNN-PAQ hybrid (16 contexts, 256-pack model 0, scalar) | 9.99 MB | CPU, 8 threads | 395 s | 338 s | 5.26x | 3.25x |
+| **CNN-PAQ hybrid (default 8 contexts, 256-pack model 0, Metal conv + dotprod decode)** | **10.01 MB** | **Apple M4, 8 threads** | **78 s** | **43 s** | **5.25x** | **3.24x** |
+| CNN-PAQ hybrid (16 contexts, earlier build) | 9.99 MB | Apple M4, 8 threads | 158 s | 107 s | 5.26x | 3.25x |
+| CNN-PAQ hybrid (16 contexts, scalar) | 9.99 MB | CPU, 8 threads | 395 s | 338 s | 5.26x | 3.25x |
 
 The default rows are historical v25 measurements and produce the same archive
 (`e998565b…`). The current build writes and accepts v29 only; the CNN rows are
@@ -193,10 +194,10 @@ one wave, so four cards only improve 1.10x encode / 1.18x decode.
 New hybrid archives default to `ctx_mask=0x00ff` (8 contexts); plain PAQ stays
 at `0xffff` (16). The mask is stored in the archive, so both kinds of archive
 decode unchanged. On `New World` the 8-context hybrid is 10,010,548 B versus
-9,994,247 B (+0.16%) and decodes about 25% faster. The 8-context PAQ option is
-still available with `--vpaq-params ctx_mask=255`: 11,225,903 B versus
-10,827,036 B (+3.7%), but encode drops 63.5 s -> 48.7 s and decode
-48.5 s -> 38.1 s (8 threads).
+9,994,247 B (+0.16%). After the packed-slot and lookup-table changes, the
+16-context PAQ default encodes in 40.3 s and decodes in 25.5 s (8 threads); the
+8-context PAQ option is 11,225,903 B versus 10,827,036 B (+3.7%) and remains
+available for a faster stream.
 
 The CNN rows use the tracked external pack `assets/cnn_pack_256.bin` (5.1 MB, not embedded in the archive) and `--voxel-codec cnn --cnn-model-pack`. The CUDA encoder runs one warp per chunk: all lanes evaluate the causal CNN and lane 0 arithmetic-codes the known symbols. The same kernel writes the v29 adaptive duplicate-palette table. Model selection is also on the GPU (every 4th voxel), and the 14 CPU threads handle the xz/PPMd side streams. Exact scoring (`--cnn-score-stride 1`) is 10,108,021 B, only 0.2% smaller than stride 4, and takes much longer. The one-model row skips model selection entirely. The CUDA range encode itself is ~2 s; the 256-model encode time is dominated by the ~139 s scoring pass. The 3080 Ti rows use `--threads 14` (28 logical CPUs, 13.44-CPU quota); the 3090 rows use `--threads 5` (5.3-vCPU quota). The lower CPU quota slows the side streams, not the CUDA encoder. All four archives are byte-exact.
 
@@ -213,16 +214,15 @@ device a hard error instead of a fallback. The GPU and scalar paths produce
 identical logits and byte-identical archives.
 
 On full `New World` with the 256 pack model 0 and the default 8 contexts it is
-**10,010,548 B** in **166 s** encode with Metal (the 16-context scalar path was
-395 s) and about **100 s** decode with the AArch64 dot-product kernel (338 s
+**10,010,548 B** in **78 s** encode with Metal (the 16-context scalar path was
+395 s) and **42.7 s** decode with the AArch64 dot-product kernel (338 s
 scalar), byte-exact; that is 1.2% below the 256-model CNN and 7.5% below
-PAQ. The previous 16-context hybrid was 9,994,247 B and
-decoded in 107 s. On NW3
+PAQ. The previous 16-context hybrid was 9,994,247 B. On NW3
 `r.0.0` with the embedded CNN it is 740,199 B in 27 s / 28 s; that embedded
 model is NW3-overfit and loses to PAQ on the full world. On the dense
 `r.0.-1` region (1,024 chunks) the default 8-context hybrid is 2,920,634 B,
-37.1 s encode and about 23–27 s decode; the 16-context version was
-2,905,438 B, 42.7 s encode / 29 s decode. Unpack/compare is byte-exact.
+21.1 s encode and 11.5 s decode at 8 threads (50.5 s at one thread); the
+16-context version was 2,905,438 B. Unpack/compare is byte-exact.
 
 ### New World (2)
 

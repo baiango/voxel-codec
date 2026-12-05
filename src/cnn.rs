@@ -246,20 +246,29 @@ impl Model {
         }
         // int8 x int8 -> int32. The largest |sum| for K=416 is 6.8M, so this
         // cannot overflow and is bit-identical to the scalar int64 accumulator.
+        // Process four output channels at a time so each tap's embedding is
+        // loaded once and reused across four weight rows.
+        debug_assert_eq!(COUT % 4, 0);
         let mut act = [0i32; COUT];
-        for co in 0..COUT {
-            let mut s = vdupq_n_s32(0);
+        for co in (0..COUT).step_by(4) {
+            let mut acc = [vdupq_n_s32(0); 4];
             for t in 0..T {
                 let e = taps[t];
                 if e.is_null() {
                     continue;
                 }
-                let w = self.conv_t.as_ptr().add(co * K + t * E);
-                s = sdot(s, vld1q_s8(e), vld1q_s8(w));
-                s = sdot(s, vld1q_s8(e.add(16)), vld1q_s8(w.add(16)));
+                let e0 = vld1q_s8(e);
+                let e1 = vld1q_s8(e.add(16));
+                for j in 0..4 {
+                    let w = self.conv_t.as_ptr().add((co + j) * K + t * E);
+                    acc[j] = sdot(acc[j], e0, vld1q_s8(w));
+                    acc[j] = sdot(acc[j], e1, vld1q_s8(w.add(16)));
+                }
             }
-            let z = vaddvq_s32(s) as i64 + self.cb[co] as i64;
-            act[co] = if z < 0 { 0 } else { z as i32 };
+            for j in 0..4 {
+                let z = vaddvq_s32(acc[j]) as i64 + self.cb[co + j] as i64;
+                act[co + j] = if z < 0 { 0 } else { z as i32 };
+            }
         }
         act
     }
@@ -361,34 +370,71 @@ impl Model {
         out
     }
 
+    /// Fixed-point probability of one token relative to the section maximum.
+    #[inline]
+    fn token_prob(&self, max: i64, logit: i64) -> u64 {
+        let d = (max - logit) as i128;
+        let y = (d * self.sm as i128 * self.inv_ln2 as i128) >> (24 + self.sm_shift);
+        let k = (y.min(1i128 << 56) >> 16) as i64;
+        let frac = (y & 0xffff) as u32;
+        let f = (frac >> 8) as usize;
+        let lo = (frac & 0xff) as u64;
+        let mut p = 0u64;
+        if k <= 30 {
+            let base = (1u64 << 30) >> k;
+            let a = self.exp2[f] as u64;
+            let b = self.exp2[f + 1] as u64;
+            let tv = (a * (256 - lo) + b * lo) >> 8;
+            p = (base * tv) >> 16;
+        }
+        if p == 0 {
+            p = 1;
+        }
+        p
+    }
+
     /// Prefix sums of the 71 fixed-point probabilities over [0,128).
     fn prefix(&self, logits: &[i64; V]) -> [u64; 129] {
         let max = *logits.iter().max().unwrap();
         let mut prefix = [0u64; 129];
         for n in 0..V {
-            let d = (max - logits[n]) as i128;
-            let y = (d * self.sm as i128 * self.inv_ln2 as i128) >> (24 + self.sm_shift);
-            let k = (y.min(1i128 << 56) >> 16) as i64;
-            let frac = (y & 0xffff) as u32;
-            let f = (frac >> 8) as usize;
-            let lo = (frac & 0xff) as u64;
-            let mut p = 0u64;
-            if k <= 30 {
-                let base = (1u64 << 30) >> k;
-                let a = self.exp2[f] as u64;
-                let b = self.exp2[f + 1] as u64;
-                let tv = (a * (256 - lo) + b * lo) >> 8;
-                p = (base * tv) >> 16;
-            }
-            if p == 0 {
-                p = 1;
-            }
-            prefix[n + 1] = prefix[n] + p;
+            prefix[n + 1] = prefix[n] + self.token_prob(max, logits[n]);
         }
         for n in V..128 {
             prefix[n + 1] = prefix[n];
         }
         prefix
+    }
+
+    /// Local-palette prefix built directly from the 71 logits. Only the global
+    /// tokens the palette actually maps to need their probability computed;
+    /// the full 71-token prefix array is not needed by the coder.
+    fn local_prefix(
+        &self,
+        logits: &[i64; V],
+        palette_len: usize,
+        map: &[u8; 256],
+        freq: &[u16; 256],
+        group: &[u32; 256],
+    ) -> [u64; 257] {
+        let max = *logits.iter().max().unwrap();
+        let mut lp = [0u64; 257];
+        for i in 0..palette_len {
+            let g = map[i] as usize;
+            let p = self.token_prob(max, logits[g]);
+            let w = freq[i] as u64;
+            let gw = group[g] as u64;
+            let share = if w == 0 || gw == 0 {
+                0
+            } else {
+                (p * w / gw).max(1)
+            };
+            lp[i + 1] = lp[i] + share;
+        }
+        for i in palette_len..256 {
+            lp[i + 1] = lp[i];
+        }
+        lp
     }
 
     #[inline]
@@ -410,30 +456,6 @@ use std::sync::OnceLock;
 static MODEL: OnceLock<Model> = OnceLock::new();
 fn model() -> &'static Model {
     MODEL.get_or_init(Model::parse)
-}
-
-/// Local-palette prefix: p_local[i] = p_global[map[i]] split over the local
-/// entries by `freq[i]`, where `group[g]` is the sum of the frequencies of all
-/// local entries mapping to global token `g`.
-fn local_prefix(gpre: &[u64; 129], palette_len: usize, map: &[u8; 256],
-                freq: &[u16; 256], group: &[u32; 256]) -> [u64; 257] {
-    let mut lp = [0u64; 257];
-    for i in 0..palette_len {
-        let g = map[i] as usize;
-        let p = gpre[g + 1] - gpre[g];
-        let w = freq[i] as u64;
-        let gw = group[g] as u64;
-        let share = if w == 0 || gw == 0 {
-            0
-        } else {
-            (p * w / gw).max(1)
-        };
-        lp[i + 1] = lp[i] + share;
-    }
-    for i in palette_len..256 {
-        lp[i + 1] = lp[i];
-    }
-    lp
 }
 
 #[inline]
@@ -568,8 +590,7 @@ pub fn encode_section_with(m: &Model, indices: &[u8; VOL], palette_len: usize,
         for z in 0..SEC {
             for x in 0..SEC {
                 let logits = m.logits(&glob, x, y, z);
-                let gpre = m.prefix(&logits);
-                let lp = local_prefix(&gpre, palette_len, map, &freq, &group);
+                let lp = m.local_prefix(&logits, palette_len, map, &freq, &group);
                 let sym = indices[idx(x, y, z)] as usize;
                 encode_tree(&lp, sym, enc);
             }
@@ -628,8 +649,7 @@ pub fn trace_section(
         for z in 0..SEC {
             for x in 0..SEC {
                 let logits = m.logits(&glob, x, y, z);
-                let gpre = m.prefix(&logits);
-                let lp = local_prefix(&gpre, palette_len, map, &freq, &group);
+                let lp = m.local_prefix(&logits, palette_len, map, &freq, &group);
                 let sym = indices[idx(x, y, z)] as usize;
                 let (mut lo, mut hi) = (0usize, 256usize);
                 for b in 0..8u8 {
@@ -801,8 +821,7 @@ impl<'a> SectionPredictor<'a> {
                 Some(pre) => pre[idx(x, y, z)],
                 None => self.m.logits(&self.glob, x, y, z),
             };
-            let gpre = self.m.prefix(&logits);
-            let lp = local_prefix(&gpre, self.palette_len, &self.map, &self.freq, &self.group);
+            let lp = self.m.local_prefix(&logits, self.palette_len, &self.map, &self.freq, &self.group);
             self.cur = Some((lp, x, y, z));
             self.bits = 0;
             self.sym = 0;
@@ -871,13 +890,25 @@ impl<'a> CnnMixer<'a> {
     }
 }
 
+fn logit_table() -> &'static [f64; 4096] {
+    use std::sync::OnceLock;
+    static T: OnceLock<[f64; 4096]> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [0.0f64; 4096];
+        for (i, slot) in t.iter_mut().enumerate().skip(1) {
+            let p = i as f64 / 4096.0;
+            *slot = (p / (1.0 - p)).ln();
+        }
+        t
+    })
+}
+
 impl crate::vpaq::Fuse for CnnMixer<'_> {
     fn p0(&mut self, x: usize, y: usize, z: usize, bitpos: usize, prefix: u32, paq_p0: i32) -> i32 {
         let c = self.pred.p0(x, y, z, bitpos, prefix);
-        let pp = (paq_p0 as f64 / 4096.0).clamp(1e-6, 1.0 - 1e-6);
-        let cc = (c as f64 / 4096.0).clamp(1e-6, 1.0 - 1e-6);
-        let x0 = (pp / (1.0 - pp)).ln();
-        let x1 = (cc / (1.0 - cc)).ln();
+        let logits = logit_table();
+        let x0 = logits[paq_p0.clamp(1, 4095) as usize];
+        let x1 = logits[c.clamp(1, 4095) as usize];
         let z = DEFAULT_MIX_W0[bitpos] * x0 + DEFAULT_MIX_W1[bitpos] * x1 + DEFAULT_MIX_B[bitpos];
         let p0 = 1.0 / (1.0 + (-z).exp());
         (p0 * 4096.0).round().clamp(1.0, 4095.0) as i32
@@ -934,8 +965,7 @@ pub fn decode_section_with(m: &Model, dec: &mut RangeDecoder, palette_len: usize
         for z in 0..SEC {
             for x in 0..SEC {
                 let logits = m.logits(&glob, x, y, z);
-                let gpre = m.prefix(&logits);
-                let lp = local_prefix(&gpre, palette_len, map, &freq, &group);
+                let lp = m.local_prefix(&logits, palette_len, map, &freq, &group);
                 let sym = decode_tree(&lp, dec);
                 if sym >= palette_len { return None; }
                 out[idx(x, y, z)] = sym as u8;

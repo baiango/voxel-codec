@@ -124,6 +124,37 @@ fn make_entry(prob: i32, count: u8, tag: u32) -> u32 {
         | ((tag & TAG_MASK) << TAG_SHIFT)
 }
 
+/// Packed `(index, tag, entry)` for one probability-table slot. The largest
+/// table has 2^18 entries, the tag is 12 bits, and the entry is 32 bits, so
+/// the whole slot fits in a `u64`. `predict` fills this and `update` reuses it
+/// instead of hashing and loading the same slot a second time.
+const SLOT_INDEX_BITS: u32 = 18;
+const SLOT_TAG_SHIFT: u32 = SLOT_INDEX_BITS;
+const SLOT_ENTRY_SHIFT: u32 = SLOT_INDEX_BITS + 12;
+const SLOT_INDEX_MASK: u64 = (1 << SLOT_INDEX_BITS) - 1;
+
+#[inline]
+fn pack_slot(index: usize, tag: u32, entry: u32) -> u64 {
+    (index as u64 & SLOT_INDEX_MASK)
+        | (((tag & TAG_MASK) as u64) << SLOT_TAG_SHIFT)
+        | ((entry as u64) << SLOT_ENTRY_SHIFT)
+}
+
+#[inline]
+fn slot_index(slot: u64) -> usize {
+    (slot & SLOT_INDEX_MASK) as usize
+}
+
+#[inline]
+fn slot_tag(slot: u64) -> u32 {
+    ((slot >> SLOT_TAG_SHIFT) & TAG_MASK as u64) as u32
+}
+
+#[inline]
+fn slot_entry(slot: u64) -> u32 {
+    (slot >> SLOT_ENTRY_SHIFT) as u32
+}
+
 /// Count-dependent update rate. A new slot jumps towards the observed bit, an
 /// established one moves by a smaller fraction. This is the same integer
 /// mapping in `gpu/paq_cuda.cu`.
@@ -615,6 +646,9 @@ struct ApmPick {
 struct Prediction {
     p_mix: i32,
     st: [i32; NIN],
+    /// Cached `(index, tag, entry)` for each context table, filled by
+    /// `predict` and reused by `update`.
+    slots: [u64; NIN],
     p: i32,
     apm: [ApmPick; 3],
 }
@@ -928,9 +962,16 @@ impl VoxelModel {
     }
 
     #[inline]
-    fn prob_input(&self, k: usize, ctx: &[u64; NIN - 1], prefix: u32) -> i32 {
+    fn prob_input(
+        &self,
+        k: usize,
+        ctx: &[u64; NIN - 1],
+        prefix: u32,
+        slots: &mut [u64; NIN],
+    ) -> i32 {
         let (i, tag) = self.tkey(k, ctx[k], prefix);
         let e = self.tables[k][i];
+        slots[k] = pack_slot(i, tag, e);
         let prob = if self.params.flags & FLAG_TAG != 0 && entry_tag(e) != tag {
             PROB_INIT
         } else {
@@ -940,9 +981,16 @@ impl VoxelModel {
     }
 
     #[inline]
-    fn indirect_input(&self, ctx: &[u64; NIN - 1], bitpos: usize, prefix: u32) -> i32 {
+    fn indirect_input(
+        &self,
+        ctx: &[u64; NIN - 1],
+        bitpos: usize,
+        prefix: u32,
+        slots: &mut [u64; NIN],
+    ) -> i32 {
         let (i, tag) = self.tkey(IND_IN, ctx[IND_IN], prefix);
         let e = self.tables[IND_IN][i];
+        slots[IND_IN] = pack_slot(i, tag, e);
         let state = if self.params.flags & FLAG_TAG != 0 && entry_tag(e) != tag {
             FRESH_STATE
         } else {
@@ -963,31 +1011,32 @@ impl VoxelModel {
         sse2_cls: usize,
     ) -> Prediction {
         let mut st = [0i32; NIN];
+        let mut slots = [0u64; NIN];
         for k in 0..NCTX {
             if self.params.ctx_mask & (1 << k) == 0 {
                 continue;
             }
-            st[k] = self.prob_input(k, ctx, prefix);
+            st[k] = self.prob_input(k, ctx, prefix, &mut slots);
         }
         if self.params.flags & FLAG_OCC != 0 {
-            st[OCC_IN] = self.prob_input(OCC_IN, ctx, prefix);
+            st[OCC_IN] = self.prob_input(OCC_IN, ctx, prefix, &mut slots);
         }
         if self.params.flags & FLAG_INDIRECT != 0 {
-            st[IND_IN] = self.indirect_input(ctx, bitpos, prefix);
+            st[IND_IN] = self.indirect_input(ctx, bitpos, prefix, &mut slots);
         }
         if self.params.flags & FLAG_GRAD != 0 {
             for k in 0..GRAD_N {
-                st[GRAD_IN + k] = self.prob_input(GRAD_IN + k, ctx, prefix);
+                st[GRAD_IN + k] = self.prob_input(GRAD_IN + k, ctx, prefix, &mut slots);
             }
         }
         if self.params.flags & FLAG_BLOCK_CLASS != 0 {
             for k in 0..BC_N {
-                st[BC_IN + k] = self.prob_input(BC_IN + k, ctx, prefix);
+                st[BC_IN + k] = self.prob_input(BC_IN + k, ctx, prefix, &mut slots);
             }
         }
         if self.params.flags & FLAG_HIST != 0 {
-            st[HIST_IN] = self.prob_input(HIST_IN, ctx, prefix);
-            st[HIST_CLS_IN] = self.prob_input(HIST_CLS_IN, ctx, prefix);
+            st[HIST_IN] = self.prob_input(HIST_IN, ctx, prefix, &mut slots);
+            st[HIST_CLS_IN] = self.prob_input(HIST_CLS_IN, ctx, prefix, &mut slots);
         }
         if self.params.flags & FLAG_MATCH != 0 {
             st[MATCH_IN] = self.match_input(self.match_probe(ctx[MATCH_IN]), bitpos, prefix);
@@ -1032,15 +1081,16 @@ impl VoxelModel {
                 used: true,
             };
         }
-        Prediction { p_mix, st, p, apm }
+        Prediction { p_mix, st, slots, p, apm }
     }
 
     /// Train one ordinary probability table entry: adapt with the count-rate
     /// schedule when enabled, and replace the slot on a tag mismatch.
     #[inline]
-    fn train_prob(&mut self, k: usize, ctx: &[u64; NIN - 1], prefix: u32, bit: u8) {
-        let (i, tag) = self.tkey(k, ctx[k], prefix);
-        let e = self.tables[k][i];
+    fn train_prob(&mut self, k: usize, slot: u64, bit: u8) {
+        let i = slot_index(slot);
+        let tag = slot_tag(slot);
+        let e = slot_entry(slot);
         let tag_on = self.params.flags & FLAG_TAG != 0;
         let collides = tag_on && entry_tag(e) != tag;
         let cur = if collides {
@@ -1087,28 +1137,30 @@ impl VoxelModel {
             if self.params.ctx_mask & (1 << k) == 0 {
                 continue;
             }
-            self.train_prob(k, ctx, prefix, bit);
+            self.train_prob(k, pred.slots[k], bit);
         }
         if self.params.flags & FLAG_OCC != 0 {
-            self.train_prob(OCC_IN, ctx, prefix, bit);
+            self.train_prob(OCC_IN, pred.slots[OCC_IN], bit);
         }
         if self.params.flags & FLAG_GRAD != 0 {
             for k in 0..GRAD_N {
-                self.train_prob(GRAD_IN + k, ctx, prefix, bit);
+                self.train_prob(GRAD_IN + k, pred.slots[GRAD_IN + k], bit);
             }
         }
         if self.params.flags & FLAG_BLOCK_CLASS != 0 {
             for k in 0..BC_N {
-                self.train_prob(BC_IN + k, ctx, prefix, bit);
+                self.train_prob(BC_IN + k, pred.slots[BC_IN + k], bit);
             }
         }
         if self.params.flags & FLAG_HIST != 0 {
-            self.train_prob(HIST_IN, ctx, prefix, bit);
-            self.train_prob(HIST_CLS_IN, ctx, prefix, bit);
+            self.train_prob(HIST_IN, pred.slots[HIST_IN], bit);
+            self.train_prob(HIST_CLS_IN, pred.slots[HIST_CLS_IN], bit);
         }
         if self.params.flags & FLAG_INDIRECT != 0 {
-            let (i, tag) = self.tkey(IND_IN, ctx[IND_IN], prefix);
-            let e = self.tables[IND_IN][i];
+            let slot = pred.slots[IND_IN];
+            let i = slot_index(slot);
+            let tag = slot_tag(slot);
+            let e = slot_entry(slot);
             let tag_on = self.params.flags & FLAG_TAG != 0;
             let collides = tag_on && entry_tag(e) != tag;
             let old_state = if collides {

@@ -81,64 +81,65 @@ that 8 contexts costs about 0.5% size for ~20% decode, and 4 contexts costs
 about 1.6% size for ~31% decode. Below four contexts the fixed CNN/occupancy/
 indirect cost dominates and the extra size is not worth it.
 
-## Current hybrid default (8 contexts)
+## Current hybrid default (8 contexts, after optimizations)
 
-Re-sampled the dense `r.0.-1` archive with the new hybrid default
-(`ctx_mask=0x00ff`, 2,920,634 B), one decode thread, 1 ms interval. The
-sampler inflates wall time; the clean one-thread decode is **87.2 s**.
+Re-sampled the dense `r.0.-1` archive after three implementation changes:
+packed `(index, tag, entry)` slots reused by `update`, 4,096-entry
+`squash`/`logit` tables, `local_prefix` computing only the palette's global
+tokens, and four output channels per convolution group. One decode thread,
+1 ms interval; the clean one-thread decode is **50.5 s** (was 87.2 s).
 
 | symbol | samples | share |
 |---|---:|---:|
-| `Model::logits_dotprod` | 2,316 | 27% |
-| `VoxelModel::train_prob` | 1,603 | 19% |
-| `VoxelModel::update` (own) | 1,118 | 13% |
-| `Model::prefix` | 1,015 | 12% |
-| `VoxelModel::predict` | 970 | 11% |
-| `SectionPredictor::p0` | 354 | 4% |
-| `log` | 234 | 3% |
-| `exp` | 217 | 3% |
-| `decode_section_impl` | 185 | 2% |
-| `memset` + `memmove` | 248 | 3% |
-| `CnnMixer::p0` | 89 | 1% |
-| light/heightmap/other | ~80 | 1% |
+| `Model::logits_dotprod` | 2,512 | 30% |
+| `VoxelModel::predict` | 2,094 | 25% |
+| `VoxelModel::update` | 1,672 | 20% |
+| `Model::local_prefix` | 767 | 9% |
+| `decode_section_impl` | 328 | 4% |
+| `exp` | 266 | 3% |
+| `SectionPredictor::p0` | 240 | 3% |
+| `memset` + `memmove` | 299 | 3.5% |
+| `CnnMixer::p0` | 101 | 1% |
+| light/heightmap/other | ~150 | 2% |
 
-Grouped: **PAQ ~49%**, **CNN ~49%**, memory/side streams ~2%. `update` including
-its `train_prob` calls is 32% of the total. The 8-context default cut PAQ's
-share from ~53% (16 contexts) to ~49%, so `logits_dotprod` is now the single
-hottest function at 27%.
+Grouped: **PAQ ~51%**, **CNN ~44%**, memory/side streams ~5%. `train_prob` is
+now inlined into `update`, so it no longer appears separately; the `predict`
+share includes the slot hashing. The profile is flatter than before: the
+largest item is still the CNN convolution at 30%, followed by PAQ `predict`
+and `update`.
 
 Thread scaling on the same dense archive (clean runs, not sampled):
 
 | threads | decode | speedup |
 |---:|---:|---:|
-| 1 | 87.2 s | 1.00x |
-| 2 | 44.1 s | 1.98x |
-| 4 | 26.6 s | 3.28x |
-| 8 | 17.3 s | 5.04x |
+| 1 | 50.5 s | 1.00x |
+| 2 | 26.7 s | 1.89x |
+| 4 | 16.8 s | 3.00x |
+| 8 | 11.47 s | 4.40x |
 
-The 8-thread run uses about 5.6 cores on the M4; the serial range coder,
-side streams and memory bandwidth limit scaling. On the full `New World`
-world, 8-thread hybrid decode is roughly 97-118 s depending on thermal state.
+On the full `New World` world, the same build encodes in **78.3 s** and
+decodes in **42.7 s** with 8 threads, byte-exact and with the same
+10,010,548-byte archive.
 
 ## Recommended order of work
 
-1. **Reuse `predict`'s table slots in `update`.** Store `(index, tag, entry)`
-   per context in `Prediction`; `train_prob` then skips the second hash and
-   load. No archive change, expected ~10-15% decode.
-2. **Table `squash`.** Its input is already an integer in `[-2047, 2047]`;
-   a 4,096-entry table removes one `exp` per bit. Exact, ~2-3%.
-3. **Table `logit(p)` for the hybrid mixer.** `p` is an integer 1..4095, so
-   `ln(p/(1-p))` can be precomputed with the same f64 operations. Replaces two
-   `ln` per bit, ~3%.
+1. **Reuse `predict`'s table slots in `update`.** Done. Full-world plain-PAQ
+   encode fell from 63.5 s to 40.3 s and decode from 48.5 s to 25.5 s; the
+   archive stayed byte-identical.
+2. **Table `squash`.** Done: its input is an integer in `[-2047, 2047]`.
+3. **Table `logit(p)` for the hybrid mixer.** Done: `p` is an integer 1..4095,
+   so the two `ln` calls per bit are lookups with the same f64 values.
 4. **Use the smaller default `ctx_mask` for new hybrid archives.** Done: the
    hybrid path defaults to the first 8 contexts (`0x00ff`) unless
    `--vpaq-params ctx_mask=...` is explicit. Plain PAQ keeps 16 contexts; the
-   8-context PAQ option is 11,225,903 B versus 10,827,036 B (+3.7%), but encode
-   drops 63.5 s -> 48.7 s and decode 48.5 s -> 38.1 s. The decoder accepts any
-   archived mask, so old archives are unaffected.
-5. **Then revisit the CNN side**, which is still ~43%: reuse the 13 tap
-   vectors across the 32 output channels, and vectorise the 71-way prefix.
-   After the PAQ work above, the CNN becomes the majority of decode time.
+   8-context PAQ option is 11,225,903 B versus 10,827,036 B (+3.7%) and remains
+   available for a faster stream. The decoder accepts any archived mask, so old
+   archives are unaffected.
+5. **CNN side.** Done for the convolution (four output channels per group, so
+   each tap's embedding is loaded once per four rows) and the prefix
+   (`local_prefix` computes only the palette's global tokens). The CNN is now
+   ~44% of decode; further wins would need a structurally cheaper conv or a
+   batched decode.
 
-The first three are implementation-only changes and should keep archives
-byte-identical; the fourth is now implemented as the default.
+The first three changes are implementation-only and kept archives
+byte-identical; the fourth is the hybrid default.
