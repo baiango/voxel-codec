@@ -153,6 +153,28 @@ The hash microbenchmark is kept as an ignored test:
 cargo test --release --lib bench_paq_hash -- --ignored --nocapture
 ```
 
+### Why not hardware CRC32?
+
+I measured a CRC32C variant on the same loop: **CRC32C ~0.61 ns**, versus
+**`tkey` ~0.80-0.88 ns** on stable runs. So the hardware hash is about
+1.3-1.4x faster, but that saves only ~2-3 ns/bit out of 122 ns (~2% of
+decode). It was not adopted for three reasons:
+
+1. **Archive determinism.** The hash deliberately chooses the table slot.
+   Encoder and decoder must compute exactly the same slot on every target.
+   Calling a hardware instruction only exists on some CPUs; using it would
+   require a new archive version or a stored hash-mode plus a software
+   fallback, and all current archives would have to be re-encoded to match.
+2. **Hash quality.** CRC32C is linear over GF(2); the multiplicative mix gives
+   better avalanche for packed integer contexts. With only a 12-bit tag, a
+   worse distribution means more collisions and potentially larger archives.
+3. **Small end-to-end win.** The hash is ~6-9% of decode; a 1.3x hash speedup
+   is ~2%. The fixed 30-input mixer and occupancy/indirect overhead are larger
+   and do not require changing the archive format.
+
+A CRC32C hash-mode could be added as a new archive version if the ~2% is worth
+the compatibility and re-encoding cost, but it is not a drop-in change.
+
 ## Recommended order of work
 
 1. **Reuse `predict`'s table slots in `update`.** Done. Full-world plain-PAQ

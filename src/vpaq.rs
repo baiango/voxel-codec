@@ -2099,8 +2099,30 @@ mod tests {
         let per8 = (p8 - p1) / 7.0;
         let per16 = (p16 - p8) / 8.0;
         eprintln!(
-            "tkey {tkey_ns:.2} ns, prob_input {prob_ns:.2} ns, predict(1) {p1:.2} ns, predict(8) {p8:.2} ns, predict(16) {p16:.2} ns, predict(8,default) {p8_real:.2} ns, per-context(8) {per8:.2} ns, per-context(16) {per16:.2} ns, hash share {:.0}%",
-            tkey_ns / per8 * 100.0
+            "tkey {tkey_ns:.2} ns, prob_input {prob_ns:.2} ns, predict(1) {p1:.2} ns, predict(8) {p8:.2} ns, predict(16) {p16:.2} ns, predict(8,default) {p8_real:.2} ns, per-context(8) {per8:.2} ns, per-context(16) {per16:.2} ns"
         );
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            #[target_feature(enable = "crc")]
+            unsafe fn crc_hash(ctx: u64, slot: usize, prefix: u32) -> (usize, u32) {
+                let data = ctx ^ ((prefix as u64) << 40) ^ ((slot as u64) << 48);
+                let crc = std::arch::aarch64::__crc32cd(0xFFFF_FFFF, data);
+                let index = ((crc >> 19) & 0x1FFF) as usize;
+                let tag = ((crc >> 7) & 0xFFF) as u32;
+                (index, tag)
+            }
+            let t0 = std::time::Instant::now();
+            let mut acc = 0usize;
+            for i in 0..n {
+                let slot = (i & 15) as usize;
+                let prefix = (i as u32 & 0xff) | 1;
+                let (idx, tag) = unsafe { crc_hash(ctx[slot] ^ i, slot, prefix) };
+                acc = acc.wrapping_add(idx ^ tag as usize);
+            }
+            let crc_ns = t0.elapsed().as_secs_f64() * 1e9 / n as f64;
+            black_box(acc);
+            eprintln!("crc32c {crc_ns:.2} ns (tkey/crc {:.2}x)", tkey_ns / crc_ns);
+        }
     }
 }
