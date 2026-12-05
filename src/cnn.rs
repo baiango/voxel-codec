@@ -155,6 +155,85 @@ impl Model {
         logits
     }
 
+    /// Compute every voxel's logits for one section in a single batched pass.
+    ///
+    /// The convolution is the expensive part (13 x 32 x 32 MACs per voxel).
+    /// On macOS it runs on the Metal GPU as an exact int8 -> int32 GEMM; the
+    /// bias/ReLU and the 32 -> 71 output head stay in int64 on the CPU. On
+    /// other targets, or when Metal is unavailable, the same pass falls back
+    /// to `logits` per voxel. The returned array is indexed by `idx(x, y, z)`.
+    pub fn precompute_logits(&self, indices: &[u8; VOL], map: &[u8; 256]) -> Vec<[i64; V]> {
+        let mut glob = [0u8; VOL];
+        for i in 0..VOL {
+            glob[i] = map[indices[i] as usize];
+        }
+        if crate::cnn_metal::enabled() {
+            let k = T * E;
+            let mut a = vec![0i8; VOL * k];
+            for y in 0..SEC {
+                for z in 0..SEC {
+                    for x in 0..SEC {
+                        let row = idx(x, y, z);
+                        for (t, &(dy, dz, dx)) in TAPS.iter().enumerate() {
+                            let ny = y as isize + dy;
+                            let nz = z as isize + dz;
+                            let nx = x as isize + dx;
+                            let pad = nz < 0
+                                || ny < 0
+                                || nx < 0
+                                || nz >= SEC as isize
+                                || ny >= SEC as isize
+                                || nx >= SEC as isize;
+                            if pad {
+                                continue;
+                            }
+                            let tok = glob[idx(nx as usize, ny as usize, nz as usize)] as usize;
+                            let src = tok * E;
+                            let dst = row * k + t * E;
+                            a[dst..dst + E].copy_from_slice(&self.emb[src..src + E]);
+                        }
+                    }
+                }
+            }
+            let mut c = vec![0i32; VOL * COUT];
+            match crate::cnn_metal::conv(&a, &self.conv, &mut c, VOL) {
+                Ok(()) => {
+                    let mut out = vec![[0i64; V]; VOL];
+                    for v in 0..VOL {
+                        let mut acc = [0i64; COUT];
+                        for co in 0..COUT {
+                            let z = c[v * COUT + co] as i64 + self.cb[co] as i64;
+                            acc[co] = if z < 0 { 0 } else { z };
+                        }
+                        for n in 0..V {
+                            let mut s = self.ob[n];
+                            for co in 0..COUT {
+                                s += acc[co] * self.out[co * NPAD + n] as i64;
+                            }
+                            out[v][n] = s;
+                        }
+                    }
+                    return out;
+                }
+                Err(e) => {
+                    if crate::cnn_metal::required() {
+                        panic!("VOXC_METAL=1: {e}");
+                    }
+                    crate::cnn_metal::warn_fallback(&e);
+                }
+            }
+        }
+        let mut out = vec![[0i64; V]; VOL];
+        for y in 0..SEC {
+            for z in 0..SEC {
+                for x in 0..SEC {
+                    out[idx(x, y, z)] = self.logits(&glob, x, y, z);
+                }
+            }
+        }
+        out
+    }
+
     /// Prefix sums of the 71 fixed-point probabilities over [0,128).
     fn prefix(&self, logits: &[i64; V]) -> [u64; 129] {
         let max = *logits.iter().max().unwrap();
@@ -537,6 +616,9 @@ pub struct SectionPredictor<'a> {
     freq: [u16; 256],
     group: [u32; 256],
     glob: [u8; VOL],
+    /// Encode-only: logits computed for the whole section before the range
+    /// coder runs. Decoding leaves this empty and computes each voxel lazily.
+    pre: Option<Vec<[i64; V]>>,
     cur: Option<([u64; 257], usize, usize, usize)>,
     bits: u8,
     sym: u8,
@@ -557,10 +639,29 @@ impl<'a> SectionPredictor<'a> {
             freq,
             group,
             glob: [0u8; VOL],
+            pre: None,
             cur: None,
             bits: 0,
             sym: 0,
         }
+    }
+
+    /// Encode-only constructor: the caller already computed every voxel's
+    /// logits from the true section. The causal taps used by the CNN are all
+    /// earlier in the y,z,x traversal, so these logits are identical to the
+    /// ones the lazy path would produce.
+    pub fn with_logits(
+        m: &'a Model,
+        palette_len: usize,
+        map: &[u8; 256],
+        freq: [u16; 256],
+        group: [u32; 256],
+        logits: Vec<[i64; V]>,
+    ) -> Self {
+        debug_assert_eq!(logits.len(), VOL);
+        let mut p = Self::new(m, palette_len, map, freq, group);
+        p.pre = Some(logits);
+        p
     }
 
     pub fn p0(&mut self, x: usize, y: usize, z: usize, bitpos: usize, prefix: u32) -> i32 {
@@ -569,7 +670,10 @@ impl<'a> SectionPredictor<'a> {
             None => true,
         };
         if need {
-            let logits = self.m.logits(&self.glob, x, y, z);
+            let logits = match &self.pre {
+                Some(pre) => pre[idx(x, y, z)],
+                None => self.m.logits(&self.glob, x, y, z),
+            };
             let gpre = self.m.prefix(&logits);
             let lp = local_prefix(&gpre, self.palette_len, &self.map, &self.freq, &self.group);
             self.cur = Some((lp, x, y, z));
@@ -623,6 +727,20 @@ impl<'a> CnnMixer<'a> {
         group: [u32; 256],
     ) -> Self {
         CnnMixer { pred: SectionPredictor::new(m, palette_len, map, freq, group) }
+    }
+
+    /// Encode-only: use logits computed for the whole section up front.
+    pub fn new_precomputed(
+        m: &'a Model,
+        palette_len: usize,
+        map: &[u8; 256],
+        freq: [u16; 256],
+        group: [u32; 256],
+        logits: Vec<[i64; V]>,
+    ) -> Self {
+        CnnMixer {
+            pred: SectionPredictor::with_logits(m, palette_len, map, freq, group, logits),
+        }
     }
 }
 
@@ -946,5 +1064,91 @@ mod tests {
         let out = decode_section(&mut dec).expect("decode");
         assert_eq!(orig, out);
         eprintln!("cnn section: {} bytes", data.len());
+    }
+
+    fn random_section(seed: u32) -> ([u8; VOL], [u8; 256]) {
+        let mut indices = [0u8; VOL];
+        let mut s = seed | 1;
+        for v in indices.iter_mut() {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *v = ((s >> 24) % V as u32) as u8;
+        }
+        let mut map = [0u8; 256];
+        for i in 0..V {
+            map[i] = i as u8;
+        }
+        (indices, map)
+    }
+
+    /// The Metal kernel must reproduce the scalar `logits` exactly. This is the
+    /// gate that lets the encoder use the GPU without changing archive bytes.
+    #[test]
+    fn metal_logits_match_scalar() {
+        if crate::cnn_metal::probe().is_err() {
+            eprintln!("Metal unavailable; skipping");
+            return;
+        }
+        let m = model();
+        let (indices, map) = random_section(0x9e37_79b9);
+        let pre = m.precompute_logits(&indices, &map);
+        let mut glob = [0u8; VOL];
+        for i in 0..VOL {
+            glob[i] = map[indices[i] as usize];
+        }
+        let check = |x: usize, y: usize, z: usize| {
+            assert_eq!(
+                pre[idx(x, y, z)],
+                m.logits(&glob, x, y, z),
+                "logits differ at {x},{y},{z}"
+            );
+        };
+        for &(x, y, z) in &[
+            (0, 0, 0),
+            (15, 0, 0),
+            (0, 15, 0),
+            (0, 0, 15),
+            (15, 15, 15),
+            (7, 8, 9),
+            (1, 1, 1),
+            (14, 14, 14),
+        ] {
+            check(x, y, z);
+        }
+        for i in 0..64u32 {
+            let v = (i * 63) as usize % VOL;
+            let x = v % SEC;
+            let z = (v / SEC) % SEC;
+            let y = v / (SEC * SEC);
+            check(x, y, z);
+        }
+    }
+
+    /// Full-section exactness check; slower, run explicitly with
+    /// `cargo test --release metal_logits_match_scalar_all -- --ignored`.
+    #[test]
+    #[ignore]
+    fn metal_logits_match_scalar_all() {
+        if crate::cnn_metal::probe().is_err() {
+            eprintln!("Metal unavailable; skipping");
+            return;
+        }
+        let m = model();
+        let (indices, map) = random_section(0x51ed_270b);
+        let pre = m.precompute_logits(&indices, &map);
+        let mut glob = [0u8; VOL];
+        for i in 0..VOL {
+            glob[i] = map[indices[i] as usize];
+        }
+        for y in 0..SEC {
+            for z in 0..SEC {
+                for x in 0..SEC {
+                    assert_eq!(
+                        pre[idx(x, y, z)],
+                        m.logits(&glob, x, y, z),
+                        "logits differ at {x},{y},{z}"
+                    );
+                }
+            }
+        }
     }
 }

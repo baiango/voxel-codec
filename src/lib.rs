@@ -1,5 +1,6 @@
 pub mod biomes;
 pub mod cnn;
+pub mod cnn_metal;
 #[cfg(feature = "cuda")]
 pub mod cnn_gpu;
 pub mod codec;

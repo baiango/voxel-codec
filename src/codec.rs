@@ -3124,12 +3124,14 @@ fn encode_chunk_hybrid(
                         &p.map,
                         &mut enc,
                     );
-                    let mut mix = crate::cnn::CnnMixer::new(
+                    let logits = cm.precompute_logits(&p.indices, &p.map);
+                    let mut mix = crate::cnn::CnnMixer::new_precomputed(
                         cm,
                         p.palette_len,
                         &p.map,
                         freq,
                         group,
+                        logits,
                     );
                     paq.encode_section_fused(
                         &p.indices,

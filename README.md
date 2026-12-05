@@ -20,9 +20,11 @@ The default archive path is voxel-PAQ. The opt-in full causal CNN codec
 (`--voxel-codec cnn --cnn-model-pack pack.bin`) is selected per archive; CUDA
 accelerates model selection, the voxel range encode, and decode. The opt-in
 per-voxel hybrid (`--voxel-codec hybrid`) mixes PAQ and a CNN at every bit
-with eight per-bit-position mixers; it is CPU-only. With the 256-pack model 0
-it is **9.99 MB** on `New World` (1.33% below the 256-model CNN, 7.69% below
-PAQ). With the
+with eight per-bit-position mixers. Its PAQ/mixer stays on the CPU; on macOS
+the 13-tap CNN convolution runs on the Metal GPU as an exact int8 -> int32
+GEMM (scalar fallback everywhere else). With the 256-pack model 0 it is
+**9.99 MB** on `New World` (1.33% below the 256-model CNN, 7.69% below
+PAQ), in **158 s** encode with Metal versus 395 s for the scalar path. With the
 external 256-model pack and stride-4 scoring, `New World` is **10.13 MB** in
 153 s encode and 11 s GPU decode; one model is 10.67 MB in 21 s. Both are
 byte-exact and smaller than the 10.83 MB PAQ archive. On the 70,225-chunk
@@ -161,7 +163,8 @@ The current build writes and accepts **v29 only**; legacy archives are rejected.
 | CNN, 1 model (`--cnn-try 1`, v29 table) | 10.67 MB | RTX 3080 Ti + 14 threads | 21 s | 11 s | 4.93x | 3.05x |
 | CNN, 256 models (`--cnn-try 256`, stride 4, CUDA encode) | 10.13 MB | RTX 3090, 5.3 vCPU | 189 s | 12 s | 5.19x | 3.21x |
 | CNN, 1 model (`--cnn-try 1`, CUDA encode) | 10.67 MB | RTX 3090, 5.3 vCPU | 28 s | 11 s | 4.93x | 3.05x |
-| CNN-PAQ hybrid (`--voxel-codec hybrid`, 256-pack model 0) | **9.99 MB** | CPU, 8 threads | 395 s | 338 s | 5.26x | 3.25x |
+| CNN-PAQ hybrid (`--voxel-codec hybrid`, 256-pack model 0, Metal conv) | **9.99 MB** | Apple M4, 8 threads | 158 s | 338 s | 5.26x | 3.25x |
+| CNN-PAQ hybrid (`--voxel-codec hybrid`, 256-pack model 0, scalar conv) | **9.99 MB** | CPU, 8 threads | 395 s | 338 s | 5.26x | 3.25x |
 
 The default rows are historical v25 measurements and produce the same archive
 (`e998565b…`). The current build writes and accepts v29 only; the CNN rows are
@@ -190,11 +193,21 @@ The CNN rows use the tracked external pack `assets/cnn_pack_256.bin` (5.1 MB, no
 
 `--voxel-codec hybrid` runs the PAQ model in `y,z,x` so its causal contexts
 match the CNN's 13 taps, then mixes the PAQ and CNN `P(bit=0)` at each bit with
-eight per-bit-position weight sets. It is CPU-only. On full `New World` with
-the 256 pack model 0 it is **9,994,247 B** in 395 s encode / 338 s decode,
-byte-exact; that is 1.33% below the 256-model CNN and 7.69% below PAQ. On NW3
+eight per-bit-position weight sets. The PAQ model and mixer are CPU code. On
+macOS the CNN convolution is an exact int8 -> int32 GEMM on the Metal GPU,
+batched over a whole 4,096-voxel section (128x32 tile, 16x16 threads); the
+bias/ReLU and the 32 -> 71 output head stay in int64 on the CPU. Other targets,
+and `VOXC_METAL=0`, use the scalar path. `VOXC_METAL=1` makes a missing Metal
+device a hard error instead of a fallback. The GPU and scalar paths produce
+identical logits and byte-identical archives.
+
+On full `New World` with the 256 pack model 0 it is **9,994,247 B** in
+**158 s** encode with Metal (395 s scalar) / 338 s decode, byte-exact; that is
+1.33% below the 256-model CNN and 7.69% below PAQ. On NW3
 `r.0.0` with the embedded CNN it is 740,199 B in 27 s / 28 s; that embedded
-model is NW3-overfit and loses to PAQ on the full world.
+model is NW3-overfit and loses to PAQ on the full world. On the dense
+`r.0.-1` region (1,024 chunks) Metal encode is 42.7 s versus 115.5 s forced
+scalar, with the same archive bytes and a byte-exact unpack/compare.
 
 ### New World (2)
 

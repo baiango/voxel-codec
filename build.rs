@@ -70,6 +70,51 @@ fn main() {
     if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
         build_cuda(&out_dir);
     }
+
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        build_metal(&out_dir);
+    }
+}
+
+/// Compile the optional Metal int8 convolution helper.  Metal is only linked
+/// on macOS; other targets compile the Rust fallback and never see this file.
+fn build_metal(out_dir: &Path) {
+    println!("cargo:rerun-if-changed=native/cnn_metal.m");
+    let obj = out_dir.join("cnn_metal.o");
+    let lib = out_dir.join("libcnn_metal.a");
+    let clang = std::env::var("CC").unwrap_or_else(|_| "clang".to_string());
+    let out = std::process::Command::new(&clang)
+        .args(["-O3", "-fno-objc-arc", "-c", "-o"])
+        .arg(&obj)
+        .arg("native/cnn_metal.m")
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {clang}: {e}"));
+    if !out.status.success() {
+        panic!(
+            "clang failed for native/cnn_metal.m ({}). stderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let ar = std::env::var("AR").unwrap_or_else(|_| "ar".to_string());
+    let out = std::process::Command::new(&ar)
+        .arg("rcs")
+        .arg(&lib)
+        .arg(&obj)
+        .output()
+        .unwrap_or_else(|e| panic!("cannot run {ar}: {e}"));
+    if !out.status.success() {
+        panic!(
+            "ar failed for {} ({}). stderr:\n{}",
+            lib.display(),
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=cnn_metal");
+    println!("cargo:rustc-link-lib=framework=Metal");
+    println!("cargo:rustc-link-lib=framework=Foundation");
 }
 
 /// Compile `gpu/paq_cuda.cu` with `nvcc` so the shared library can never be
