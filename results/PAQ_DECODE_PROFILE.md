@@ -235,6 +235,19 @@ LLVM fully unrolls/vectorizes the constant 30-element loop; the active list
 adds an index load per iteration and blocks that unrolling. The inactive terms
 are cheap zero multiplies. Reverted.
 
+### Negative result: scratch reuse
+
+I also tested a reusable per-section `Prediction` scratch with
+`predict_into`/`update_with` and an APM guard, avoiding the per-bit
+`Prediction` move and re-zeroing. It was exact — the dense hybrid and full
+PAQ16 archives stayed byte-identical — and it skipped the decode-only APM work
+for the default flags. A/B decode was within noise: at 8 threads the scratch
+was ~1.5% faster in one pair (10.35 -> 10.27 s), while the 1-thread runs were
+mixed and strongly thermal-dependent. Encode A/B was dominated by the same
+variance (23–34 s for both binaries). Reverted; the compiler already manages
+the fixed arrays well, and the complexity is not justified by the measured
+gain.
+
 ## Recommended order of work
 
 1. **Reuse `predict`'s table slots in `update`.** Done. Full-world plain-PAQ
