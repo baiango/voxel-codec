@@ -132,3 +132,28 @@ An exact selection that tries full hybrid encodes for each candidate would
 avoid a regression (it can always keep model 0), but at 256 models it is far
 too expensive. A 2-4 model exact try is possible, but model 0 already wins on
 the dense region and the upside is unlikely to justify the cost.
+
+### Per-thread BNNS FC row batch (negative)
+
+I wired a thread-local BNNS FullyConnected filter (`n_threads=1` per worker)
+into the hybrid decoder, with a 16-voxel row batch for the 12 non-left taps
+and a NEON left tap. It was exact — all voxels matched and the dense archive
+compared byte-exact — and the isolated BNNS M=16 kernel was fast:
+
+| isolated kernel | time |
+|---|---:|
+| BNNS FC M=16, K=416/N=32 | 0.69 us/row (43.5 ns/voxel) |
+| NEON per voxel | 2.55 us/row (160 ns/voxel) |
+
+But end-to-end decode was worse:
+
+| dense r.0.-1 | 1 thread | 8 threads |
+|---|---:|---:|
+| BNNS row path | 69.5-70.9 s | 13.3-15.6 s |
+| NEON dot-product | **52.4-52.6 s** | **12.0-13.7 s** |
+
+The row-feature build, left-tap/head work, and AMX contention erase the
+isolated kernel win; at K=416/N=32 the AMX tiles are underfilled. Reverted.
+The current per-thread NEON path is better for this model. BNNS should be
+revisited only for a larger model: at K=2048/N=128 it reaches ~1.09 TMAC/s
+aggregate at 8 threads, versus ~0.44 TMAC/s at the current size.
