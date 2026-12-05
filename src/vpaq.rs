@@ -47,6 +47,10 @@ const CTX_BITS: u16 = 0xFFFF;
 /// top-4/top-8/other by their frequency in the whole section, and the decoded
 /// neighbours' rank buckets become mixer inputs. The rank map is transmitted
 /// with the section because the decoder cannot see the frequencies first.
+/// CPU-only prototype: replace the left|back context with a hash of the 13
+/// causal taps (the CNN's receptive field).
+pub const FLAG_TEMPLATE: u16 = 1 << 11;
+
 /// Every model switch the CPU implementation understands.
 pub const ALL_FLAGS: u16 = FLAG_APM
     | FLAG_CLASS_MIX
@@ -58,7 +62,8 @@ pub const ALL_FLAGS: u16 = FLAG_APM
     | FLAG_SSE2
     | FLAG_GRAD
     | FLAG_BLOCK_CLASS
-    | FLAG_HIST;
+    | FLAG_HIST
+    | FLAG_TEMPLATE;
 /// Every model switch is implemented by both the CPU and CUDA paths. The
 /// constant remains for report compatibility; no flag is CPU-only.
 pub const CPU_ONLY_FLAGS: u16 = 0;
@@ -446,6 +451,52 @@ fn occ_mask(section: &[u8], x: usize, y: usize, z: usize, below: Option<&Layer>)
     mask
 }
 
+// (dy, dz, dx) in the model's z,y,x iteration order: the previous z plane
+// (3x3 in y/x), the previous y row in this z (x-1..x+1), and the current row's
+// left voxel. All taps are already decoded when the current voxel is coded.
+const TEMPLATE_TAPS: [(isize, isize, isize); 13] = [
+    (-1, -1, -1),
+    (-1, -1, 0),
+    (-1, -1, 1),
+    (0, -1, -1),
+    (0, -1, 0),
+    (0, -1, 1),
+    (1, -1, -1),
+    (1, -1, 0),
+    (1, -1, 1),
+    (-1, 0, -1),
+    (-1, 0, 0),
+    (-1, 0, 1),
+    (0, 0, -1),
+];
+
+/// Hash the same 13 causal taps the CNN sees: the y-1 plane (3x3 in z/x), the
+/// z-1 row (x-1..x+1), and the current row's left voxel. All values are already
+/// decoded; out-of-section taps are zero.
+fn template_hash(section: &[u8], below: Option<&Layer>, x: usize, y: usize, z: usize) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &(dy, dz, dx) in &TEMPLATE_TAPS {
+        let xx = x as isize + dx;
+        let yy = y as isize + dy;
+        let zz = z as isize + dz;
+        let v = if xx < 0 || xx >= SEC as isize || zz < 0 || zz >= SEC as isize {
+            0
+        } else if yy < 0 {
+            if yy == -1 {
+                below.map_or(0, |l| l[xx as usize + SEC * zz as usize])
+            } else {
+                0
+            }
+        } else if yy >= SEC as isize {
+            0
+        } else {
+            section[idx(xx as usize, yy as usize, zz as usize)]
+        };
+        h = (h ^ v as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
 /// Everything the decoder needs to reproduce the voxel model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VpaqParams {
@@ -505,6 +556,14 @@ impl VpaqParams {
     pub fn gpu_compatible(&self) -> bool {
         self.flags & CPU_ONLY_FLAGS == 0
     }
+}
+
+/// Per-bit mixed-probability source. `p0` returns P(bit=0) for the current
+/// prefix; `after` observes the real bit so a neural predictor can update its
+/// causal input section.
+pub trait Fuse {
+    fn p0(&mut self, x: usize, y: usize, z: usize, bitpos: usize, prefix: u32, paq_p0: i32) -> i32;
+    fn after(&mut self, x: usize, y: usize, z: usize, bit: u8);
 }
 
 pub struct VoxelModel {
@@ -720,6 +779,7 @@ impl VoxelModel {
         classes: &[u8],
         hist: Option<&[u8; 256]>,
         nclass: usize,
+        template_on: bool,
     ) -> [u64; NIN - 1] {
         let left = nb.left as u64;
         let below = nb.below as u64;
@@ -740,7 +800,11 @@ impl VoxelModel {
         c[12] = nb.below2 as u64;
         c[13] = nb.back2 as u64;
         c[14] = nb.diag as u64;
-        c[15] = left | back << 8;
+        c[15] = if template_on {
+            nb.template
+        } else {
+            left | back << 8
+        };
         c[OCC_IN] = occ;
         c[IND_IN] = indirect;
         // Signed 3-D gradients. Wrapping is deliberate: the context hash only
@@ -1092,6 +1156,22 @@ impl VoxelModel {
         below_layer: Option<&Layer>,
         enc: &mut RangeEncoder,
     ) {
+        self.encode_section_trace(indices, palette_len, palette_classes, below_layer, enc, None, None, false);
+    }
+
+    /// Same as `encode_section`, optionally recording `(voxel, bitpos, P(bit=0))`
+    /// for every coded bit. Used by the offline CNN/PAQ fusion experiment.
+    pub fn encode_section_trace(
+        &mut self,
+        indices: &Section,
+        palette_len: usize,
+        palette_classes: &[u8],
+        below_layer: Option<&Layer>,
+        enc: &mut RangeEncoder,
+        mut trace: Option<&mut Vec<(u32, u8, i32)>>,
+        mut fuse: Option<&mut dyn Fuse>,
+        row_major: bool,
+    ) {
         if self.weights[0][0] == 0 {
             self.reset_weights();
         }
@@ -1106,11 +1186,21 @@ impl VoxelModel {
         } else {
             None
         };
-        for z in 0..SEC {
-            for y in 0..SEC {
-                let mut run = 0u8;
-                for x in 0..SEC {
-                    let v = indices[idx(x, y, z)];
+        let template_on = self.params.flags & FLAG_TEMPLATE != 0 && !row_major;
+        let mut run = 0u8;
+        let mut last_row = (usize::MAX, usize::MAX);
+        for order_idx in 0..VOL {
+            let (x, y, z) = if row_major {
+                (order_idx % SEC, order_idx / (SEC * SEC), (order_idx / SEC) % SEC)
+            } else {
+                (order_idx % SEC, (order_idx / SEC) % SEC, order_idx / (SEC * SEC))
+            };
+            let row = if row_major { (y, z) } else { (z, y) };
+            if row != last_row {
+                run = 0;
+                last_row = row;
+            }
+            let v = indices[idx(x, y, z)];
                     let left = if x > 0 { indices[idx(x - 1, y, z)] } else { 0 };
                     let below = if y > 0 {
                         indices[idx(x, y - 1, z)]
@@ -1132,6 +1222,11 @@ impl VoxelModel {
                         },
                         run,
                         y: y as u8,
+                        template: if template_on {
+                            template_hash(indices, below_layer, x, y, z)
+                        } else {
+                            0
+                        },
                     };
                     let occ = occ_mask(indices, x, y, z, below_layer);
                     let indirect = palette_bucket
@@ -1149,6 +1244,7 @@ impl VoxelModel {
                         palette_classes,
                         hist,
                         nclass,
+                        template_on,
                     );
                     let apm_cls = (left == 0) as usize
                         | ((below == 0) as usize) << 1
@@ -1167,8 +1263,18 @@ impl VoxelModel {
                         let bit = (sym >> (sym_bits - 1 - bitpos)) & 1;
                         let pred = self
                             .predict(&ctx, bitpos, prefix, mix_set, apm_cls, sse1_cls, sse2_cls);
+                        if let Some(t) = trace.as_deref_mut() {
+                            t.push((idx(x, y, z) as u32, bitpos as u8, 4096 - pred.p));
+                        }
+                        let p0 = match fuse.as_mut() {
+                            Some(f) => f.p0(x, y, z, bitpos, prefix, 4096 - pred.p),
+                            None => 4096 - pred.p,
+                        };
                         // RangeEncoder takes P(bit=0).
-                        enc.encode(bit, 4096 - pred.p);
+                        enc.encode(bit, p0.clamp(1, 4095));
+                        if let Some(f) = fuse.as_mut() {
+                            f.after(x, y, z, bit);
+                        }
                         self.update(&ctx, bitpos, prefix, bit, pred, mix_set);
                         prefix = (prefix << 1) | bit as u32;
                     }
@@ -1178,9 +1284,28 @@ impl VoxelModel {
                     } else {
                         run = 0;
                     }
-                }
-            }
         }
+    }
+
+    pub fn encode_section_fused(
+        &mut self,
+        indices: &Section,
+        palette_len: usize,
+        palette_classes: &[u8],
+        below_layer: Option<&Layer>,
+        enc: &mut RangeEncoder,
+        fuse: &mut dyn Fuse,
+    ) {
+        self.encode_section_trace(
+            indices,
+            palette_len,
+            palette_classes,
+            below_layer,
+            enc,
+            None,
+            Some(fuse),
+            true,
+        );
     }
 
     pub fn decode_section(
@@ -1190,6 +1315,39 @@ impl VoxelModel {
         below_layer: Option<&Layer>,
         dec: &mut crate::range::RangeDecoder<'_>,
         out: &mut Section,
+    ) {
+        self.decode_section_impl(palette_len, palette_classes, below_layer, dec, out, None, false);
+    }
+
+    pub fn decode_section_fused(
+        &mut self,
+        palette_len: usize,
+        palette_classes: &[u8],
+        below_layer: Option<&Layer>,
+        dec: &mut crate::range::RangeDecoder<'_>,
+        out: &mut Section,
+        fuse: &mut dyn Fuse,
+    ) {
+        self.decode_section_impl(
+            palette_len,
+            palette_classes,
+            below_layer,
+            dec,
+            out,
+            Some(fuse),
+            true,
+        );
+    }
+
+    fn decode_section_impl(
+        &mut self,
+        palette_len: usize,
+        palette_classes: &[u8],
+        below_layer: Option<&Layer>,
+        dec: &mut crate::range::RangeDecoder<'_>,
+        out: &mut Section,
+        mut fuse: Option<&mut dyn Fuse>,
+        row_major: bool,
     ) {
         if self.weights[0][0] == 0 {
             self.reset_weights();
@@ -1206,11 +1364,21 @@ impl VoxelModel {
         } else {
             None
         };
-        for z in 0..SEC {
-            for y in 0..SEC {
-                let mut run = 0u8;
-                for x in 0..SEC {
-                    let left = if x > 0 { out[idx(x - 1, y, z)] } else { 0 };
+        let template_on = self.params.flags & FLAG_TEMPLATE != 0 && !row_major;
+        let mut run = 0u8;
+        let mut last_row = (usize::MAX, usize::MAX);
+        for order_idx in 0..VOL {
+            let (x, y, z) = if row_major {
+                (order_idx % SEC, order_idx / (SEC * SEC), (order_idx / SEC) % SEC)
+            } else {
+                (order_idx % SEC, (order_idx / SEC) % SEC, order_idx / (SEC * SEC))
+            };
+            let row = if row_major { (y, z) } else { (z, y) };
+            if row != last_row {
+                run = 0;
+                last_row = row;
+            }
+            let left = if x > 0 { out[idx(x - 1, y, z)] } else { 0 };
                     let below = if y > 0 {
                         out[idx(x, y - 1, z)]
                     } else {
@@ -1231,6 +1399,11 @@ impl VoxelModel {
                         },
                         run,
                         y: y as u8,
+                        template: if template_on {
+                            template_hash(out, below_layer, x, y, z)
+                        } else {
+                            0
+                        },
                     };
                     let occ = occ_mask(out, x, y, z, below_layer);
                     let indirect = palette_bucket
@@ -1248,6 +1421,7 @@ impl VoxelModel {
                         palette_classes,
                         hist,
                         nclass,
+                        template_on,
                     );
                     let apm_cls = (left == 0) as usize
                         | ((below == 0) as usize) << 1
@@ -1265,7 +1439,14 @@ impl VoxelModel {
                     for bitpos in 0..sym_bits {
                         let pred = self
                             .predict(&ctx, bitpos, prefix, mix_set, apm_cls, sse1_cls, sse2_cls);
-                        let bit = dec.decode(4096 - pred.p);
+                        let p0 = match fuse.as_mut() {
+                            Some(f) => f.p0(x, y, z, bitpos, prefix, 4096 - pred.p),
+                            None => 4096 - pred.p,
+                        };
+                        let bit = dec.decode(p0.clamp(1, 4095));
+                        if let Some(f) = fuse.as_mut() {
+                            f.after(x, y, z, bit);
+                        }
                         self.update(&ctx, bitpos, prefix, bit, pred, mix_set);
                         sym = (sym << 1) | bit;
                         prefix = (prefix << 1) | bit as u32;
@@ -1284,8 +1465,6 @@ impl VoxelModel {
                             run = 0;
                         }
                     }
-                }
-            }
         }
     }
 }
@@ -1359,6 +1538,7 @@ struct Neighbours {
     diag: u8,
     run: u8,
     y: u8,
+    template: u64,
 }
 
 #[cfg(test)]

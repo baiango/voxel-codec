@@ -176,6 +176,8 @@ impl SearchSched {
 pub enum VoxelCodec {
     Paq,
     Cnn,
+    /// Per-voxel PAQ + CNN mixer (CPU).
+    Hybrid,
 }
 
 impl Default for VoxelCodec {
@@ -872,6 +874,11 @@ enum VoxelSource<'a> {
         decoder: RangeDecoder<'a>,
         pack: &'a crate::cnn::ModelPack,
     },
+    Hybrid {
+        model: crate::vpaq::VoxelModel,
+        decoder: RangeDecoder<'a>,
+        pack: &'a crate::cnn::ModelPack,
+    },
     Predecoded {
         data: &'a [u8],
         pos: usize,
@@ -882,7 +889,7 @@ impl VoxelSource<'_> {
     /// Whether the decoded model needs the palette's block classes. The
     /// predecoded GPU buffer never does: the GPU pass already applied them.
     fn needs_block_classes(&self) -> bool {
-        matches!(self, VoxelSource::Coded { model, .. }
+        matches!(self, VoxelSource::Coded { model, .. } | VoxelSource::Hybrid { model, .. }
             if model.params().flags & FLAG_BLOCK_CLASS != 0)
     }
 
@@ -913,6 +920,31 @@ impl VoxelSource<'_> {
                     .ok_or_else(|| "bad CNN model id".to_string())?;
                 crate::cnn::decode_section_with(model, decoder, palette_len, &map)
                     .ok_or_else(|| "invalid CNN voxel stream".to_string())
+            }
+            VoxelSource::Hybrid { model, decoder, pack } => {
+                let mut map = [crate::cnn::air_id(); 256];
+                for (i, n) in palette_names.iter().enumerate() {
+                    if let Some(n) = n {
+                        if let Some(g) = crate::cnn::global_id(n) {
+                            map[i] = g;
+                        }
+                    }
+                }
+                let cnn = pack.models.get(cnn_model as usize)
+                    .ok_or_else(|| "bad CNN model id".to_string())?;
+                let (freq, group) = crate::cnn::read_section_table(decoder, palette_len, &map)
+                    .ok_or_else(|| "invalid hybrid CNN table".to_string())?;
+                let mut mix = crate::cnn::CnnMixer::new(cnn, palette_len, &map, freq, group);
+                let mut out = [0u8; VOL];
+                model.decode_section_fused(
+                    palette_len,
+                    palette_classes,
+                    below,
+                    decoder,
+                    &mut out,
+                    &mut mix,
+                );
+                Ok(out)
             }
             VoxelSource::Predecoded { data, pos } => {
                 let end = pos.checked_add(VOL).ok_or("voxel buffer overflow")?;
@@ -2950,11 +2982,17 @@ fn cnn_plans_for_chunk(chunk: &region::RawChunk) -> Vec<CnnPlan> {
     plans
 }
 
-fn cnn_placeholder(sections: &mut [Tag], p: &CnnPlan) {
-    let Some(bc) = sections[p.section].get_mut("block_states") else { return; };
+fn cnn_placeholder_tag(section: &mut Tag, p: &CnnPlan) {
+    let Some(bc) = section.get_mut("block_states") else { return; };
     let Tag::Compound(items) = bc else { return; };
     if p.data_idx < items.len() {
         items[p.data_idx] = (VPAQ.to_string(), Tag::Byte(0));
+    }
+}
+
+fn cnn_placeholder(sections: &mut [Tag], p: &CnnPlan) {
+    if let Some(section) = sections.get_mut(p.section) {
+        cnn_placeholder_tag(section, p);
     }
 }
 
@@ -3061,6 +3099,70 @@ fn encode_chunk_cnn_stream(
     }
 }
 
+/// Chunk scope: PAQ and CNN per voxel, with the PAQ model in y,z,x order so
+/// its contexts and the CNN's causal taps share the same traversal.
+fn encode_chunk_hybrid(
+    chunk: &region::RawChunk,
+    params: VpaqParams,
+    model: &HeightmapModel,
+    pack: &crate::cnn::ModelPack,
+) -> ChunkOut {
+    let cm = &pack.models[0];
+    let mut paq = crate::vpaq::VoxelModel::with_params(params);
+    let mut enc = RangeEncoder::new();
+    let (rec, skel, palettes, biomes, heightmap, light) =
+        rewrite_chunk(chunk, model, |sections| {
+            let mut below = BelowTracker::default();
+            for (si, section) in sections.iter_mut().enumerate() {
+                let y = section_y(section);
+                let layer = below.layer(y);
+                let plan = cnn_plan(section, si);
+                let top = if let Some(p) = &plan {
+                    let (freq, group) = crate::cnn::write_section_table(
+                        &p.indices,
+                        p.palette_len,
+                        &p.map,
+                        &mut enc,
+                    );
+                    let mut mix = crate::cnn::CnnMixer::new(
+                        cm,
+                        p.palette_len,
+                        &p.map,
+                        freq,
+                        group,
+                    );
+                    paq.encode_section_fused(
+                        &p.indices,
+                        p.palette_len,
+                        &[],
+                        layer,
+                        &mut enc,
+                        &mut mix,
+                    );
+                    cnn_placeholder_tag(section, p);
+                    Some(crate::vpaq::top_layer(&p.indices))
+                } else {
+                    None
+                };
+                below.advance(y, top);
+            }
+        });
+    ChunkOut {
+        rec,
+        skel,
+        palettes,
+        biomes,
+        heightmap,
+        light,
+        stream: Some(enc.finish()),
+        cnn_model: 0,
+        vpaq_indices: Vec::new(),
+        vpaq_palettes: Vec::new(),
+        vpaq_classes: Vec::new(),
+        vpaq_below: Vec::new(),
+    }
+}
+
 fn encode_region_cnn(chunks: &[region::RawChunk], model: &HeightmapModel) -> (Vec<ChunkOut>, Vec<u8>) {
     let mut enc = RangeEncoder::new();
     let out = chunks
@@ -3102,6 +3204,9 @@ fn encode_chunk_cpu(
 ) -> ChunkOut {
     if codec == VoxelCodec::Cnn {
         return encode_chunk_cnn(chunk, model, cnn_pack.expect("CNN pack"), cnn_try, cnn_forced);
+    }
+    if codec == VoxelCodec::Hybrid {
+        return encode_chunk_hybrid(chunk, params, model, cnn_pack.expect("hybrid CNN pack"));
     }
     let mut vpaq_model = crate::vpaq::VoxelModel::with_params(params);
     let mut enc = RangeEncoder::new();
@@ -3630,6 +3735,7 @@ fn encode_side_streams(
 
 /// Compress a region directory (or one `.mca`) into one archive.
 pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
+    let mut opts = opts;
     let t0 = Instant::now();
     let mut stages = StageTimes::default();
     let mut lap;
@@ -3638,6 +3744,29 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
             io::ErrorKind::InvalidInput,
             "legacy voxel-PAQ model flags are decode-only; new archives use the default flags",
         ));
+    }
+    if std::env::var_os("VOXC_PAQ_TEMPLATE").is_some() {
+        if opts.gpu {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the template PAQ prototype is CPU-only",
+            ));
+        }
+        opts.vpaq_params.flags |= crate::vpaq::FLAG_TEMPLATE;
+    }
+    if opts.voxel_codec == VoxelCodec::Hybrid {
+        if opts.gpu {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the hybrid PAQ/CNN codec is CPU-only",
+            ));
+        }
+        if opts.paq_scope != PaqScope::Chunk {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the hybrid PAQ/CNN codec needs chunk scope",
+            ));
+        }
     }
     let paths = if input.is_file() {
         vec![input.to_path_buf()]
@@ -3678,7 +3807,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
         .map(|((x, z, _), raw)| (x, z, raw))
         .collect();
 
-    let cnn_pack = if opts.voxel_codec == VoxelCodec::Cnn {
+    let cnn_pack = if matches!(opts.voxel_codec, VoxelCodec::Cnn | VoxelCodec::Hybrid) {
         if opts.paq_scope == PaqScope::Region && opts.cnn_model_pack.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -4339,6 +4468,7 @@ pub fn pack(input: &Path, archive: &Path, opts: Options) -> io::Result<Stats> {
     w.write_all(&[match opts.voxel_codec {
         VoxelCodec::Paq => 0,
         VoxelCodec::Cnn => 1,
+        VoxelCodec::Hybrid => 2,
     }])?;
     put_u64(&mut w, cnn_pack_ref.map_or(0, |p| p.hash))?;
     w.write_all(&[skeleton_coder])?;
@@ -4786,10 +4916,20 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
     let codec = match r.u8()? {
         0 => VoxelCodec::Paq,
         1 => VoxelCodec::Cnn,
+        2 => VoxelCodec::Hybrid,
         _ => return Err(bad()),
     };
+    if codec == VoxelCodec::Hybrid && scope != PaqScope::Chunk {
+        return Err(bad());
+    }
+    if codec == VoxelCodec::Hybrid && opts.gpu {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the hybrid PAQ/CNN codec is CPU-only",
+        ));
+    }
     let pack_hash64 = r.u64()?;
-    let cnn_pack: Option<crate::cnn::ModelPack> = if codec == VoxelCodec::Cnn {
+    let cnn_pack: Option<crate::cnn::ModelPack> = if matches!(codec, VoxelCodec::Cnn | VoxelCodec::Hybrid) {
         let pack = match opts.cnn_model_pack {
             Some(p) => crate::cnn::ModelPack::load(Path::new(p))?,
             None => crate::cnn::single_pack_owned(),
@@ -5727,6 +5867,17 @@ pub fn unpack(archive: &Path, out_dir: &Path, opts: Options) -> io::Result<Stats
                     VoxelSource::Predecoded { data, pos: offs[gci] as usize * VOL }
                 } else {
                     VoxelSource::Cnn { decoder: RangeDecoder::new(stream_slices[gci]), pack: cnn_pack.as_ref().unwrap() }
+                }
+            } else if codec == VoxelCodec::Hybrid {
+                let chunk_params = if vpaq_params.len() == 1 {
+                    vpaq_params[0]
+                } else {
+                    vpaq_params[gci]
+                };
+                VoxelSource::Hybrid {
+                    model: crate::vpaq::VoxelModel::with_params(chunk_params),
+                    decoder: RangeDecoder::new(stream_slices[gci]),
+                    pack: cnn_pack.as_ref().unwrap(),
                 }
             } else if let Some(data) = gpu_chunk_for(gci) {
                 VoxelSource::Predecoded { data, pos: 0 }
@@ -6738,6 +6889,222 @@ mod tests {
             let xz = encode_palette_xz(&raw).unwrap();
             assert_eq!(decompress_small(MANIFEST_XZ, raw.len(), &xz).unwrap(), raw);
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn hybrid_cnn_paq_roundtrip() {
+        let dir = std::env::var("VOXC_HYBRID_DIR").unwrap_or_else(|_| "/tmp/nw3r1".into());
+        let path = {
+            let p = Path::new(&dir);
+            if p.is_file() { p.to_path_buf() } else {
+                let mut v: Vec<_> = fs::read_dir(p).expect("hybrid dir")
+                    .filter_map(|e| e.ok()).map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "mca")).collect();
+                v.sort(); v.into_iter().next().expect("no .mca")
+            }
+        };
+        let raw = region::read_region(&path).expect("read region");
+        let pack = crate::cnn::single_pack_owned();
+        let cm = &pack.models[0];
+        let (mut total, mut chunks) = (0usize, 0usize);
+        for chunk in &raw.chunks {
+            let plans = cnn_plans_for_chunk(chunk);
+            if plans.is_empty() { continue; }
+            let mut paq = crate::vpaq::VoxelModel::new();
+            let mut enc = RangeEncoder::new();
+            let mut below: Option<crate::vpaq::Layer> = None;
+            for plan in &plans {
+                let (freq, group) = crate::cnn::write_section_table(
+                    &plan.indices, plan.palette_len, &plan.map, &mut enc,
+                );
+                let mut mix = crate::cnn::CnnMixer::new(
+                    cm, plan.palette_len, &plan.map, freq, group,
+                );
+                paq.encode_section_fused(
+                    &plan.indices, plan.palette_len, &[], below.as_ref(), &mut enc, &mut mix,
+                );
+                below = Some(crate::vpaq::top_layer(&plan.indices));
+            }
+            let bytes = enc.finish();
+            total += bytes.len();
+            chunks += 1;
+
+            let mut dec = RangeDecoder::new(&bytes);
+            let mut paq = crate::vpaq::VoxelModel::new();
+            let mut below: Option<crate::vpaq::Layer> = None;
+            for plan in &plans {
+                let (freq, group) = crate::cnn::read_section_table(
+                    &mut dec, plan.palette_len, &plan.map,
+                ).expect("cnn table");
+                let mut mix = crate::cnn::CnnMixer::new(
+                    cm, plan.palette_len, &plan.map, freq, group,
+                );
+                let mut out = [0u8; VOL];
+                paq.decode_section_fused(
+                    plan.palette_len, &[], below.as_ref(), &mut dec, &mut out, &mut mix,
+                );
+                assert_eq!(out, plan.indices, "hybrid section mismatch");
+                below = Some(crate::vpaq::top_layer(&out));
+            }
+        }
+        eprintln!("hybrid_roundtrip chunks={chunks} bytes={total}");
+    }
+
+    #[test]
+    #[ignore]
+    fn hybrid_cnn_paq_oracle() {
+        // Run with:
+        //   VOXC_HYBRID_DIR=/tmp/nw3r1 cargo test --release hybrid_cnn_paq_oracle -- --ignored --nocapture
+        let dir = std::env::var("VOXC_HYBRID_DIR").unwrap_or_else(|_| "/tmp/nw3r1".into());
+        let max_chunks: usize = std::env::var("VOXC_HYBRID_CHUNKS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64);
+        let stride: usize = std::env::var("VOXC_HYBRID_STRIDE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4)
+            .max(1);
+        let path = {
+            let p = Path::new(&dir);
+            if p.is_file() {
+                p.to_path_buf()
+            } else {
+                let mut v: Vec<_> = fs::read_dir(p)
+                    .expect("hybrid dir")
+                    .filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().is_some_and(|x| x == "mca"))
+                    .collect();
+                v.sort();
+                v.into_iter().next().expect("no .mca in hybrid dir")
+            }
+        };
+        let raw = region::read_region(&path).expect("read region");
+        let pack = crate::cnn::single_pack_owned();
+        let cmodel = &pack.models[0];
+        let mut pparams = crate::vpaq::VpaqParams::default();
+        if std::env::var_os("VOXC_HYBRID_TEMPLATE").is_some() {
+            pparams.flags |= crate::vpaq::FLAG_TEMPLATE;
+            pparams.weight_init = 4096;
+            pparams.table_shift = 2;
+        }
+
+        let mut samples: Vec<(f32, f32, u8, u8, bool)> = Vec::new();
+        let mut used_chunks = 0usize;
+        for chunk in &raw.chunks {
+            if used_chunks >= max_chunks {
+                break;
+            }
+            let plans = cnn_plans_for_chunk(chunk);
+            if plans.is_empty() {
+                continue;
+            }
+            let train = used_chunks < max_chunks / 2;
+            let mut paq = crate::vpaq::VoxelModel::with_params(pparams);
+            let mut enc = RangeEncoder::new();
+            let mut below: Option<crate::vpaq::Layer> = None;
+            for plan in &plans {
+                let mut pt = Vec::new();
+                paq.encode_section_trace(
+                    &plan.indices,
+                    plan.palette_len,
+                    &[],
+                    below.as_ref(),
+                    &mut enc,
+                    Some(&mut pt),
+                    None,
+                    true,
+                );
+                let ct = crate::cnn::trace_section(
+                    cmodel,
+                    &plan.indices,
+                    plan.palette_len,
+                    &plan.map,
+                );
+                let mut pp = vec![2048i32; VOL * 8];
+                let mut cp = vec![2048i32; VOL * 8];
+                for &(v, b, p) in &pt {
+                    pp[v as usize * 8 + b as usize] = p;
+                }
+                for &(v, b, p) in &ct {
+                    cp[v as usize * 8 + b as usize] = p;
+                }
+                for v in 0..VOL {
+                    let sym = plan.indices[v];
+                    for b in 0..8usize {
+                        // Subsample to keep the oracle vector small; stride 1
+                        // uses every bit.
+                        if (v + b) % stride != 0 {
+                            continue;
+                        }
+                        let bit = (sym >> (7 - b)) & 1;
+                        let p = (pp[v * 8 + b] as f32 / 4096.0).clamp(1e-6, 1.0 - 1e-6);
+                        let c = (cp[v * 8 + b] as f32 / 4096.0).clamp(1e-6, 1.0 - 1e-6);
+                        samples.push((p, c, bit, b as u8, train));
+                    }
+                }
+                below = Some(crate::vpaq::top_layer(&plan.indices));
+            }
+            used_chunks += 1;
+        }
+
+        let logit = |p: f64| (p / (1.0 - p)).ln();
+        let sigmoid = |z: f64| 1.0 / (1.0 + (-z).exp());
+        let mut w0 = [1.0f64; 8];
+        let mut w1 = [0.0f64; 8];
+        let mut bias = [0.0f64; 8];
+        let lr = 0.01f64;
+        for _ in 0..8 {
+            for &(p, c, bit, bpos, train) in &samples {
+                if !train {
+                    continue;
+                }
+                let k = bpos as usize;
+                let x0 = logit(p as f64);
+                let x1 = logit(c as f64);
+                let y = if bit == 0 { 1.0 } else { 0.0 };
+                let d = sigmoid(w0[k] * x0 + w1[k] * x1 + bias[k]) - y;
+                w0[k] -= lr * d * x0;
+                w1[k] -= lr * d * x1;
+                bias[k] -= lr * d;
+            }
+        }
+
+        let (mut n, mut bp, mut bc, mut bf) = (0usize, 0f64, 0f64, 0f64);
+        for &(p, c, bit, bpos, train) in &samples {
+            if train {
+                continue;
+            }
+            let k = bpos as usize;
+            let x0 = logit(p as f64);
+            let x1 = logit(c as f64);
+            let pf = sigmoid(w0[k] * x0 + w1[k] * x1 + bias[k]);
+            let cost = |q: f64| {
+                let q = q.clamp(1e-12, 1.0 - 1e-12);
+                if bit == 0 { -q.log2() } else { -(1.0 - q).log2() }
+            };
+            bp += cost(p as f64);
+            bc += cost(c as f64);
+            bf += cost(pf);
+            n += 1;
+        }
+        eprintln!(
+            "hybrid chunks={used_chunks} samples={} val_bits={n} w1_mean={:.3}",
+            samples.len(),
+            w1.iter().sum::<f64>() / 8.0
+        );
+        eprintln!(
+            "bits/bit paq={:.6} cnn={:.6} fused={:.6} gain_vs_best={:.3}%",
+            bp / n as f64,
+            bc / n as f64,
+            bf / n as f64,
+            100.0 * (1.0 - bf / bp.min(bc)),
+        );
+        eprintln!("w0={w0:?}");
+        eprintln!("w1={w1:?}");
+        eprintln!("bias={bias:?}");
     }
 
     #[test]

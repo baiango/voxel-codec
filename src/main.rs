@@ -383,7 +383,7 @@ fn usage() {
          \x20 voxel-codec search <region-dir|file.mca> [options]\n\
          \n\
          OPTIONS:\n\
-         \x20 --voxel-codec paq|cnn     voxel stream coder (default paq)\n\
+         \x20 --voxel-codec paq|cnn|hybrid  voxel stream coder (default paq)\n\
          \x20 --cnn-model-pack <path>   external CNNP model pack (256 int8 models max)\n\
          \x20 --cnn-try <n>             CNN models to try per chunk (default 1)\n\
          \x20 --cnn-score-stride <n>    score every Nth voxel for CNN model choice (default 4; 1 = exact)\n\
@@ -489,10 +489,11 @@ fn parse_options(
             }
             "--voxel-codec" => {
                 i += 1;
-                let v = args.get(i).ok_or("--voxel-codec needs paq|cnn")?;
+                let v = args.get(i).ok_or("--voxel-codec needs paq|cnn|hybrid")?;
                 opts.voxel_codec = match v.as_str() {
                     "paq" => VoxelCodec::Paq,
                     "cnn" => VoxelCodec::Cnn,
+                    "hybrid" => VoxelCodec::Hybrid,
                     _ => return Err(format!("unknown voxel codec {v}")),
                 };
             }

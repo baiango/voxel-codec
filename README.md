@@ -18,7 +18,11 @@ coded residual is kept.
 
 The default archive path is voxel-PAQ. The opt-in full causal CNN codec
 (`--voxel-codec cnn --cnn-model-pack pack.bin`) is selected per archive; CUDA
-accelerates model selection, the voxel range encode, and decode. With the
+accelerates model selection, the voxel range encode, and decode. The opt-in
+per-voxel hybrid (`--voxel-codec hybrid`) mixes PAQ and a CNN at every bit
+with eight per-bit-position mixers; it is CPU-only. With the 256-pack model 0
+it is **9.99 MB** on `New World` (1.33% below the 256-model CNN, 7.69% below
+PAQ). With the
 external 256-model pack and stride-4 scoring, `New World` is **10.13 MB** in
 153 s encode and 11 s GPU decode; one model is 10.67 MB in 21 s. Both are
 byte-exact and smaller than the 10.83 MB PAQ archive. On the 70,225-chunk
@@ -157,6 +161,7 @@ The current build writes and accepts **v29 only**; legacy archives are rejected.
 | CNN, 1 model (`--cnn-try 1`, v29 table) | 10.67 MB | RTX 3080 Ti + 14 threads | 21 s | 11 s | 4.93x | 3.05x |
 | CNN, 256 models (`--cnn-try 256`, stride 4, CUDA encode) | 10.13 MB | RTX 3090, 5.3 vCPU | 189 s | 12 s | 5.19x | 3.21x |
 | CNN, 1 model (`--cnn-try 1`, CUDA encode) | 10.67 MB | RTX 3090, 5.3 vCPU | 28 s | 11 s | 4.93x | 3.05x |
+| CNN-PAQ hybrid (`--voxel-codec hybrid`, 256-pack model 0) | **9.99 MB** | CPU, 8 threads | 395 s | 338 s | 5.26x | 3.25x |
 
 The default rows are historical v25 measurements and produce the same archive
 (`e998565b…`). The current build writes and accepts v29 only; the CNN rows are
@@ -180,6 +185,16 @@ stay fixed. On the 16 GB 5070 Ti one card already fits the 7,314-chunk world in
 one wave, so four cards only improve 1.10x encode / 1.18x decode.
 
 The CNN rows use the tracked external pack `assets/cnn_pack_256.bin` (5.1 MB, not embedded in the archive) and `--voxel-codec cnn --cnn-model-pack`. The CUDA encoder runs one warp per chunk: all lanes evaluate the causal CNN and lane 0 arithmetic-codes the known symbols. The same kernel writes the v29 adaptive duplicate-palette table. Model selection is also on the GPU (every 4th voxel), and the 14 CPU threads handle the xz/PPMd side streams. Exact scoring (`--cnn-score-stride 1`) is 10,108,021 B, only 0.2% smaller than stride 4, and takes much longer. The one-model row skips model selection entirely. The CUDA range encode itself is ~2 s; the 256-model encode time is dominated by the ~139 s scoring pass. The 3080 Ti rows use `--threads 14` (28 logical CPUs, 13.44-CPU quota); the 3090 rows use `--threads 5` (5.3-vCPU quota). The lower CPU quota slows the side streams, not the CUDA encoder. All four archives are byte-exact.
+
+### Hybrid PAQ + CNN
+
+`--voxel-codec hybrid` runs the PAQ model in `y,z,x` so its causal contexts
+match the CNN's 13 taps, then mixes the PAQ and CNN `P(bit=0)` at each bit with
+eight per-bit-position weight sets. It is CPU-only. On full `New World` with
+the 256 pack model 0 it is **9,994,247 B** in 395 s encode / 338 s decode,
+byte-exact; that is 1.33% below the 256-model CNN and 7.69% below PAQ. On NW3
+`r.0.0` with the embedded CNN it is 740,199 B in 27 s / 28 s; that embedded
+model is NW3-overfit and loses to PAQ on the full world.
 
 ### New World (2)
 

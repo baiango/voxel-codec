@@ -371,6 +371,278 @@ pub fn encode_section_with(m: &Model, indices: &[u8; VOL], palette_len: usize,
     }
 }
 
+/// Offline fusion helper: the CNN local-tree `P(bit=0)` for every bit of every
+/// voxel, indexed by the same 8-bit local symbol path PAQ codes.
+pub fn trace_section(
+    m: &Model,
+    indices: &[u8; VOL],
+    palette_len: usize,
+    map: &[u8; 256],
+) -> Vec<(u32, u8, i32)> {
+    assert!(palette_len <= 256);
+    let mut counts = [0u16; 256];
+    for &s in indices.iter() {
+        counts[s as usize] = counts[s as usize].saturating_add(1);
+    }
+    let (dups, gsize) = duplicate_entries(palette_len, map);
+    let mut freq = [0u16; 256];
+    if dups.is_empty() {
+        for i in 0..palette_len { freq[i] = 1; }
+    } else {
+        let mut gtotal = [0u32; 256];
+        for i in 0..palette_len {
+            gtotal[map[i] as usize] += counts[i] as u32;
+        }
+        let mut uniform = 0.0f64;
+        let mut adaptive = 0.0f64;
+        for i in 0..palette_len {
+            let g = map[i] as usize;
+            if gsize[g] <= 1 { continue; }
+            let c = counts[i] as u32;
+            if c == 0 { continue; }
+            let total = gtotal[g];
+            uniform += c as f64 * (gsize[g] as f64).log2();
+            adaptive -= c as f64 * (c as f64 / total as f64).log2();
+        }
+        let used = dups.iter().filter(|&&i| counts[i] > 0).count();
+        let table = 1.0 + dups.len() as f64 + 12.0 * used as f64;
+        if adaptive + table < uniform + 1.0 {
+            for i in 0..palette_len {
+                freq[i] = if gsize[map[i] as usize] > 1 { counts[i] } else { 1 };
+            }
+        } else {
+            for i in 0..palette_len { freq[i] = 1; }
+        }
+    }
+    let group = build_groups(palette_len, map, &freq);
+    let mut glob = [0u8; VOL];
+    for i in 0..VOL { glob[i] = map[indices[i] as usize]; }
+    let mut out = Vec::with_capacity(VOL * 8);
+    for y in 0..SEC {
+        for z in 0..SEC {
+            for x in 0..SEC {
+                let logits = m.logits(&glob, x, y, z);
+                let gpre = m.prefix(&logits);
+                let lp = local_prefix(&gpre, palette_len, map, &freq, &group);
+                let sym = indices[idx(x, y, z)] as usize;
+                let (mut lo, mut hi) = (0usize, 256usize);
+                for b in 0..8u8 {
+                    let mid = (lo + hi) >> 1;
+                    let p0 = tree_prob(&lp, lo, hi);
+                    out.push((idx(x, y, z) as u32, b, p0));
+                    if sym >= mid { lo = mid; } else { hi = mid; }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Write the model-independent local frequency table for a section and return
+/// the `freq`/`group` arrays the predictor needs.
+pub fn write_section_table(
+    indices: &[u8; VOL],
+    palette_len: usize,
+    map: &[u8; 256],
+    enc: &mut RangeEncoder,
+) -> ([u16; 256], [u32; 256]) {
+    assert!(palette_len <= 256);
+    let mut counts = [0u16; 256];
+    for &s in indices.iter() {
+        counts[s as usize] = counts[s as usize].saturating_add(1);
+    }
+    let (dups, gsize) = duplicate_entries(palette_len, map);
+    let mut freq = [0u16; 256];
+    if dups.is_empty() {
+        for i in 0..palette_len { freq[i] = 1; }
+    } else {
+        let mut gtotal = [0u32; 256];
+        for i in 0..palette_len {
+            gtotal[map[i] as usize] += counts[i] as u32;
+        }
+        let mut uniform = 0.0f64;
+        let mut adaptive = 0.0f64;
+        for i in 0..palette_len {
+            let g = map[i] as usize;
+            if gsize[g] <= 1 { continue; }
+            let c = counts[i] as u32;
+            if c == 0 { continue; }
+            let total = gtotal[g];
+            uniform += c as f64 * (gsize[g] as f64).log2();
+            adaptive -= c as f64 * (c as f64 / total as f64).log2();
+        }
+        let used = dups.iter().filter(|&&i| counts[i] > 0).count();
+        let table = 1.0 + dups.len() as f64 + 12.0 * used as f64;
+        let use_adaptive = adaptive + table < uniform + 1.0;
+        enc_bit(enc, use_adaptive as u8);
+        if use_adaptive {
+            for &i in &dups {
+                enc_bit(enc, (counts[i] > 0) as u8);
+            }
+            for &i in &dups {
+                if counts[i] > 0 {
+                    enc_bits12(enc, (counts[i] - 1) as u32);
+                }
+            }
+            for i in 0..palette_len {
+                freq[i] = if gsize[map[i] as usize] > 1 { counts[i] } else { 1 };
+            }
+        } else {
+            for i in 0..palette_len { freq[i] = 1; }
+        }
+    }
+    let group = build_groups(palette_len, map, &freq);
+    (freq, group)
+}
+
+pub fn read_section_table(
+    dec: &mut RangeDecoder,
+    palette_len: usize,
+    map: &[u8; 256],
+) -> Option<([u16; 256], [u32; 256])> {
+    if palette_len > 256 { return None; }
+    let (dups, gsize) = duplicate_entries(palette_len, map);
+    let mut freq = [0u16; 256];
+    if !dups.is_empty() {
+        let mode = dec_bit(dec);
+        if mode != 0 {
+            let mut used = [false; 256];
+            for &i in &dups {
+                used[i] = dec_bit(dec) != 0;
+            }
+            for &i in &dups {
+                if used[i] {
+                    let c = dec_bits12(dec) + 1;
+                    if c > VOL as u32 { return None; }
+                    freq[i] = c as u16;
+                }
+            }
+            for i in 0..palette_len {
+                if gsize[map[i] as usize] <= 1 { freq[i] = 1; }
+            }
+        } else {
+            for i in 0..palette_len { freq[i] = 1; }
+        }
+    } else {
+        for i in 0..palette_len { freq[i] = 1; }
+    }
+    Some((freq, build_groups(palette_len, map, &freq)))
+}
+
+/// Causal CNN predictor that supplies the per-bit `P(bit=0)` to the PAQ mixer.
+pub struct SectionPredictor<'a> {
+    m: &'a Model,
+    palette_len: usize,
+    map: [u8; 256],
+    freq: [u16; 256],
+    group: [u32; 256],
+    glob: [u8; VOL],
+    cur: Option<([u64; 257], usize, usize, usize)>,
+    bits: u8,
+    sym: u8,
+}
+
+impl<'a> SectionPredictor<'a> {
+    pub fn new(
+        m: &'a Model,
+        palette_len: usize,
+        map: &[u8; 256],
+        freq: [u16; 256],
+        group: [u32; 256],
+    ) -> Self {
+        SectionPredictor {
+            m,
+            palette_len,
+            map: *map,
+            freq,
+            group,
+            glob: [0u8; VOL],
+            cur: None,
+            bits: 0,
+            sym: 0,
+        }
+    }
+
+    pub fn p0(&mut self, x: usize, y: usize, z: usize, bitpos: usize, prefix: u32) -> i32 {
+        let need = match &self.cur {
+            Some((_, cx, cy, cz)) => *cx != x || *cy != y || *cz != z,
+            None => true,
+        };
+        if need {
+            let logits = self.m.logits(&self.glob, x, y, z);
+            let gpre = self.m.prefix(&logits);
+            let lp = local_prefix(&gpre, self.palette_len, &self.map, &self.freq, &self.group);
+            self.cur = Some((lp, x, y, z));
+            self.bits = 0;
+            self.sym = 0;
+        }
+        let lp = &self.cur.as_ref().unwrap().0;
+        let bits = prefix & ((1u32 << bitpos) - 1);
+        let lo = (bits as usize) << (8 - bitpos);
+        let hi = lo + (1usize << (8 - bitpos));
+        tree_prob(lp, lo, hi)
+    }
+
+    pub fn after(&mut self, x: usize, y: usize, z: usize, bit: u8) {
+        self.sym = (self.sym << 1) | bit;
+        self.bits += 1;
+        if self.bits == 8 {
+            self.glob[idx(x, y, z)] = self.map[self.sym as usize];
+            self.cur = None;
+            self.bits = 0;
+            self.sym = 0;
+        }
+    }
+}
+
+/// Per-bit-position weights trained on the all-460-chunk NW3 oracle (base PAQ,
+/// table_bits 13, embedded single CNN).
+pub const DEFAULT_MIX_W0: [f64; 8] = [
+    1.419381658150176, 1.4193827239616814, 0.5730468232977239, 0.7355659768981451,
+    0.3482032631250225, 0.3308235239626321, 0.24907828183319608, 0.5329801479426517,
+];
+pub const DEFAULT_MIX_W1: [f64; 8] = [
+    0.8895365690786385, 0.8895368301829513, 1.3119598171518119, 0.8816338079149064,
+    0.880437253277195, 0.810986804615611, 0.8790231830565439, 0.6939216885793876,
+];
+pub const DEFAULT_MIX_B: [f64; 8] = [
+    0.10694730587736757, 0.10694733726946803, -2.3940509706129873, -0.8520260662478546,
+    -0.31373338378154825, -0.294297305892471, -0.18938912138447223, -0.012392916508255088,
+];
+
+pub struct CnnMixer<'a> {
+    pub pred: SectionPredictor<'a>,
+}
+
+impl<'a> CnnMixer<'a> {
+    pub fn new(
+        m: &'a Model,
+        palette_len: usize,
+        map: &[u8; 256],
+        freq: [u16; 256],
+        group: [u32; 256],
+    ) -> Self {
+        CnnMixer { pred: SectionPredictor::new(m, palette_len, map, freq, group) }
+    }
+}
+
+impl crate::vpaq::Fuse for CnnMixer<'_> {
+    fn p0(&mut self, x: usize, y: usize, z: usize, bitpos: usize, prefix: u32, paq_p0: i32) -> i32 {
+        let c = self.pred.p0(x, y, z, bitpos, prefix);
+        let pp = (paq_p0 as f64 / 4096.0).clamp(1e-6, 1.0 - 1e-6);
+        let cc = (c as f64 / 4096.0).clamp(1e-6, 1.0 - 1e-6);
+        let x0 = (pp / (1.0 - pp)).ln();
+        let x1 = (cc / (1.0 - cc)).ln();
+        let z = DEFAULT_MIX_W0[bitpos] * x0 + DEFAULT_MIX_W1[bitpos] * x1 + DEFAULT_MIX_B[bitpos];
+        let p0 = 1.0 / (1.0 + (-z).exp());
+        (p0 * 4096.0).round().clamp(1.0, 4095.0) as i32
+    }
+
+    fn after(&mut self, x: usize, y: usize, z: usize, bit: u8) {
+        self.pred.after(x, y, z, bit);
+    }
+}
+
 pub fn encode_section_local(indices: &[u8; VOL], palette_len: usize, map: &[u8; 256],
                             enc: &mut RangeEncoder) {
     encode_section_with(&model(), indices, palette_len, map, enc);
