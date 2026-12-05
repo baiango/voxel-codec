@@ -2098,8 +2098,38 @@ mod tests {
         let p8_real = measure(0x00ff, DEFAULT_FLAGS);
         let per8 = (p8 - p1) / 7.0;
         let per16 = (p16 - p8) / 8.0;
+
+        let measure_pair = |mask: u16, flags: u16| {
+            let mut m = VoxelModel::with_params(VpaqParams {
+                ctx_mask: mask,
+                flags,
+                ..VpaqParams::default()
+            });
+            let t0 = std::time::Instant::now();
+            let mut acc = 0i64;
+            for i in 0..n {
+                let bitpos = (i & 7) as usize;
+                let prefix = (i as u32 & 0xff) | 1;
+                let bit = (i & 1) as u8;
+                let pred = m.predict(&ctx, bitpos, prefix, 0, 0, 0, 0);
+                let p = pred.p;
+                m.update(&ctx, bitpos, prefix, bit, pred, 0);
+                acc += p as i64;
+            }
+            let ns = t0.elapsed().as_secs_f64() * 1e9 / n as f64;
+            black_box(acc);
+            ns
+        };
+        let pair1 = measure_pair(1, 0);
+        let pair8 = measure_pair(0x00ff, 0);
+        let pair8_real = measure_pair(0x00ff, DEFAULT_FLAGS);
+        let u1 = (pair1 - p1).max(0.0);
+        let u8 = (pair8 - p8).max(0.0);
+        let u8_real = (pair8_real - p8_real).max(0.0);
+
         eprintln!(
-            "tkey {tkey_ns:.2} ns, prob_input {prob_ns:.2} ns, predict(1) {p1:.2} ns, predict(8) {p8:.2} ns, predict(16) {p16:.2} ns, predict(8,default) {p8_real:.2} ns, per-context(8) {per8:.2} ns, per-context(16) {per16:.2} ns"
+            "tkey {tkey_ns:.2} ns, prob_input {prob_ns:.2} ns, predict(1) {p1:.2} ns, predict(8) {p8:.2} ns, predict(16) {p16:.2} ns, predict(8,default) {p8_real:.2} ns, per-context(8) {per8:.2} ns, per-context(16) {per16:.2} ns, update(1) {u1:.2} ns, update(8) {u8:.2} ns, update(8,default) {u8_real:.2} ns, per-context-update {:.2} ns",
+            (u8 - u1) / 7.0
         );
 
         // xxHash64, short-input path for a single 8-byte lane.

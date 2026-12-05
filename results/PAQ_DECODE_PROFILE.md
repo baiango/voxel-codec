@@ -184,6 +184,40 @@ integer, is portable, and keeps every archive byte-compatible. A CRC32C or
 xxHash hash-mode could be added as a new archive version if the ~2% is worth
 the format and re-encoding cost, but it is not a drop-in change.
 
+### PAQ per-bit breakdown
+
+Microbenchmark of `predict` and `predict+update` on the same dense context
+pattern (8 contexts, default flags unless noted):
+
+| operation | time |
+|---|---:|
+| `tkey` hash | 0.82-0.87 ns |
+| `tkey` + table load + stretch | 1.22-1.26 ns |
+| `predict`, 1 context | 15.9-16.0 ns |
+| `predict`, 8 contexts, flags=0 | 22.1-22.3 ns |
+| `predict`, 8 contexts, default flags | 21.3-22.0 ns |
+| `update`, 1 context | 11.9-12.5 ns |
+| `update`, 8 contexts, flags=0 | 17.3-18.8 ns |
+| `update`, 8 contexts, default flags | 20.7-21.2 ns |
+
+`predict(1)` is almost entirely fixed cost: the 30-input mixer dot, `squash`,
+and `st`/`slots` bookkeeping. Each extra context adds only ~0.9 ns; each table
+training adds ~0.8 ns. Occupancy + indirect add ~3-4 ns to `update`.
+
+So the PAQ cost is roughly:
+
+| component | per bit |
+|---|---:|
+| fixed mixer / `Prediction` / `st`+`slots` bookkeeping | ~28 ns |
+| 8 context hashes + table loads/stretch | ~7-10 ns |
+| 8 table trainings (slot-cached) | ~6-7 ns |
+| occupancy + indirect | ~3-4 ns |
+
+The fixed mixer and per-bit bookkeeping are the largest PAQ component, not the
+hash or the context tables. That is also why the active-input list did not
+help: the constant 30-element loop is already unrolled, and shrinking it
+dynamically added more overhead than the zero multiplies it removed.
+
 ### Negative result: active-input mixer
 
 I tried precomputing `active: [u8; NIN]` from `ctx_mask`/flags and looping over
