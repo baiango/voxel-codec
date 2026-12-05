@@ -163,8 +163,8 @@ The current build writes and accepts **v29 only**; legacy archives are rejected.
 | CNN, 1 model (`--cnn-try 1`, v29 table) | 10.67 MB | RTX 3080 Ti + 14 threads | 21 s | 11 s | 4.93x | 3.05x |
 | CNN, 256 models (`--cnn-try 256`, stride 4, CUDA encode) | 10.13 MB | RTX 3090, 5.3 vCPU | 189 s | 12 s | 5.19x | 3.21x |
 | CNN, 1 model (`--cnn-try 1`, CUDA encode) | 10.67 MB | RTX 3090, 5.3 vCPU | 28 s | 11 s | 4.93x | 3.05x |
-| CNN-PAQ hybrid (`--voxel-codec hybrid`, 256-pack model 0, Metal conv) | **9.99 MB** | Apple M4, 8 threads | 158 s | 338 s | 5.26x | 3.25x |
-| CNN-PAQ hybrid (`--voxel-codec hybrid`, 256-pack model 0, scalar conv) | **9.99 MB** | CPU, 8 threads | 395 s | 338 s | 5.26x | 3.25x |
+| CNN-PAQ hybrid (`--voxel-codec hybrid`, 256-pack model 0, Metal conv + dotprod decode) | **9.99 MB** | Apple M4, 8 threads | 158 s | 107 s | 5.26x | 3.25x |
+| CNN-PAQ hybrid (`--voxel-codec hybrid`, 256-pack model 0, scalar) | **9.99 MB** | CPU, 8 threads | 395 s | 338 s | 5.26x | 3.25x |
 
 The default rows are historical v25 measurements and produce the same archive
 (`e998565b…`). The current build writes and accepts v29 only; the CNN rows are
@@ -202,12 +202,14 @@ device a hard error instead of a fallback. The GPU and scalar paths produce
 identical logits and byte-identical archives.
 
 On full `New World` with the 256 pack model 0 it is **9,994,247 B** in
-**158 s** encode with Metal (395 s scalar) / 338 s decode, byte-exact; that is
-1.33% below the 256-model CNN and 7.69% below PAQ. On NW3
+**158 s** encode with Metal (395 s scalar) and **107 s** decode with the
+AArch64 dot-product kernel (338 s scalar), byte-exact; that is 1.33% below the
+256-model CNN and 7.69% below PAQ. On NW3
 `r.0.0` with the embedded CNN it is 740,199 B in 27 s / 28 s; that embedded
 model is NW3-overfit and loses to PAQ on the full world. On the dense
 `r.0.-1` region (1,024 chunks) Metal encode is 42.7 s versus 115.5 s forced
-scalar, with the same archive bytes and a byte-exact unpack/compare.
+scalar, and dot-product decode is 29 s versus 172 s scalar; the archive is
+byte-identical and the unpack/compare is byte-exact.
 
 ### New World (2)
 

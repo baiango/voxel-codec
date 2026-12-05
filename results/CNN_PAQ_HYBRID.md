@@ -33,8 +33,8 @@ not generalize. Full `New World`:
 
 | coder | archive | encode | decode | byte-exact |
 |---|---:|---:|---:|---|
-| **hybrid, 256 pack model 0, Metal conv** | **9,994,247** | **158 s** | **338 s** | **yes** |
-| hybrid, 256 pack model 0, scalar conv | 9,994,247 | 395 s | 338 s | yes |
+| **hybrid, 256 pack model 0, Metal conv + dotprod decode** | **9,994,247** | **158 s** | **107 s** | **yes** |
+| hybrid, 256 pack model 0, scalar | 9,994,247 | 395 s | 338 s | yes |
 | hybrid, embedded CNN | 10,939,655 | 517 s | 367 s | yes |
 | CNN 256, best per chunk | 10,128,763 | 153 s | 11 s | yes |
 | CNN, 1 model | 10,666,418 | 670 s | 429 s | yes |
@@ -72,3 +72,27 @@ scalar build. A dense 1,024-chunk region (`r.0.-1`) is 42.7 s versus 115.5 s
 forced-scalar, byte-identical, and its unpack/compare is byte-exact.
 `VOXC_METAL=0` forces the scalar path; `VOXC_METAL=1` requires Metal. On
 non-macOS targets the scalar path is used automatically.
+
+## Decode (AArch64 dot product)
+
+The decoder cannot batch the whole section: the PAQ range coder is serial and
+the CNN's left `(x-1)` tap is causal. The 13-tap convolution itself can still be
+made cheap. The model keeps a transposed `conv_t[co][k]`, and `logits` uses the
+AArch64 `sdot` instruction (16 int8 MACs per instruction, int32 accumulation).
+The result is exact for the same reason as the Metal kernel: the largest 13-tap
+sum is 6.8M, so int32 cannot overflow.
+
+`logits` cost per 4,096-voxel section, Apple M4:
+
+| path | time | speedup |
+|---|---:|---:|
+| scalar i64 | 28.9 ms | 1x |
+| AArch64 `sdot` | 1.87 ms | 15.5x |
+
+Full `New World` decode drops from **338 s to 107 s** (3.15x) with 8 threads,
+byte-exact. The dense `r.0.-1` region drops from **172 s to 29 s** (5.9x).
+The same dispatcher also accelerates the pure CNN codec's CPU decode. The
+remaining decode time is the PAQ model, range coder and NBT side streams; the
+32 -> 71 output head stays in int64 and was not the bottleneck after the conv
+change. AArch64 without `dotprod`, and all other targets, keep the scalar
+implementation.

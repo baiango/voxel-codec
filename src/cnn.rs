@@ -39,6 +39,29 @@ const TAPS: [(isize, isize, isize); T] = [
     (0, 0, -1),
 ];
 
+/// `SDOT Vd.4S, Vn.16B, Vm.16B`: four int32 lanes, each adding the dot product
+/// of four int8 pairs. `vdotq_s32` is still unstable on this toolchain, so the
+/// instruction is emitted directly. The function is only called after the
+/// `dotprod` feature has been detected at runtime.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+#[inline]
+unsafe fn sdot(
+    acc: std::arch::aarch64::int32x4_t,
+    a: std::arch::aarch64::int8x16_t,
+    b: std::arch::aarch64::int8x16_t,
+) -> std::arch::aarch64::int32x4_t {
+    let mut out = acc;
+    std::arch::asm!(
+        "sdot {out:v}.4s, {a:v}.16b, {b:v}.16b",
+        out = inout(vreg) out,
+        a = in(vreg) a,
+        b = in(vreg) b,
+        options(pure, nomem, nostack),
+    );
+    out
+}
+
 #[derive(Clone)]
 pub struct Model {
     sm: i64,
@@ -50,8 +73,13 @@ pub struct Model {
     exp2: Vec<u32>,
     emb: Vec<i8>,
     conv: Vec<i8>,
+    /// `conv` transposed to `[co][k]` so the AArch64 dot-product path can read
+    /// a contiguous 32-byte weight row per tap.
+    conv_t: Vec<i8>,
     cb: Vec<i32>,
     out: Vec<i8>,
+    /// `out` transposed to `[name][co]` for the vectorised output head.
+    out_t: Vec<i8>,
     ob: Vec<i64>,
 }
 
@@ -93,7 +121,7 @@ impl Model {
             .map(|&b| b as i8)
             .collect();
         p += V * E;
-        let conv = b.get(p..p + T * E * COUT)?
+        let conv: Vec<i8> = b.get(p..p + T * E * COUT)?
             .iter()
             .map(|&b| b as i8)
             .collect();
@@ -103,7 +131,7 @@ impl Model {
             cb.push(i32::from_le_bytes(b.get(p..p + 4)?.try_into().ok()?));
             p += 4;
         }
-        let out = b.get(p..p + COUT * NPAD)?
+        let out: Vec<i8> = b.get(p..p + COUT * NPAD)?
             .iter()
             .map(|&b| b as i8)
             .collect();
@@ -113,7 +141,20 @@ impl Model {
             ob.push(i64::from_le_bytes(b.get(p..p + 8)?.try_into().ok()?));
             p += 8;
         }
-        Some(Model { sm, sm_shift, inv_ln2, exp2, emb, conv, cb, out, ob })
+        let kdim = T * E;
+        let mut conv_t = vec![0i8; kdim * COUT];
+        for co in 0..COUT {
+            for k in 0..kdim {
+                conv_t[co * kdim + k] = conv[k * COUT + co];
+            }
+        }
+        let mut out_t = vec![0i8; V * COUT];
+        for n in 0..V {
+            for co in 0..COUT {
+                out_t[n * COUT + co] = out[co * NPAD + n];
+            }
+        }
+        Some(Model { sm, sm_shift, inv_ln2, exp2, emb, conv, conv_t, cb, out, out_t, ob })
     }
     fn parse() -> Model {
         Self::parse_from(ARTIFACT).expect("embedded CNN model")
@@ -122,7 +163,7 @@ impl Model {
     /// Logits for the voxel at (x,y,z), from the tokens already decoded in the
     /// 13 causal taps. Out-of-range taps contribute a zero embedding, matching
     /// the training conv's zero padding.
-    fn logits(&self, tokens: &[u8; VOL], x: usize, y: usize, z: usize) -> [i64; V] {
+    fn logits_scalar(&self, tokens: &[u8; VOL], x: usize, y: usize, z: usize) -> [i64; V] {
         let mut acc = [0i64; COUT];
         for (t, &(dd, dh, dw)) in TAPS.iter().enumerate() {
             let ny = y as isize + dd;
@@ -144,11 +185,97 @@ impl Model {
                 acc[co] = 0;
             }
         }
+        self.head(&acc)
+    }
+
+    /// 32 -> 71 output head in int64. Kept separate so the dot-product path and
+    /// the scalar path share the exact same final arithmetic.
+    #[inline]
+    fn head(&self, act: &[i64; COUT]) -> [i64; V] {
         let mut logits = [0i64; V];
         for n in 0..V {
             let mut s = self.ob[n];
             for co in 0..COUT {
-                s += acc[co] * self.out[co * NPAD + n] as i64;
+                s += act[co] * self.out[co * NPAD + n] as i64;
+            }
+            logits[n] = s;
+        }
+        logits
+    }
+
+    /// Logits for the voxel at (x,y,z). On AArch64 with the dot-product
+    /// extension this uses `vdotq_s32`; the integer result is identical to
+    /// `logits_scalar`.
+    #[inline]
+    fn logits(&self, tokens: &[u8; VOL], x: usize, y: usize, z: usize) -> [i64; V] {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                return unsafe { self.logits_dotprod(tokens, x, y, z) };
+            }
+        }
+        self.logits_scalar(tokens, x, y, z)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn logits_dotprod(&self, tokens: &[u8; VOL], x: usize, y: usize, z: usize) -> [i64; V] {
+        self.head_fast(&self.conv_dotprod(tokens, x, y, z))
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn conv_dotprod(&self, tokens: &[u8; VOL], x: usize, y: usize, z: usize) -> [i32; COUT] {
+        use std::arch::aarch64::*;
+        const K: usize = T * E;
+        let mut taps = [std::ptr::null::<i8>(); T];
+        for (t, &(dy, dz, dx)) in TAPS.iter().enumerate() {
+            let ny = y as isize + dy;
+            let nz = z as isize + dz;
+            let nx = x as isize + dx;
+            let pad = nz < 0
+                || ny < 0
+                || nx < 0
+                || nz >= SEC as isize
+                || ny >= SEC as isize
+                || nx >= SEC as isize;
+            if !pad {
+                let tok = tokens[idx(nx as usize, ny as usize, nz as usize)] as usize;
+                taps[t] = self.emb.as_ptr().add(tok * E);
+            }
+        }
+        // int8 x int8 -> int32. The largest |sum| for K=416 is 6.8M, so this
+        // cannot overflow and is bit-identical to the scalar int64 accumulator.
+        let mut act = [0i32; COUT];
+        for co in 0..COUT {
+            let mut s = vdupq_n_s32(0);
+            for t in 0..T {
+                let e = taps[t];
+                if e.is_null() {
+                    continue;
+                }
+                let w = self.conv_t.as_ptr().add(co * K + t * E);
+                s = sdot(s, vld1q_s8(e), vld1q_s8(w));
+                s = sdot(s, vld1q_s8(e.add(16)), vld1q_s8(w.add(16)));
+            }
+            let z = vaddvq_s32(s) as i64 + self.cb[co] as i64;
+            act[co] = if z < 0 { 0 } else { z as i32 };
+        }
+        act
+    }
+
+    /// 32 -> 71 output head for the dot-product convolution. `act` is
+    /// non-negative; i64 accumulation is required because the dot product can
+    /// exceed i32 even though each individual conv sum fits it.
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn head_fast(&self, act: &[i32; COUT]) -> [i64; V] {
+        let mut logits = [0i64; V];
+        for n in 0..V {
+            let mut s = self.ob[n];
+            let row = &self.out_t[n * COUT..n * COUT + COUT];
+            for co in 0..COUT {
+                s += act[co] as i64 * row[co] as i64;
             }
             logits[n] = s;
         }
@@ -1150,5 +1277,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn dotprod_logits_match_scalar() {
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            eprintln!("dotprod unavailable; skipping");
+            return;
+        }
+        let m = model();
+        let (indices, _) = random_section(0x2545_f491);
+        for y in 0..SEC {
+            for z in 0..SEC {
+                for x in 0..SEC {
+                    let fast = unsafe { m.logits_dotprod(&indices, x, y, z) };
+                    let slow = m.logits_scalar(&indices, x, y, z);
+                    assert_eq!(fast, slow, "logits differ at {x},{y},{z}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_logits() {
+        let m = model();
+        let (indices, _) = random_section(0x1234_5678);
+        let rounds = 20;
+        let run = |f: &dyn Fn(usize, usize, usize) -> [i64; V]| {
+            let t0 = std::time::Instant::now();
+            for _ in 0..rounds {
+                for y in 0..SEC {
+                    for z in 0..SEC {
+                        for x in 0..SEC {
+                            std::hint::black_box(f(x, y, z));
+                        }
+                    }
+                }
+            }
+            t0.elapsed().as_secs_f64() / rounds as f64 * 1000.0
+        };
+        let scalar = run(&|x, y, z| m.logits_scalar(&indices, x, y, z));
+        let fast = run(&|x, y, z| m.logits(&indices, x, y, z));
+        let act = [12345i64; COUT];
+        let t0 = std::time::Instant::now();
+        for _ in 0..(VOL * rounds) {
+            std::hint::black_box(m.head(std::hint::black_box(&act)));
+        }
+        let head = t0.elapsed().as_secs_f64() / rounds as f64 * 1000.0;
+        eprintln!(
+            "logits: scalar {scalar:.3} ms/section, fast {fast:.3} ms/section, head {head:.3} ms/section"
+        );
     }
 }
