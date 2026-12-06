@@ -14,10 +14,13 @@ use crate::range::{RangeDecoder, RangeEncoder};
 
 const SEC: usize = 16;
 const V: usize = 71;
-const E: usize = 32;
 const T: usize = 13;
-const COUT: usize = 32;
 const NPAD: usize = 80;
+
+// Embedded width. Defaults to the shipped 32x32 model; build.rs can override
+// it from VOXC_CNN_E/VOXC_CNN_COUT so the size sweep can rebuild the codec for
+// a different trained width without editing source.
+include!(concat!(env!("OUT_DIR"), "/cnn_dims.rs"));
 
 const ARTIFACT: &[u8] = include_bytes!("../assets/cnn_1x32.bin");
 
@@ -244,11 +247,12 @@ impl Model {
                 taps[t] = self.emb.as_ptr().add(tok * E);
             }
         }
-        // int8 x int8 -> int32. The largest |sum| for K=416 is 6.8M, so this
+        // int8 x int8 -> int32. The largest |sum| for K=13*96 is 20M, so this
         // cannot overflow and is bit-identical to the scalar int64 accumulator.
         // Process four output channels at a time so each tap's embedding is
         // loaded once and reused across four weight rows.
         debug_assert_eq!(COUT % 4, 0);
+        debug_assert_eq!(E % 16, 0);
         let mut act = [0i32; COUT];
         for co in (0..COUT).step_by(4) {
             let mut acc = [vdupq_n_s32(0); 4];
@@ -257,12 +261,12 @@ impl Model {
                 if e.is_null() {
                     continue;
                 }
-                let e0 = vld1q_s8(e);
-                let e1 = vld1q_s8(e.add(16));
-                for j in 0..4 {
-                    let w = self.conv_t.as_ptr().add((co + j) * K + t * E);
-                    acc[j] = sdot(acc[j], e0, vld1q_s8(w));
-                    acc[j] = sdot(acc[j], e1, vld1q_s8(w.add(16)));
+                for off in (0..E).step_by(16) {
+                    let ev = vld1q_s8(e.add(off));
+                    for j in 0..4 {
+                        let w = self.conv_t.as_ptr().add((co + j) * K + t * E + off);
+                        acc[j] = sdot(acc[j], ev, vld1q_s8(w));
+                    }
                 }
             }
             for j in 0..4 {
@@ -303,7 +307,9 @@ impl Model {
         for i in 0..VOL {
             glob[i] = map[indices[i] as usize];
         }
-        if crate::cnn_metal::enabled() {
+        // The Metal kernel is compiled for the shipped 32x32 shape. A benchmark
+        // build with a different width uses the per-voxel path.
+        if crate::cnn_metal::enabled() && (E, COUT) == (32, 32) {
             let k = T * E;
             let mut a = vec![0i8; VOL * k];
             for y in 0..SEC {

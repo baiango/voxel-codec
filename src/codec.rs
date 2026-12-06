@@ -6995,6 +6995,116 @@ mod tests {
         eprintln!("hybrid_roundtrip chunks={chunks} bytes={total}");
     }
 
+    /// Measure the hybrid voxel stream on held-out chunks of one region.
+    /// Used by `scripts/cnn_size_sweep.sh` to compare CNN widths; it encodes
+    /// and decodes the same chunks so the output also verifies exactness.
+    ///
+    ///   VOXC_VAL_DIR=r.0.-1.mca VOXC_VAL_SLOTS=1,2,3 \
+    ///     cargo test --release cnn_size_val_stream -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn cnn_size_val_stream() {
+        let path = std::env::var("VOXC_VAL_DIR").expect("VOXC_VAL_DIR");
+        let slots: Option<Vec<u16>> = std::env::var("VOXC_VAL_SLOTS").ok().map(|s| {
+            s.split(',')
+                .filter(|x| !x.is_empty())
+                .map(|x| x.parse().expect("slot id"))
+                .collect()
+        });
+        let paq_only = std::env::var_os("VOXC_VAL_PAQ").is_some();
+        let raw = region::read_region(Path::new(&path)).expect("read region");
+        let pack = crate::cnn::single_pack_owned();
+        let cm = &pack.models[0];
+        let mut params = VpaqParams::default();
+        params.ctx_mask = crate::vpaq::HYBRID_CTX_MASK;
+
+        let (mut total, mut chunks, mut sections, mut enc_ns, mut dec_ns) =
+            (0usize, 0usize, 0usize, 0u128, 0u128);
+        for chunk in &raw.chunks {
+            if slots.as_ref().is_some_and(|s| !s.contains(&chunk.index)) {
+                continue;
+            }
+            let plans = cnn_plans_for_chunk(chunk);
+            if plans.is_empty() {
+                continue;
+            }
+            let t0 = Instant::now();
+            let mut paq = crate::vpaq::VoxelModel::with_params(params);
+            let mut enc = RangeEncoder::new();
+            let mut below: Option<crate::vpaq::Layer> = None;
+            for plan in &plans {
+                if paq_only {
+                    paq.encode_section_fused(
+                        &plan.indices, plan.palette_len, &[], below.as_ref(), &mut enc,
+                        &mut NoMix,
+                    );
+                } else {
+                    let (freq, group) = crate::cnn::write_section_table(
+                        &plan.indices, plan.palette_len, &plan.map, &mut enc,
+                    );
+                    let mut mix = crate::cnn::CnnMixer::new(
+                        cm, plan.palette_len, &plan.map, freq, group,
+                    );
+                    paq.encode_section_fused(
+                        &plan.indices, plan.palette_len, &[], below.as_ref(), &mut enc,
+                        &mut mix,
+                    );
+                }
+                below = Some(crate::vpaq::top_layer(&plan.indices));
+            }
+            let bytes = enc.finish();
+            enc_ns += t0.elapsed().as_nanos();
+
+            let t1 = Instant::now();
+            let mut dec = RangeDecoder::new(&bytes);
+            let mut paq = crate::vpaq::VoxelModel::with_params(params);
+            let mut below: Option<crate::vpaq::Layer> = None;
+            for plan in &plans {
+                let mut out = [0u8; VOL];
+                if paq_only {
+                    paq.decode_section_fused(
+                        plan.palette_len, &[], below.as_ref(), &mut dec, &mut out,
+                        &mut NoMix,
+                    );
+                } else {
+                    let (freq, group) = crate::cnn::read_section_table(
+                        &mut dec, plan.palette_len, &plan.map,
+                    ).expect("cnn table");
+                    let mut mix = crate::cnn::CnnMixer::new(
+                        cm, plan.palette_len, &plan.map, freq, group,
+                    );
+                    paq.decode_section_fused(
+                        plan.palette_len, &[], below.as_ref(), &mut dec, &mut out, &mut mix,
+                    );
+                }
+                assert_eq!(out, plan.indices, "val section mismatch");
+                below = Some(crate::vpaq::top_layer(&out));
+            }
+            dec_ns += t1.elapsed().as_nanos();
+
+            total += bytes.len();
+            chunks += 1;
+            sections += plans.len();
+        }
+        eprintln!(
+            "cnn_size mode={} chunks={chunks} sections={sections} stream_bytes={total} \
+             encode_ms={:.1} decode_ms={:.1}",
+            if paq_only { "paq" } else { "hybrid" },
+            enc_ns as f64 / 1e6,
+            dec_ns as f64 / 1e6,
+        );
+    }
+
+    /// A `Fuse` that leaves PAQ untouched, for the PAQ-only baseline.
+    struct NoMix;
+
+    impl crate::vpaq::Fuse for NoMix {
+        fn p0(&mut self, _x: usize, _y: usize, _z: usize, _b: usize, _p: u32, paq_p0: i32) -> i32 {
+            paq_p0
+        }
+        fn after(&mut self, _x: usize, _y: usize, _z: usize, _bit: u8) {}
+    }
+
     #[test]
     #[ignore]
     fn hybrid_cnn_paq_oracle() {
